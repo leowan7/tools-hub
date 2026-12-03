@@ -1,31 +1,30 @@
-# OpenDDE (Apache-2.0, Aureka AI Research) — all-atom co-folding foundation model.
+# OpenDDE (Apache-2.0 code, Aureka AI Research) — all-atom co-folding.
 #
-# Strategy: base on the OFFICIAL, version-pinned OpenDDE image. It bundles the
-# exact opendde package, CUDA 12.6, cuDNN, and a Python in opendde's supported
-# range (3.11-3.13) — a single reproducible artifact, which is the cleanest pin
-# now that the verified install is PyPI (`uv pip install "opendde[gpu]"`), NOT a
-# git+SHA VCS pin. We add only the two host-side deps the pipeline needs on top:
-# gemmi (best-effort mmCIF->PDB for the viewer) and requests (presigned uploads).
+# Base: the official OpenDDE 2.0.0 image, pinned by digest. It bundles opendde
+# 2.0.0, PyTorch 2.12 on CUDA 13.0 (nvidia/cuda:13.0.1-base-ubuntu24.04), and a
+# uv-managed CPython 3.13 at /opt/python/current, first on PATH (upstream
+# Dockerfile at tag v2.0.0). We add only the host-side deps run_pipeline.py needs:
+# gemmi (best-effort mmCIF->PDB for the viewer), requests (presigned uploads) and
+# the certifi floor.
 #
-# PIN: by DIGEST, not by tag. `:v1` is the preview release (2026-07-03) and is
-# the repo's ONLY tag, so an upstream retag would silently move every rebuild
-# with nothing in this repo changing — the same class of break that took out
-# every proteina design run when a transitive dep moved under an unpinned build.
-# The digest below is what `:v1` resolved to on 2026-08-17. Nothing in this repo
-# records which digest earlier deploys used, so treating this as the same content
-# is an inference, not a record — though the config blob's 2026-07-02 creation
-# date predates them all. To bump: re-verify the `opendde pred` argparse against
-# the new image, then
-#   docker buildx imagetools inspect aurekaresearch/opendde:v1
-# and paste the new digest here in the same commit. The HF CHECKPOINT revision is
-# pinned separately in tools/opendde/seed_volumes.py.
+# WEIGHTS: this image ships no weights. We run the Apache-2.0 v1 checkpoints
+# (`-n opendde_v1`, run_pipeline.py MODEL_NAME) from the opendde-weights Volume,
+# pinned in tools/opendde/seed_volumes.py. The v2 checkpoints (opendde_v2.pt,
+# opendde_v2_co.pt) are under the OpenDDE-v2 Community License, which needs an
+# Aureka agreement for a hosted service; they are not seeded or loaded.
 #
-# ALT (if Modal cannot use this image's Python with add_python=None): base on
-#   nvidia/cuda:12.6.2-cudnn-runtime-ubuntu24.04, `apt-get install python3.12`,
-#   then `pip install uv && uv pip install --system --torch-backend cu126
-#   "opendde[gpu]==<ver>" gemmi requests huggingface_hub`.
-FROM aurekaresearch/opendde:v1@sha256:a9404f76df1cd965a80447ee30c9c440af48b199581d9bd44ee157c18109a9d6
+# PIN: the linux/amd64 manifest digest of `:v2` (index
+# sha256:3d283d2cbbef944fe4c428a3ab43f980a5cad03b5cdffcd359c39bdbbfeaafcc),
+# read from the Docker Hub registry API on 2026-12-03; its config blob was
+# created 2026-12-01. A tag can be re-pushed; a digest cannot. To bump: re-check
+# the `opendde pred` flags run_pipeline.py passes against the new source, read the
+# new digest (`docker buildx imagetools inspect aurekaresearch/opendde:<tag>`),
+# and update this line, the version gate below and tests/test_opendde_pins.py in
+# the same commit.
+FROM aurekaresearch/opendde:v2@sha256:d96da926c7b8d1a8a0f12fab556d5a583db254de8ea0f3c4c5d1fb0dcfca384e
 
+# Overrides the base image's OPENDDE_ROOT_DIR=/opendde_data: the weights Volume
+# mounts here (modal_app.py _OPENDDE_ROOT).
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING=utf-8 \
@@ -38,37 +37,34 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # never surfaces (deploy only builds), so it would strike the first paying job.
 # (Found at the O-1 canary.)
 
-# The base image installs OpenDDE (via uv) into the SYSTEM python /usr/bin/python3
-# (3.12): that interpreter HAS opendde but NO pip, and requests/gemmi are absent
-# (so a plain `pip install` / `python3 -m pip` fails). The `opendde` console
-# script's shebang is #!/usr/bin/python and `python3` already resolves to
-# /usr/bin/python3, so run_pipeline.py (spawned as `python3` by modal_app.py) runs
-# on the SAME interpreter as opendde — no symlink needed. Add our two host-side
-# deps (gemmi for mmCIF->PDB, requests for presigned uploads) into it with uv. The
-# fallback chain covers uv's system / PEP-668 externally-managed modes.
+# Install into the interpreter opendde lives in. modal_app.py spawns
+# run_pipeline.py as `python3`, which resolves on PATH to /opt/python/current/bin;
+# the python3 gate below imports opendde and both deps through that same name.
+# The base image sets UV_SYSTEM_PYTHON=1 and UV_BREAK_SYSTEM_PACKAGES=1.
 #
-# gemmi<0.8 / requests<3 are boundary ceilings, not pins: both floated until
-# 2026-11-18. gemmi is 0.x, where a MINOR bump is the breaking one, so its
-# ceiling is the next minor; requests is 2.x and stable, so the next major.
-# Both sit above the newest release on PyPI on 2026-11-18 (gemmi 0.7.5,
-# requests 2.34.2), so neither can downgrade what this image already carries.
-# All three fallback invocations carry the same specifiers — a ceiling on only
-# the first would be skipped whenever the first branch fails.
-RUN /root/.local/bin/uv pip install --python /usr/bin/python3 --no-cache "gemmi<0.8" "requests<3" \
-    || /root/.local/bin/uv pip install --python /usr/bin/python3 --system --no-cache "gemmi<0.8" "requests<3" \
-    || /root/.local/bin/uv pip install --python /usr/bin/python3 --system --break-system-packages --no-cache "gemmi<0.8" "requests<3"
+# gemmi<0.8 / requests<3 are boundary ceilings, not pins. gemmi is 0.x, where a
+# MINOR bump is the breaking one, so its ceiling is the next minor; requests is
+# 2.x, so the next major. Both sat above the newest PyPI release on 2026-11-18
+# (gemmi 0.7.5, requests 2.34.2).
+RUN uv pip install --python /opt/python/current/bin/python3 --no-cache "gemmi<0.8" "requests<3"
 
 # certifi: the requirements.txt floor (#452, eMudhra key compromise). Its own
-# layer, so every layer above keeps its build cache.
-RUN /root/.local/bin/uv pip install --python /usr/bin/python3 --no-cache "certifi==2026.10.23" \
-    || /root/.local/bin/uv pip install --python /usr/bin/python3 --system --no-cache "certifi==2026.10.23" \
-    || /root/.local/bin/uv pip install --python /usr/bin/python3 --system --break-system-packages --no-cache "certifi==2026.10.23"
+# layer, so the layer above keeps its build cache.
+RUN uv pip install --python /opt/python/current/bin/python3 --no-cache "certifi==2026.10.23"
 
-# Self-verifying build gates (HARD-fail, loud+safe, so drift surfaces at build
-# rather than on a paying run):
-#  1. the runtime interpreter run_pipeline.py uses can import opendde + both deps;
-#  2. the `opendde pred` CLI still matches the verified interface.
-RUN python3 -c "import sys, opendde, requests, gemmi; print('opendde+deps OK on', sys.executable)"
-RUN opendde --help >/dev/null 2>&1 && opendde pred --help >/dev/null 2>&1
+# Build gates. Each fails the build, so drift surfaces at deploy and not on a
+# paying run:
+#  1. python3 is the interpreter opendde is installed in, and it imports both deps;
+#  2. the installed opendde is exactly 2.0.0 (package metadata and module);
+#  3. `opendde pred --help` lists every flag run_pipeline.py passes.
+RUN python3 -c "import sys, opendde, requests, gemmi, certifi; print('opendde', opendde.__version__, 'on', sys.executable, 'certifi', certifi.__version__)"
+RUN python3 -c "import importlib.metadata as m, opendde; v = m.version('opendde'); assert v == '2.0.0' == opendde.__version__, (v, opendde.__version__)"
+RUN opendde --help >/dev/null \
+    && opendde pred --help > /tmp/pred_help.txt \
+    && for f in --input --out_dir --model_name --dtype --enable_tf32 --need_atom_confidence \
+                --use_msa --use_template --use_rna_msa --sample --step --cycle --load_checkpoint_path; do \
+         grep -q -- "$f" /tmp/pred_help.txt || { echo "opendde pred lacks $f"; exit 1; }; \
+       done \
+    && rm /tmp/pred_help.txt
 
 WORKDIR /opt
