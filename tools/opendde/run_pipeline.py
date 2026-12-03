@@ -314,7 +314,7 @@ def collect_structures(out_dir: Path) -> list[Path]:
 
     ``glob`` skips dot-directories under ``**``, which keeps out the
     ``.predictions-staging-*`` / ``.predictions-backup-*`` dirs upstream's
-    atomic write leaves on a failed dump (test_opendde_pins.py). ``Path.rglob``
+    atomic write leaves if the process is killed mid-dump (test_opendde_pins.py). ``Path.rglob``
     does not skip them: do not swap it in.
     """
     cif = sorted(glob.glob(f"{out_dir}/**/*.cif", recursive=True)) + sorted(
@@ -337,9 +337,10 @@ def archive_raw_outputs(work_dir: str, dest: str | None = None) -> None:
     A container must never decide which fields are worth keeping. This one keeps
     four scalars per sample, so the local re-parse of this tar stays the source of
     truth for everything else OpenDDE emits — gpde, has_clash, num_recycles,
-    disorder, the chain_* matrices, and atom-level full_data when it is asked
-    for. Unconditional + best-effort by design: it runs on every exit
-    path (a run that folded nothing is exactly the tree you need) and never raises.
+    disorder and the chain_* matrices (atom-level full_data is not written:
+    run_opendde passes --need_atom_confidence false). Unconditional and
+    best-effort by design: it runs on every exit path (a run that folded
+    nothing is exactly the tree you need) and never raises.
 
     ``dest`` defaults to None and resolves to ``RAW_ARCHIVE_PATH`` on call, not
     at import: a ``dest: str = RAW_ARCHIVE_PATH`` default binds the constant's
@@ -412,6 +413,9 @@ def run_opendde(
         # upstream CHANGELOG 1.2.0, which moved the default to bf16.
         "--dtype", "fp32",
         "--enable_tf32", "true",
+        # Fail fast with no GPU; "auto" would fold on CPU until the timeout
+        # (opendde/utils/environment.py select_torch_device at v2.0.0).
+        "--device", "cuda",
         # Skips the per-sample *_full_data_sample_*.json, which nothing here
         # reads. Per-atom pLDDT still reaches the CIF B-factors
         # (opendde/model/sample_confidence.py at v2.0.0).

@@ -57,7 +57,7 @@ def test_seeder_keeps_the_v1_weights_revision_and_files():
 
 
 def test_v2_weights_are_never_named_in_code():
-    """opendde_v2*.pt are under a licence that needs an Aureka agreement."""
+    """opendde_v2*.pt are under the OpenDDE-v2 Community License, not Apache-2.0."""
     for path in (_SEEDER, _ROOT / "tools" / "opendde" / "run_pipeline.py",
                  _ROOT / "tools" / "opendde" / "modal_app.py"):
         assert "opendde_v2" not in path.read_text(encoding="utf-8"), path
@@ -86,6 +86,7 @@ def test_exact_command_general(monkeypatch, tmp_path):
         "-n", "opendde_v1",
         "--dtype", "fp32",
         "--enable_tf32", "true",
+        "--device", "cuda",
         "--need_atom_confidence", "false",
         "--use_msa", "false",
         "--use_template", "false",
@@ -106,7 +107,7 @@ def test_exact_command_abag_adds_only_the_checkpoint_path(monkeypatch, tmp_path)
 
 
 def test_staging_and_backup_dirs_are_not_collected(tmp_path):
-    """Upstream's atomic dump leaves .predictions-staging-*/backup-* on failure."""
+    """Upstream's atomic dump leaves .predictions-staging-*/backup-* if killed mid-dump."""
     seed = tmp_path / "opendde_job" / "seed_1"
     for d in ("predictions", ".predictions-staging-abc", ".predictions-backup-def"):
         (seed / d).mkdir(parents=True)

@@ -10,8 +10,8 @@
 # WEIGHTS: this image ships no weights. We run the Apache-2.0 v1 checkpoints
 # (`-n opendde_v1`, run_pipeline.py MODEL_NAME) from the opendde-weights Volume,
 # pinned in tools/opendde/seed_volumes.py. The v2 checkpoints (opendde_v2.pt,
-# opendde_v2_co.pt) are under the OpenDDE-v2 Community License, which needs an
-# Aureka agreement for a hosted service; they are not seeded or loaded.
+# opendde_v2_co.pt) are under the OpenDDE-v2 Community License (upstream README
+# and LICENSE-OpenDDE-v2.md); they are not seeded or loaded.
 #
 # PIN: the linux/amd64 manifest digest of `:v2` (index
 # sha256:3d283d2cbbef944fe4c428a3ab43f980a5cad03b5cdffcd359c39bdbbfeaafcc),
@@ -48,9 +48,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # (gemmi 0.7.5, requests 2.34.2).
 RUN uv pip install --python /opt/python/current/bin/python3 --no-cache "gemmi<0.8" "requests<3"
 
-# certifi: the requirements.txt floor (#452, eMudhra key compromise). Its own
-# layer, so the layer above keeps its build cache.
-RUN uv pip install --python /opt/python/current/bin/python3 --no-cache "certifi==2026.10.23"
+# certifi: pinned at or above the requirements.txt floor (#452, eMudhra key
+# compromise). 2026.11.20 is what the base image ships, so pinning the floor
+# itself (2026.10.23) would downgrade it. Its own layer, so the layer above keeps
+# its build cache.
+RUN uv pip install --python /opt/python/current/bin/python3 --no-cache "certifi==2026.11.20"
 
 # Build gates. Each fails the build, so drift surfaces at deploy and not on a
 # paying run:
@@ -61,7 +63,7 @@ RUN python3 -c "import sys, opendde, requests, gemmi, certifi; print('opendde', 
 RUN python3 -c "import importlib.metadata as m, opendde; v = m.version('opendde'); assert v == '2.0.0' == opendde.__version__, (v, opendde.__version__)"
 RUN opendde --help >/dev/null \
     && opendde pred --help > /tmp/pred_help.txt \
-    && for f in --input --out_dir --model_name --dtype --enable_tf32 --need_atom_confidence \
+    && for f in --input --out_dir --model_name --dtype --enable_tf32 --device --need_atom_confidence \
                 --use_msa --use_template --use_rna_msa --sample --step --cycle --load_checkpoint_path; do \
          grep -q -- "$f" /tmp/pred_help.txt || { echo "opendde pred lacks $f"; exit 1; }; \
        done \
