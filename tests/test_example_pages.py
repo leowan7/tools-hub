@@ -150,3 +150,31 @@ def test_inline_structure_example_gets_one_viewer_and_no_download(all_tools_app,
     assert 'id="example-viewer-0"' not in page
     assert "ubiquitin_human_unrelaxed_rank_001_alphafold2_ptm_model_1_seed_000.pdb" not in page
     assert "data-example-download" not in page
+
+
+@pytest.mark.parametrize("flag_on", [True, False])
+def test_entry_points_link_examples_only_while_the_flag_is_on(all_tools_app, monkeypatch, flag_on):
+    """Homepage, /tools cards, footer and sitemap all follow the flag, and
+    /tools links exactly the tools the /examples index lists."""
+    flask_app, _slugs = all_tools_app
+    monkeypatch.setenv("EXAMPLE_PAGES_ENABLED", "1")
+    client = flask_app.test_client()
+    expected = sorted(set(_example_slugs(client)))
+    if not flag_on:
+        monkeypatch.delenv("EXAMPLE_PAGES_ENABLED")
+
+    home = client.get("/").get_data(as_text=True)
+    tools = client.get("/tools").get_data(as_text=True)
+    sitemap = client.get("/sitemap.xml").get_data(as_text=True)
+    card_links = sorted(set(re.findall(r'class="catalog-card-example" href="/examples/([a-z0-9_-]+)"', tools)))
+    sitemap_links = sorted(set(re.findall(r"<loc>[^<]*/examples/([a-z0-9_-]+)</loc>", sitemap)))
+
+    if flag_on:
+        assert 'href="/examples"' in home
+        assert card_links == expected
+        assert re.search(r"<loc>[^<]*/examples</loc>", sitemap)
+        assert sitemap_links == expected
+    else:
+        for page in (home, tools):
+            assert 'href="/examples' not in page
+        assert "/examples" not in sitemap

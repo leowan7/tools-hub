@@ -151,6 +151,9 @@
       font-weight: 500;
     }
     .catalog-card-cta svg { width: 14px; height: 14px; }
+    .catalog-card-wrap { display: flex; flex-direction: column; gap: 0.35rem; }
+    .catalog-card-wrap > .catalog-card { flex: 1; }
+    .catalog-card-example { font-size: 0.82rem; padding-left: 0.2rem; }
 
     .catalog-comparison {
       margin-top: 3rem;
@@ -470,6 +473,7 @@
         </div>
         <div class="catalog-grid">
           {% for tool in items %}
+            <div class="catalog-card-wrap">
             {# Tool pages are anonymous-reachable; only Submit is gated.
                An anonymous card therefore links to the tool itself, not
                to /login?next= — same rule as the homepage cards in
@@ -493,6 +497,10 @@
                 <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M7 4l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </span>
             </a>
+            {% if tool.slug in example_slugs %}
+              <a class="catalog-card-example" href="{{ url_for('tools.example_page', tool=tool.slug) }}">See an example result</a>
+            {% endif %}
+            </div>
           {% endfor %}
         </div>
       </section>
