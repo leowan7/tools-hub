@@ -153,9 +153,65 @@
 {# Hotspot contact breakdown — per-design which residues got hit. Only
    renders if hotspots were requested. Cap at the first 12 designs so
    the table stays readable; users can sort the main table to see the
-   rest. #}
-{% if hotspots_requested and candidates %}
-  {% set contact_rows = candidates[:12] %}
+   rest.
+
+   Each cell draws a filled dot for a contacted hotspot and an empty circle
+   otherwise, so a row whose ``contacted_residues`` never arrived draws a full
+   row of empty circles beside a Hits cell claiming hits — the panel
+   contradicting itself. Two payloads do that. The worked example:
+   tools/boltz2/example/result.json carries ``n_hotspot_contacts`` on every
+   design (13 on eleven of the twelve, 14 on the other) and no
+   ``contacted_residues`` key at all, so /examples/boltz2 drew 168 empty
+   circles. And every recovered or cancelled run: the heartbeat allowlist
+   carries the list (webhooks/modal.py::_sanitize_candidate) but the rebuild
+   does not copy it (shared/job_recovery.py::_candidate_from_partial).
+
+   So the test below is the CONTRADICTION, not the absence. An all-empty grid
+   is the honest answer for a run whose designs genuinely touched nothing:
+   zero contacts beside "0 / 14" agrees with itself, and the per-residue view
+   is the only thing that shows WHICH hotspots were missed. What cannot stand
+   is an all-empty grid beside a Hits cell claiming hits. Hence: hide only
+   where no listed row has contacts AND some listed row claims a positive
+   count. Truthiness alone would not do it — the reshape above coerces a
+   missing list to ``[]``, so by here "absent" and "contacted nothing" are the
+   same value.
+
+   The per-design count is not lost when it hides: ``n_hotspot_contacts`` is
+   one of the ``columns`` the candidate table above is called with (the
+   ``{% set columns = [...] %}`` above this file's first panel), headed
+   "Hotspot hits" by shared/metric_glossary.py.
+
+   ``contact_rows`` is computed before the test so the test reads the rows
+   actually listed, not the whole sorted list — a 13th design carrying
+   contacts cannot switch on a grid whose twelve visible rows are all empty.
+   A real run that recorded its contacts is unaffected: a row with contacts
+   sets ``_grid.contacts`` and the panel renders as before.
+   tests/test_example_pages.py::TestTheBoltz2HotspotGridNeedsItsData pins
+   every branch of this. #}
+{% set contact_rows = candidates[:12] %}
+{% set _grid = namespace(contacts=false, claims=false) %}
+{# Three defensive reads, because this loop runs over every listed row BEFORE
+   the panel is gated -- so unlike the Hits cell below, it runs on rows no
+   panel would ever show, on a run that requested no hotspots included.
+
+   ``.get`` and not the dotted form the Hits cell uses: display_rows coerces a
+   malformed record to ``{}``, and ``{}.scores`` is Undefined, an attribute
+   read on which raises.
+   ``is mapping``: a recovered row whose ``scores`` is a truthy non-mapping
+   would make ``.get`` itself the failing read.
+   ``| float(default=0)`` and not ``or 0``: the reshape above passes
+   ``n_hotspot_contacts`` through uncoerced, so a stored "13" or "n/a" would
+   make this the only place on the page that COMPARES it, and comparing a str
+   to an int raises. templates/components/candidate_table.html already
+   tolerates a stored "n/a" in this column the same way, with
+   ``raw | float(default=none)``. NaN is false here, which is the right
+   answer: a count that is not a number claims no hits. #}
+{% for c in contact_rows %}
+  {% if c.get('contacted_residues') %}{% set _grid.contacts = true %}{% endif %}
+  {% set _sc = c.get('scores') if c.get('scores') is mapping else {} %}
+  {% if (_sc.get('n_hotspot_contacts') | float(default=0)) > 0 %}{% set _grid.claims = true %}{% endif %}
+{% endfor %}
+{% if hotspots_requested and contact_rows and (_grid.contacts or not _grid.claims) %}
   <div class="panel" style="margin-top:1rem;">
     <div class="panel-header">
       <span class="panel-title">Hotspot contacts (top {{ contact_rows | length }} designs by ipTM)</span>

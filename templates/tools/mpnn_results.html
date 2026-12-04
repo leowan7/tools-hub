@@ -22,12 +22,27 @@
   </div>
   <div class="panel-body">
     {% if sequences %}
-      <div style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
-        Designed chain(s): <code>{{ output.get('chains_designed') or '—' }}</code>
-        {% if output.get('sampling_temp') is not none %}
-          · temperature <code>{{ output.get('sampling_temp') }}</code>
-        {% endif %}
-      </div>
+      {# "Designed chain(s): <em dash>" was a label claiming a value the
+         payload did not carry. Both facts are now drawn only where the run
+         recorded them, which is what ``sampling_temp`` beside it already did.
+         A real completed run carries both -- tools/mpnn/run_pipeline.py
+         writes ``chains_designed`` and ``sampling_temp`` into the same
+         ``_write_result`` dict as ``sequences`` -- so this changes no
+         real-run page. What it does change is the worked example:
+         tools/mpnn/example/result.json holds only ``sequences`` and
+         ``status``, and /examples/mpnn was rendering the em dash.
+         tests/test_example_pages.py::test_no_label_claims_a_value_the_run_never_recorded
+         pins it. #}
+      {% set _chains = output.get('chains_designed') %}
+      {% set _temp = output.get('sampling_temp') %}
+      {% if _chains or _temp is not none %}
+        <div style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
+          {% if _chains %}Designed chain(s): <code>{{ _chains }}</code>{% endif %}
+          {% if _temp is not none %}
+            {% if _chains %}· {% endif %}temperature <code>{{ _temp }}</code>
+          {% endif %}
+        </div>
+      {% endif %}
 
       {# Fixed-position audit. Rendered only when the run actually froze
          something — `checked: false, reason: "no fixed positions requested"`
