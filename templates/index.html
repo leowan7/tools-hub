@@ -365,6 +365,9 @@
       <p class="landing-hero-help" style="margin-top: 1.1rem; font-size: 0.9rem; color: var(--text-secondary);">
         New here?
         <a href="{{ url_for('public.help_getting_started') }}" style="color: var(--accent-text);">Read the Getting Started guide</a>.
+        {% if example_pages_enabled() %}
+          You can also <a href="{{ url_for('tools.examples_index') }}" style="color: var(--accent-text);">look through real example runs</a> to see what our tools return before you run anything yourself.
+        {% endif %}
       </p>
     </div>
   </section>
