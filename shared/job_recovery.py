@@ -146,10 +146,19 @@ def _candidate_from_partial(part: dict) -> dict:
     if part.get("target_numbering") is not None:
         candidate["target_numbering"] = part["target_numbering"]
     # Also at the root, not in ``scores``: boltz2's against-bar reads
-    # ``c.n_hotspots`` as the denominator of its contacts cell
-    # (templates/tools/boltz2_results.html:191), and it is not a score column
-    # anywhere. Without it a kept design counted its contacts against the
-    # hotspots the operator ASKED for, which is a different number.
+    # ``c.n_hotspots`` as the denominator of its contacts cell, in the
+    # "Hotspot contacts" panel of templates/tools/boltz2_results.html, and it
+    # is not a score column anywhere. Without it a kept design counted its
+    # contacts against the hotspots the operator ASKED for, which is a
+    # different number.
+    #
+    # That panel is the ONLY reader, and it now draws only where the rows it
+    # lists carry ``contacted_residues`` -- which this rebuild does not copy,
+    # even though _sanitize_candidate allowlists it. So on a recovered boltz2
+    # page the value below currently reaches the row and is rendered nowhere.
+    # Kept rather than dropped: the rebuild is what a recovery stores, and the
+    # key is cheap, correct and the thing to divide by the day either half
+    # changes. Not a claim that the page shows it today.
     if part.get("n_hotspots") is not None:
         candidate["n_hotspots"] = part["n_hotspots"]
     return candidate

@@ -477,7 +477,10 @@ def _sanitize_candidate(cand: dict) -> dict | None:
     # hotspots resolved in the structure (streamed at
     # tools/boltz2/run_pipeline.py:888, counted as ``len(hotspot_positions)``
     # at :387). Bounded the same way because it is a count, not a measurement.
-    # templates/tools/boltz2_results.html:191 divides by it.
+    # The "Hotspot contacts" panel of templates/tools/boltz2_results.html is
+    # what divides by it, where that panel draws -- see the note beside
+    # ``n_hotspots`` in shared/job_recovery.py::_candidate_from_partial for
+    # why a recovered row reaches no such panel.
     n_hotspots: int | None = None
     try:
         if cand.get("n_hotspots") is not None:
