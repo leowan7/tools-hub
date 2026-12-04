@@ -2975,4 +2975,6 @@ def tools_comparison():
         chooser_shape_unanswered=chooser_shape_unanswered,
         chooser_picks=chooser_picks,
         chooser_prep=chooser_prep,
+        example_slugs={e["adapter"].slug for e in _example_entries()}
+        if example_pages_enabled() else set(),
     )

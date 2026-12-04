@@ -25,7 +25,7 @@ from flask import (
 )
 
 from shared.credits import load_user_context
-from shared.feature_flags import tool_enabled
+from shared.feature_flags import example_pages_enabled, tool_enabled
 from shared.jobs import list_jobs_for_user
 from shared.tool_meta import meta_for
 from shared.tools_catalog import (
@@ -229,6 +229,15 @@ def sitemap_xml():
             )
     except Exception:
         logger.warning("sitemap: failed to enumerate tool adapters", exc_info=True)
+
+    if example_pages_enabled():
+        from blueprints.tools import _example_entries  # noqa: PLC0415
+
+        urls.append((f"{base}/examples", "monthly", "0.6"))
+        for entry in _example_entries():
+            urls.append(
+                (f"{base}/examples/{entry['adapter'].slug}", "monthly", "0.5")
+            )
 
     # Render manually — Flask's jsonify + render_template are overkill
     # for a fixed XML shape and the templating cost isn't worth it.
