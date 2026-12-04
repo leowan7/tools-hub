@@ -19,10 +19,9 @@ Environment variables (set by ``tools/opendde/modal_app.py``):
     JOB_TIER        ``general`` | ``abag``
     OPENDDE_ROOT_DIR  runtime data root (checkpoint/ lives here, on the Volume)
 
-OpenDDE 2.0.0 writes .cif only (``runner/dumper.py`` ``_save_structure``, at tag
-v2.0.0) — one writer, no format flag — so globbing both formats is belt and
-braces rather than a guess, and mmCIF is best-effort converted to PDB for the
-viewer. The confidence file is likewise derived, not
+OpenDDE 1.0.0 writes .cif only — one writer, no format flag — so globbing both
+formats is belt and braces rather than a guess, and mmCIF is best-effort
+converted to PDB for the viewer. The confidence file is likewise derived, not
 guessed: ``runner/dumper.py`` writes one per sample beside the structure,
 carrying the same sample index. Per the standing "never parse in the container"
 rule, the COMPLETE output tree is tarred and parked on the raw Volume regardless
@@ -65,9 +64,8 @@ CHECKPOINTS = {
     "general": "opendde.pt",
     "abag": "opendde_abag.pt",
 }
-# Keys we try, in order, when reading a per-sample confidence JSON. OpenDDE writes
-# ranking_score / ptm / iptm / plddt at the top level of every summary
-# (``opendde/model/sample_confidence.py`` at tags v1.0.0 and v2.0.0), so
+# Keys we try, in order, when reading a per-sample confidence JSON. OpenDDE 1.0.0
+# writes ranking_score / ptm / iptm / plddt at the top level of every summary, so
 # each tuple hits on its FIRST candidate; the rest are tolerance for a rename. A
 # missing score renders as "—", never fails.
 _RANKING_KEYS = ("ranking_score", "ranking", "confidence", "score")
@@ -253,9 +251,12 @@ def _confidence_path(structure_path: Path) -> Path | None:
         {name}_summary_confidence_sample_{k}.json
 
     ``k`` is the sample's rank, not its sampling index — irrelevant to the join,
-    since both files carry the same one. Read from ``runner/dumper.py``
-    ``_save_structure`` and ``_save_confidence`` at upstream tag v2.0.0; the
-    same names were used by the 1.0.0 image this replaced.
+    since both files carry the same one. Verified against the pinned image and
+    not merely PyPI: the source tree in aurekaresearch/opendde:v1 self-reports
+    1.0.0 and its ``runner/dumper.py`` is byte-identical to the 1.0.0 wheel's
+    but for a two-line SPDX header that the 1.0.0 SDIST already carries — so the
+    image is a pre-header snapshot of that source, not a rebuild of it.
+    Convention unchanged in 1.0.3 and 1.1.1.
     """
     base, sep, idx = structure_path.stem.rpartition("_sample_")
     if not sep:
@@ -310,12 +311,7 @@ def collect_structures(out_dir: Path) -> list[Path]:
     """Glob predicted structures. Prefer mmCIF (AF3-class default); fall back to PDB.
 
     Picking one format per run avoids double-counting if both were ever emitted;
-    2.0.0 writes .cif only, so the PDB arm is contingency, not a live path.
-
-    ``glob`` skips dot-directories under ``**``, which keeps out the
-    ``.predictions-staging-*`` / ``.predictions-backup-*`` dirs upstream's
-    atomic write leaves if the process is killed mid-dump (test_opendde_pins.py). ``Path.rglob``
-    does not skip them: do not swap it in.
+    1.0.0 writes .cif only, so the PDB arm is contingency, not a live path.
     """
     cif = sorted(glob.glob(f"{out_dir}/**/*.cif", recursive=True)) + sorted(
         glob.glob(f"{out_dir}/**/*.mmcif", recursive=True)
@@ -337,10 +333,9 @@ def archive_raw_outputs(work_dir: str, dest: str | None = None) -> None:
     A container must never decide which fields are worth keeping. This one keeps
     four scalars per sample, so the local re-parse of this tar stays the source of
     truth for everything else OpenDDE emits — gpde, has_clash, num_recycles,
-    disorder and the chain_* matrices (atom-level full_data is not written:
-    run_opendde passes --need_atom_confidence false). Unconditional and
-    best-effort by design: it runs on every exit path (a run that folded
-    nothing is exactly the tree you need) and never raises.
+    disorder, the chain_* matrices, and atom-level full_data when it is asked
+    for. Unconditional + best-effort by design: it runs on every exit
+    path (a run that folded nothing is exactly the tree you need) and never raises.
 
     ``dest`` defaults to None and resolves to ``RAW_ARCHIVE_PATH`` on call, not
     at import: a ``dest: str = RAW_ARCHIVE_PATH`` default binds the constant's
@@ -409,17 +404,6 @@ def run_opendde(
         "-i", str(input_json),
         "-o", str(out_dir),
         "-n", MODEL_NAME,
-        # fp32 with TF32 on: the default of 1.0.0, the image this replaced, per
-        # upstream CHANGELOG 1.2.0, which moved the default to bf16.
-        "--dtype", "fp32",
-        "--enable_tf32", "true",
-        # Fail fast with no GPU; "auto" would fold on CPU until the timeout
-        # (opendde/utils/environment.py select_torch_device at v2.0.0).
-        "--device", "cuda",
-        # Skips the per-sample *_full_data_sample_*.json, which nothing here
-        # reads. Per-atom pLDDT still reaches the CIF B-factors
-        # (opendde/model/sample_confidence.py at v2.0.0).
-        "--need_atom_confidence", "false",
         "--use_msa", "false",
         "--use_template", "false",
         "--use_rna_msa", "false",
