@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Optional
 
-paper_citation: str = "Aureka AI Research, OpenDDE-Preview, arXiv 2026"
+paper_citation: str = (
+    "Aureka AI OpenDDE project, Folding, Reasoning, and Scaling "
+    "with Open-source Drug Discovery Engine, arXiv 2026"
+)
 paper_url: str = "https://arxiv.org/abs/2607.03787"
 github_url: str = "https://github.com/aurekaresearch/OpenDDE"
 comparison_one_liner: str = (
@@ -28,8 +31,8 @@ about: dict = {
         "bound small molecule, or any mix of those written into a "
         "single specification. Every atom is modelled, not just the "
         "protein backbone. It is the multi-molecule counterpart to "
-        "Boltz-2, which is faster but protein-only. OpenDDE, Aureka AI "
-        "Research, Apache-2.0."
+        "Boltz-2, which is faster but protein-only. We run OpenDDE 2.0 "
+        "from Aureka AI Research with the original Apache-2.0 weights."
     ),
     "when_to_use": [
         (
