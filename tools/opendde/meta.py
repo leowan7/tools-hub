@@ -118,13 +118,20 @@ PILOT: dict | None = None
 # ---------------------------------------------------------------------------
 # EXAMPLE — one real past run of this tool, rendered by
 # templates/components/worked_example.html above the tool's own results
-# partial. Captured from job 4a3e3203 on 2026-09-09; example/result.json
+# partial. Captured from job e291f753 on 2026-12-04, the first example
+# run on the OpenDDE 2.0.0 code with the v1 weights; example/result.json
 # is that job's payload as scripts/capture_example_result.py wrote it:
-# the script scrubs its SENSITIVE_KEYS list, provider_job_id among
-# them, and trims inline structure blobs. Neither touched these rows:
-# opendde emits no SENSITIVE_KEYS member per design and no inline blob
-# (the rows carry a pdb_key reference), so the scrub had nothing to take.
-# Checked against the shipped payload, not asserted.
+# the script scrubs its SENSITIVE_KEYS list and trims inline structure
+# blobs. On this capture it removed one top-level field, provider_job_id,
+# and no design row carried an inline blob (the rows carry a pdb_key
+# reference). The four static/example/opendde/*.pdb files are that job's
+# own outputs, fetched read-only from storage on 2026-12-07.
+#
+# THE SAME INPUT SCORED LOWER ON 2.0.0. The 1.0.0 capture (job 4a3e3203,
+# 2026-09-09, same chain, ligand and settings) ranked 0.47 to 0.67 with
+# pLDDT 42.8 to 52.9; this run ranks 0.27 to 0.35 with pLDDT 37.9 to 38.2.
+# Leo kept 2.0.0 live on 2026-12-04 knowing this. The narration below
+# describes this run only and calls none of its scores strong.
 # ---------------------------------------------------------------------------
 # ONLY NARRATE COLUMNS THE PAGE ACTUALLY SHOWS. opendde has NO entry in
 # shared/result_columns.py and none in shared/score_legends.py either, so
@@ -134,20 +141,11 @@ PILOT: dict | None = None
 # at the precision the TABLE prints (ranking 2dp, ipTM/pTM 3dp, pLDDT 1dp),
 # so every figure in the prose can be checked against the row above it.
 #
-# THIS IS THE SECOND CAPTURE, AND THE FIRST ONE TAUGHT A FALSE LESSON.
-# The first run used a 220-residue sequence that was NOT 3PTB chain A: three
-# residues were missing at PDB positions 184A, 188A and 221A -- every
-# insertion-coded position in the chain and nothing else -- which is what
-# a sequence extracted while ignoring insertion codes looks like. Verified
-# against the deposited file: chain A is 223 residues in both SEQRES and
-# ATOM, those three are its only insertion codes, and collapsing them
-# leaves exactly 220. An earlier version of this comment named 187 as the
-# third and called two of the three insertion-coded; both were wrong.
-# On that corrupted input pTM barely moved,
-# pLDDT sat flat near 50 and ANTI-correlated with the ranking, and seed 1 was
-# the best of four. Every one of those reverses on the real chain: pTM ranges
-# 0.433-0.625, pLDDT ranges 42.8-52.9 and tracks the ranking, and seed 1 is
-# the WORST of the four. Do not restore the old narration.
+# THE 3PTB CHAIN IS 223 RESIDUES. An earlier 1.0.0 capture used a
+# 220-residue sequence that dropped the chain's three insertion-coded
+# positions (184A, 188A, 221A), and its narration taught lessons that
+# reversed on the real chain. This run used the 223-residue chain; the
+# inputs_used note below keeps the warning for readers.
 #
 # WHY FOUR SEEDS AND ONE SAMPLE PER SEED. Samples-per-seed was tried at
 # 4 samples x 2 seeds and the eight predictions came back with only TWO
@@ -215,43 +213,42 @@ EXAMPLE: dict | None = {
             "Seeds",
             "4",
             "We ran four independent starting points, so four predictions "
-            "came back. This is the input that matters most here, and the "
-            "results below are the argument for it.",
+            "came back. A single seed gives you one prediction and nothing "
+            "to compare it against.",
         ),
         (
             "Diffusion steps",
             "200",
             "We left this at the upstream default of 200. More steps trade "
-            "compute for quality, and nothing about this run suggested it "
-            "was step-limited.",
+            "compute for quality.",
         ),
         (
             "Recycles",
             "10",
-            "We left this at the default of 10 as well. It is worth raising on a "
-            "complex that comes back geometrically incoherent, which this "
-            "one did not.",
+            "We left this at the default of 10 as well. More recycles also "
+            "trade compute for quality.",
         ),
     ],
     "what_came_back": (
-        "Four predictions came back in about three and a half minutes, and "
-        "they split cleanly <strong>two and two</strong>. The top pair "
-        "scores 0.67 and 0.66 on the ranking, and the bottom pair scores "
-        "0.48 and 0.47. ipTM runs 0.471 "
-        "to 0.689, pTM 0.433 to 0.625, and pLDDT 42.8 to 52.9."
+        "Four predictions came back in under two minutes, and all four "
+        "are <strong>low confidence</strong>. The ranking score runs from "
+        "0.27 to 0.35, ipTM from 0.270 to 0.367, and pTM from 0.264 to "
+        "0.281. pLDDT sits between 37.9 and 38.2 on every prediction."
     ),
     "how_to_read_it": (
-        "<li>All four columns put the same two predictions on top, at "
-        "ipTM 0.689 and 0.670 against 0.493 and 0.471.</li>"
-        "<li>Every pLDDT sits in the 40s or low 50s, so the ranking "
-        "holds among these four only.</li>"
-        "<li>The form&rsquo;s default single seed is the bottom row "
-        "here.</li>"
+        "<li>A pLDDT below 50 on every prediction means the model is "
+        "unsure of the structure throughout, so treat each of these as a "
+        "rough draft rather than a trustworthy pose.</li>"
+        "<li>The four ranking scores sit less than a tenth apart, so "
+        "the order of the rows says little about which pose is right.</li>"
+        "<li>The top row, at ipTM 0.367, is still a weak interface score. "
+        "Check a prediction like this against a known structure before "
+        "you rely on it.</li>"
     ),
-    "cost_usd": "0.86",
-    "runtime": "3.5 minutes",
+    "cost_usd": "0.40",
+    "runtime": "under 2 minutes",
     # Read by components/worked_example.html into the stub job's created_at so
     # a date-gated era notice knows when this ran. Job created_at, matching
     # the other examples' convention.
-    "ran_on": "2026-09-09T17:40:13Z",
+    "ran_on": "2026-12-04T16:11:41Z",
 }
