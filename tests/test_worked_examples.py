@@ -1404,6 +1404,8 @@ class TestExampleNumbersComeFromThePayload:
         "colabfold": 55.0,
         "af2": 73.0,
         "esmfold2-design": 306.0,
+        # job e291f753, gpu_seconds_used 98 (tools/opendde/meta.py EXAMPLE).
+        "opendde": 98.0,
         # 4944 s is what the boltzgen example's run consumed; the
         # settled charge for it is what that page must print. The figure
         # is NOT frozen: #211 re-billed at the GPU class the container
