@@ -131,7 +131,8 @@ def test_the_rebuild_carries_the_score_into_the_candidate(streamed, key, value):
 
 def test_the_rebuild_puts_n_hotspots_where_the_page_reads_it():
     """boltz2's against-bar denominator is ``c.n_hotspots`` at the record root
-    (templates/tools/boltz2_results.html:191), not a scores entry."""
+    -- read by the "Hotspot contacts" panel of
+    templates/tools/boltz2_results.html -- not a scores entry."""
     _, cand = _through_gates(BOLTZ2)
     assert cand.get("n_hotspots") == 5
     assert "n_hotspots" not in cand["scores"]
@@ -177,11 +178,44 @@ def test_a_kept_design_shows_the_score_on_its_results_page(
     )
 
 
-def test_a_kept_boltz2_design_counts_its_contacts_against_the_real_total(flask_app):
-    """The against-bar read "3 / <the hotspots the operator asked for>" on a
-    kept design, because the rebuilt row carried no n_hotspots to divide by."""
+def test_a_kept_boltz2_design_shows_its_contact_count_and_no_empty_grid(flask_app):
+    """What a kept boltz2 design shows, after the panel that used to print
+    "3 / 5" stopped drawing on a row with no contacted_residues.
+
+    The original defect this test was written for is still fixed one gate
+    earlier, and pinned there: n_hotspots survives the webhook allowlist
+    (test_the_sanitizer_keeps_the_score_its_pipeline_streams) and the rebuild
+    (test_the_rebuild_puts_n_hotspots_where_the_page_reads_it). What changed is
+    that the only surface which ever rendered it -- the "Hotspot contacts"
+    panel -- is now drawn only where the rows it lists carry
+    ``contacted_residues``, and gate 2 never carries that key:
+    ``_candidate_from_partial`` does not copy it even when the heartbeat
+    streamed it, which is why the panel used to draw a row of entirely empty
+    circles beside "3 / 5" for every recovered design.
+
+    So on a recovered page the denominator now has NO surface. The contact
+    count itself is not lost: it is a column of the candidate table, because
+    ``recovered_columns`` lists it from the rebuilt row's scores.
+    """
     _, cand = _through_gates(BOLTZ2)
+    assert "contacted_residues" not in cand
     html = _render(flask_app, "boltz2", {
         "candidates": [cand], "candidate_count": 1, "backfilled": True,
         "hotspots_requested": ["A:50", "A:51"]})
+    assert "Hotspot contacts" not in html
+    assert "3 / 5" not in html
+    cells = set(_CELL.findall(html))
+    assert any(c == "n_hotspot_contacts" and v.startswith("3")
+               for c, v in cells), sorted(cells)
+
+
+def test_a_kept_boltz2_design_that_did_carry_its_contacts_still_gets_the_grid(flask_app):
+    """The other direction, so hiding the panel cannot hide it from a row that
+    can fill it: give the rebuilt row the contacts and "3 / 5" comes back."""
+    _, cand = _through_gates(BOLTZ2)
+    cand["contacted_residues"] = ["A:50", "A:51", "A:52"]
+    html = _render(flask_app, "boltz2", {
+        "candidates": [cand], "candidate_count": 1, "backfilled": True,
+        "hotspots_requested": ["A:50", "A:51"]})
+    assert "Hotspot contacts" in html
     assert "3 / 5" in html, "the against-bar denominator is not the run's n_hotspots"

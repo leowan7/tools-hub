@@ -26,6 +26,7 @@
           <li><a href="{{ url_for('public.index') }}">Tools home</a></li>
           <li><a href="{{ url_for('tools.tools_comparison') }}">All tools</a></li>
           <li><a href="{{ url_for('public.showcase') }}">Showcase</a></li>
+          {% if example_pages_enabled() %}<li><a href="{{ url_for('tools.examples_index') }}">Example results</a></li>{% endif %}
           <li><a href="{{ url_for('public.pricing') }}">Pricing</a></li>
           {% if session.get('user_email') %}
             <li><a href="{{ url_for('jobs.jobs_list') }}">My runs</a></li>
