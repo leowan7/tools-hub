@@ -184,9 +184,6 @@
       {% endif %}
 
       <div style="margin-top:1rem;">
-        {% if not is_example %}
-        <a href="{{ clone_url }}" class="btn-secondary">Run again with different parameters</a>
-        {% endif %}
         {# pdb_b64 / pae_matrix_b64 come straight from run_pipeline.py;
            render as data-URI downloads so the user can pull the
            structure without us adding a server-side export route.
@@ -233,12 +230,6 @@
         No pLDDT returned. If this persists, check the input FASTA is
         between 10 and 600 aa and contains only canonical residues.
       </p>
-
-      {% if not is_example %}
-      <div style="margin-top:1rem;">
-        <a href="{{ clone_url }}" class="btn-secondary">Run again</a>
-      </div>
-      {% endif %}
     {% endif %}
 
     {% if runtime %}

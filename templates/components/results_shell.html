@@ -247,11 +247,6 @@
       {% else %}
         <p class="subtitle">No candidates returned. Try a longer preset or adjust parameters.</p>
       {% endif %}
-      {% if clone_url and not is_example %}
-        <div style="margin-top:1rem;">
-          <a href="{{ clone_url }}" class="btn-secondary">Run again with different parameters</a>
-        </div>
-      {% endif %}
     {% endif %}
     {% if gpu_seconds %}
       <p style="color:var(--text-secondary);font-size:.8rem;margin-top:1rem;">

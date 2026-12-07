@@ -16,7 +16,7 @@
   split_tools: seq[str]     — tools that ran at more than one preset on this
                               target; their rows carry a preset chip because
                               the slug alone does not name the cohort
-  clone_url  : str          — URL for "Run again" button (optional)
+  clone_url  : str          — unused since 2026-12-07; kept because components/results_shell.html passes the arguments after it positionally
   target_id  : str          — design_targets.id; switches exports to the target
                               AND makes the lab handoff post a target-wide
                               shortlist (migration 0040)
@@ -1408,13 +1408,6 @@
     </tbody>
   </table>
 </div>
-
-{# ── CTA bar ───────────────────────────────────────────────────── #}
-{% if clone_url and not is_example %}
-<div style="margin-top:1rem;">
-  <a href="{{ clone_url }}" class="btn-secondary">Run again with different parameters</a>
-</div>
-{% endif %}
 
 {# ── Lab submit modal ────────────────────────────────────────────
    Rendered in all three modes. Up to Phase 5.2 this was guarded by

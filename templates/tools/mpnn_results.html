@@ -140,9 +140,8 @@
        that rather than trusting it. #}
     {% if not example %}
     <div style="margin-top:1rem;">
-      <a href="{{ clone_url }}" class="btn-secondary">Run again with different parameters</a>
       {% if sequences %}
-        <a href="{{ url_for('jobs.export_csv', job_id=job.id) }}" class="btn-secondary" style="margin-left:0.5rem;">Download CSV</a>
+        <a href="{{ url_for('jobs.export_csv', job_id=job.id) }}" class="btn-secondary">Download CSV</a>
         <a href="{{ url_for('jobs.export_fasta', job_id=job.id) }}" class="btn-secondary" style="margin-left:0.5rem;">Download FASTA</a>
       {% endif %}
     </div>

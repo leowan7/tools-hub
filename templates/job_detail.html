@@ -491,7 +491,9 @@
       <a href="{{ url_for('campaigns.compute_campaigns_list') }}" class="btn-secondary">All full-size runs</a>
     {% endif %}
     <a href="{{ url_for('tools.tool_form', tool=job.tool) }}" class="btn-secondary">New run</a>
-    <a href="{{ url_for('tools.tool_form', tool=job.tool, clone_from=job.id) }}" class="btn-secondary">Clone to new run</a>
+    {% if job.status not in ('failed', 'timeout') %}
+      <a href="{{ url_for('tools.tool_form', tool=job.tool, clone_from=job.id) }}" class="btn-secondary" data-clone-link>Run again with these settings</a>
+    {% endif %}
     {% if job.status == 'succeeded' and share_allowed %}
       <button type="button" id="share-result-btn" class="btn-secondary"
               data-job-id="{{ job.id }}">Share this result</button>
