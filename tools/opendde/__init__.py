@@ -4,7 +4,8 @@ Modal app: ``ranomics-opendde-prod``. GPU: H100. Atomic primitive (a single
 Modal job, boltz2 shape) — NOT a compute campaign.
 
 Ion entities are part of OpenDDE's schema but are BLOCKED by this adapter: the
-v1 preview model cannot featurize them (see ION_UNSUPPORTED_MSG). Protein, DNA,
+v1 preview model could not featurize them (see ION_UNSUPPORTED_MSG). Not
+re-tested on the 2.0.0 code, which still runs the v1 weights. Protein, DNA,
 RNA and ligand all fold cleanly (verified at the O-1/O-2/O-3 + isolation canaries).
 
 OpenDDE (Aureka AI Research, Apache-2.0, preview released 2026-07-03) is an
@@ -109,9 +110,8 @@ ENTITY_KEYS = set(POLYMER_KEYS) | NONPOLYMER_KEYS
 # guaranteed failure. Protein / DNA / RNA / ligand all fold cleanly. Revisit when
 # upstream fixes ion featurization (or if we later enable the template path).
 ION_UNSUPPORTED_MSG = (
-    "Ion entities are not supported yet — the OpenDDE v1 preview model cannot "
-    "featurize ions. Remove the ion(s); protein, DNA, RNA, and ligand entities "
-    "are supported."
+    "Ion entities are not supported yet. Remove the ion(s); protein, DNA, RNA, "
+    "and ligand entities are supported."
 )
 
 JOB_NAME = "opendde_job"   # fixed, filesystem-safe; the pipeline globs recursively

@@ -16,7 +16,10 @@ GLOSSARY: dict[str, dict] = {
             "model to select the best sample; higher is more confident."
         ),
         "good_range": "higher is better (relative within a run)",
-        "citation": "Aureka AI Research, OpenDDE-Preview 2026",
+        "citation": (
+            "Aureka AI OpenDDE project, Folding, Reasoning, and Scaling "
+            "with Open-source Drug Discovery Engine, arXiv 2026"
+        ),
     },
     "ipTM": {
         "label": "ipTM",

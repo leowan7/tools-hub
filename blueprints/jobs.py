@@ -1858,7 +1858,8 @@ def job_candidate_pdb(job_id: str, filename: str):
        3D viewer's JS fetch on a same-origin URL).
     2. Inline ``tool_jobs.result.candidates[?].pdb_content_b64`` — scan
        candidates for one whose ``pdb_key`` matches and return the
-       decoded bytes.
+       decoded bytes. An ESMFold single fold's root ``pdb_b64`` is
+       read here as ``esmfold.pdb``.
 
     Returns 404 with a plain-text body when neither resolves. The
     ``Content-Disposition`` header lets ``<a download="...">`` render
@@ -1909,7 +1910,11 @@ def job_candidate_pdb(job_id: str, filename: str):
     # a request URL of either "designs/design_0.pdb" or "design_0.pdb".
     import posixpath  # noqa: PLC0415
     target_basename = posixpath.basename(filename) or filename
-    candidates = candidate_records(job.result)
+    # page_ordered_records, not candidate_records: an ESMFold single fold
+    # keeps its structure at the result root, and only page_ordered_records
+    # turns that into the "esmfold.pdb" row the exports name.
+    from shared.jobs import page_ordered_records  # noqa: PLC0415
+    candidates = page_ordered_records(job.tool, job.result)
     for cand in candidates:
         if not isinstance(cand, dict):
             continue

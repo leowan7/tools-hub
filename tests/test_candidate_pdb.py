@@ -170,6 +170,31 @@ class TestInlineFallback:
         assert resp.status_code == 404
 
 
+class TestEsmfoldSingleFold:
+    """A single ESMFold fold stores its structure as a root ``pdb_b64``, with
+    no candidates array; the exports call it ``esmfold.pdb`` (production job
+    eb94dfd2 returned 404 here)."""
+
+    def test_root_pdb_b64_is_served_as_esmfold_pdb(self, client, monkeypatch):
+        user_id = str(uuid.uuid4())
+        _login(client, user_id)
+        _patch_user_ctx(monkeypatch, user_id)
+        pdb_text = b"ATOM      1  N   ALA A   1\n"
+        job = _job(user_id=user_id)
+        job.tool = "esmfold"
+        job.result = {
+            "status": "COMPLETED",
+            "pdb_b64": base64.b64encode(pdb_text).decode(),
+            "sequence": "MKV",
+        }
+        _patch_job(monkeypatch, job)
+        monkeypatch.setattr(jobs_mod, "output_exists", lambda **_kw: False)
+
+        resp = client.get(f"/api/jobs/{job.id}/pdb/esmfold.pdb")
+        assert resp.status_code == 200
+        assert resp.data == pdb_text
+
+
 class TestPdbKeyPrefix:
     """Pipelines emit pdb_key as either ``"design_0.pdb"`` or
     ``"designs/design_0.pdb"`` — both must route to the same Storage
