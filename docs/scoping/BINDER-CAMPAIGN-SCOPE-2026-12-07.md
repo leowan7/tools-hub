@@ -3,12 +3,17 @@
 Date: 2026-12-07. Scoping only — no product code, no templates, no migrations,
 no GPU runs, no spend.
 
-Feature picked by Leo from `docs/growth/MARKET-ANALYSIS-2026-12-07.md:225-230`
+Feature picked by Leo from `docs/growth/MARKET-ANALYSIS-2026-12-07.md:224-229`
 ("One named chained pipeline: Scout -> design -> fold -> score -> shortlist",
 to be sold as "Binder campaign").
 
 Every claim below carries a `file:line`. Where something could not be verified
-from this repository it is labelled UNVERIFIED and repeated in section 6.
+from this repository it is labelled UNVERIFIED, and section 6 lists them.
+
+**One cite cannot be opened from this branch.**
+`docs/growth/MARKET-ANALYSIS-2026-12-07.md` is untracked and exists only in the
+main checkout at `C:/Users/lab/Documents/Claude_projects/tools-hub`. Read it by
+absolute path there; it is not in this branch and not on `origin/main`.
 
 ## 0. The headline, before the detail
 
@@ -126,7 +131,7 @@ funnel. Not reusable as the engine.**
 - Rendered from `blueprints/lab_projects.py:1441` (`campaigns/dashboard.html`)
   and `:1526` (`campaigns/detail.html`). The page title is "My Lab Projects"
   (`templates/campaigns/dashboard.html:2`); the subtitle reads "Scoping requests
-  you have submitted to the Ranomics CRO team" (`:7`).
+  you have submitted to the Ranomics CRO team" (`:8`).
 - Backed by `public.lab_campaigns`
   (`supabase/migrations/0011_lab_campaigns.sql:24-41`): `source_job_id`,
   `candidate_indices`, `assay_type` in `(yeast_display, mammalian_display,
@@ -199,7 +204,7 @@ money gate**, then land the user on `/jobs/compare`.
 
 So "design -> cofold -> score joined back" is **built, funded and shipped**. It
 is one button press, not automatic, and it requires `src.status == "succeeded"`
-(`blueprints/jobs.py:1538-1539`).
+(`blueprints/jobs.py:1536-1537`).
 
 ### 1.6 The multi-tool launch, which is parallel and not a chain
 
@@ -300,13 +305,13 @@ compute-campaign supported tools (`shared/compute_campaigns.py:59-88`).
 
 | Design tool | Scout -> it | it -> Boltz-2 | designed chain | campaign-able | Start minimum |
 | --- | --- | --- | --- | --- | --- |
-| `rfdiffusion` | yes | yes | yes | yes | derived from a 1-design run at the 120-aa pivot (`shared/wallet_guard.py:286-290`) |
+| `rfdiffusion` | yes | yes | yes | yes | derived from a 1-design run at the 120-aa pivot (`shared/wallet_guard.py:288-289`) |
 | `bindcraft` | yes | yes | yes | yes | **base hard cap, $8.00** (`shared/wallet_guard.py:274`; Leo 2026-10-16 at `:162-167`) |
-| `rfantibody` | yes | yes | yes | yes | flat $2.00 (`shared/wallet_guard.py:117`, `:281-282`) |
-| `pxdesign` | yes | yes | yes | yes | flat $2.00 (`shared/wallet_guard.py:116`, `:279-280`) |
-| `boltzgen` | yes | yes | yes | yes | $0 — no branch, falls through (`shared/wallet_guard.py:291-292`) |
+| `rfantibody` | yes | yes | yes | yes | flat $2.00 (`shared/wallet_guard.py:117`, `:282`) |
+| `pxdesign` | yes | yes | yes | yes | flat $2.00 (`shared/wallet_guard.py:116`, `:280`) |
+| `boltzgen` | yes | yes | yes | yes | $0 — no branch, falls through (`shared/wallet_guard.py:286-287`) |
 | `iggm` | yes | **no** | **no** | yes | base hard cap $3.00 (`shared/wallet_guard.py:274`) |
-| `rfd4` | **no** | yes | yes | **no** | flat $1.00 (`shared/wallet_guard.py:120`, `:283-284`) |
+| `rfd4` | **no** | yes | yes | **no** | flat $1.00 (`shared/wallet_guard.py:120`, `:284`) |
 | `proteina` | **no** | **no** | yes | yes | flat $1.00 (`shared/wallet_guard.py:113`) |
 | `esmfold2-design` | **no** | **no** | yes | **no** | base cap x `n_seeds` (`shared/wallet_guard.py:276-277`) |
 
@@ -330,7 +335,7 @@ Why this one:
    (`shared/wallet_guard.py:306-312`).
 2. **It fits the smallest top-up.** Chain start = RFdiffusion's derived minimum
    (approximately $1.13 — UNVERIFIED, see section 6 item 2; the repo gives the
-   derivation at `shared/wallet_guard.py:286-290`, not the number) plus
+   derivation at `shared/wallet_guard.py:288-289`, not the number) plus
    5 x $0.11 = $0.55, so roughly **$1.70**, inside the $5 minimum top-up.
    BindCraft's equivalent chain starts at $8.55, and
    `tests/test_signup_credit_covers_smallest_run.py` already pins that the $5
@@ -424,11 +429,15 @@ native `window.confirm` on a cancel button has previously wedged the tab so the
 cancel POST never fired. Do not reintroduce one.
 
 **Do not show a pre-run total.** Leo's standing rule is held in code:
-`tests/money_display_guard.py` and `tests/test_no_prerun_numbers_logged_in.py:78`
-assert that `templates/runs/new.html` and `static/js/preflight.js` print no raw
-pre-run money. A chain confirm screen is a new template and inherits that rule.
-The refusal copy is likewise pinned to **name no amount**
-(`shared/compute_campaigns.py:1664-1670`).
+`tests/test_no_prerun_numbers_logged_in.py:1-12` enforces it, and `:78` is where
+`templates/runs/new.html` and `static/js/preflight.js` enter its scan list. A
+chain confirm screen is a new template and inherits that rule. Separately, any
+money a confirm screen *does* render above a consent checkbox must come from a
+server-side printed string rather than being re-derived in the template
+(`tests/money_display_guard.py:1-9`).
+The insufficient-funds refusal is likewise pinned to **name no amount**
+(`shared/compute_campaigns.py:1653-1661`; the verification message deliberately
+does print a threshold, `:1664-1667`).
 
 ### 3.2 Showing failure partway through
 
@@ -495,10 +504,12 @@ chain is heterogeneous by definition.
   - `tool_jobs.campaign_label`, a free-form grouping string already set by the
     refold spawn to `validation-of-<srcid>` (`shared/jobs.py:722`, `:1416`,
     `:1431`; `blueprints/jobs.py:1582`).
-  - underscore-prefixed `inputs` keys, which `create_job` strips from shared
-    params and which already carry exactly this kind of provenance —
-    `_refold_of_job_id`, `_campaign_label`, `_pdb_storage_path`
-    (`blueprints/jobs.py:1392-1393`, `:1444-1447`).
+  - underscore-prefixed `inputs` keys, the established convention for
+    provenance that is not a tool parameter — `_refold_of_job_id`,
+    `_campaign_label`, `_pdb_storage_path`
+    (`blueprints/jobs.py:1392-1393`, `:1444-1447`). The settle and cap-math
+    paths are what skip the prefix (`shared/jobs.py:2726`, `:2877`);
+    `create_job` itself does not filter on it.
 
   Reading them back is a single jsonb-filtered query, the pattern
   `shared/refold_scores.py:19-23` already uses on
@@ -614,9 +625,9 @@ Tests:
 - Step 1 failing spawns no step 2, and the chain page reports the partial state
   with step 1's designs still listed.
 - The terminal hook is a no-op for a cancelled or refunded step 1.
-- The money-display guards pass on both new templates
-  (`tests/money_display_guard.py`,
-  `tests/test_no_prerun_numbers_logged_in.py`).
+- No pre-run figure on either new template
+  (`tests/test_no_prerun_numbers_logged_in.py`), and any rendered money comes
+  from a server-printed string (`tests/money_display_guard.py`).
 - `tests/test_deploy_paths_exclusions.py` and
   `tests/test_deploy_trigger_covers_dockerfile_copies.py` still pass — they
   will, since nothing under `tools/**` changes.
@@ -647,7 +658,7 @@ Migration: **yes, one.** GPU run: one per new chain. Effort: **5-8 days.**
   migration 0039), which also makes a chain findable in the existing target
   fan-in.
 - Observed quantity ranges on the confirm screen (market analysis item 5,
-  `MARKET-ANALYSIS-2026-12-07.md:252-256`) — the only honest way to answer
+  `MARKET-ANALYSIS-2026-12-07.md:245-250`) — the only honest way to answer
   "what do I get" without quoting a price.
 - Email on chain completion, reusing `_notify_campaign_finished`
   (`shared/compute_campaigns.py:2457`).
@@ -660,7 +671,7 @@ Effort: **4-7 days**, mostly copy and surface.
 
 **Q1. Is the default chain RFdiffusion or BindCraft?** BindCraft is the better
 designer by reputation; RFdiffusion is the one a $5 top-up can start ($8.00
-versus roughly $1.13, `shared/wallet_guard.py:274` and `:286-290`), and
+versus roughly $1.13, `shared/wallet_guard.py:274` and `:288-289`), and
 `tests/test_signup_credit_covers_smallest_run.py` already pins that the $5
 minimum cannot start BindCraft.
 **Recommendation: RFdiffusion as the default, BindCraft offered as the
@@ -713,7 +724,7 @@ market analysis says distinguishes the hub, and the pattern already exists.**
    to a chain.
 2. **The ~$1.13 RFdiffusion start minimum** quoted in section 2.4 comes from
    memory of the 2026-10-15 live test, not from this repository. The repo gives
-   the derivation (`shared/wallet_guard.py:286-290`), not the number. Recompute
+   the derivation (`shared/wallet_guard.py:288-289`), not the number. Recompute
    it before putting it in a gate.
 3. **Whether Scout runs in-process or as a separate service in production.**
    `scout_bp` is registered in this app (`app.py:163`, `:856`), but
@@ -732,6 +743,9 @@ market analysis says distinguishes the hub, and the pattern already exists.**
    `scout/handoff.py:50-64` gives reasons for `esmfold2-design`, `opendde` and
    `boltz2`, and says nothing about `rfd4` or `proteina`. That may be an
    oversight rather than a decision. A follow-up, not part of this scope.
-6. **The two cancel cautions in section 3.1** (a cancel before the first
+6. **RFdiffusion's design yield.** The "2 of 8 runs produced no binder" figure
+   in section 2.4 and Q3 comes from memory, not from any record in this
+   repository. Treat it as a reason to validate, not as a measurement.
+7. **The two cancel cautions in section 3.1** (a cancel before the first
    heartbeat is $0 with the full hold returned; a native `window.confirm` once
    wedged a cancel POST) come from memory, not from code read in this session.
