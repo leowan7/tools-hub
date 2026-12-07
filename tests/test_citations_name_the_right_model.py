@@ -728,10 +728,10 @@ def test_a_glossary_citation_names_the_right_paper_for_the_model_it_labels() -> 
       year -- and nothing here reached it. CONTEXT_BARS is the repo-wide
       matcher, and it holds names rather than years.
     * A citation with NO parenthetical label is invisible to both halves.
-      GLOSSARY has FOUR today, two of which name a model this platform
+      GLOSSARY has THREE today, two of which name a model this platform
       serves: "Stark et al., bioRxiv 2025." (BoltzGen) and the OpenDDE
-      paper cited by its arXiv title (opendde). The other two cite method
-      papers that have no model label to give. Counted by running the
+      paper cited by its arXiv title (opendde). The other one cites a method
+      paper that has no model label to give. Counted by running the
       matcher, not estimated -- an earlier draft of this bullet said one.
     """
     assert GLOSSARY, "the glossary is empty -- this guard would vacuously pass"

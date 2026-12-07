@@ -118,8 +118,8 @@ PILOT: dict | None = None
 # ---------------------------------------------------------------------------
 # EXAMPLE — one real past run of this tool, rendered by
 # templates/components/worked_example.html above the tool's own results
-# partial. Captured from job e291f753 on 2026-12-04, the first example
-# run on the OpenDDE 2.0.0 code with the v1 weights; example/result.json
+# partial. Captured from job e291f753 on 2026-12-04, a run on the
+# OpenDDE 2.0.0 code with the v1 weights; example/result.json
 # is that job's payload as scripts/capture_example_result.py wrote it:
 # the script scrubs its SENSITIVE_KEYS list and trims inline structure
 # blobs. On this capture it removed one top-level field, provider_job_id,
