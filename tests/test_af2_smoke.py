@@ -362,7 +362,7 @@ def test_clone_reconstructs_fasta_textarea_from_fasta_records(
     row; the clone flow loads ``inputs`` into ``pre_fill``. The form
     must reconstruct a human-readable textarea value from
     ``fasta_records`` when ``fasta`` is absent from pre_fill —
-    otherwise the "Run again with different parameters" link opens an
+    otherwise the run page's "Run again with these settings" link opens an
     empty textarea (Codex P2)."""
     from types import SimpleNamespace
 
