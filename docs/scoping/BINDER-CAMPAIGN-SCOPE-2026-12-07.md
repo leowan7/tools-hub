@@ -1,7 +1,11 @@
 # Scope: the one-click binder campaign
 
-Date: 2026-12-07. Scoping only — no product code, no templates, no migrations,
-no GPU runs, no spend.
+Date: 2026-12-07; decisions added 2026-12-08. Scoping only — no product code,
+no templates, no migrations, no GPU runs, no spend.
+
+**All six open questions are now settled — see section 5.** Sections 2.4, 3.4
+and 4 have been rewritten to match; nothing in this document is still waiting
+on a decision.
 
 Feature picked by Leo from `docs/growth/MARKET-ANALYSIS-2026-12-07.md:224-229`
 ("One named chained pipeline: Scout -> design -> fold -> score -> shortlist",
@@ -315,44 +319,80 @@ compute-campaign supported tools (`shared/compute_campaigns.py:59-88`).
 | `proteina` | **no** | **no** | yes | yes | flat $1.00 (`shared/wallet_guard.py:113`) |
 | `esmfold2-design` | **no** | **no** | yes | **no** | base cap x `n_seeds` (`shared/wallet_guard.py:276-277`) |
 
-Five tools clear all four columns: `rfdiffusion, bindcraft, rfantibody,
-pxdesign, boltzgen`.
+Five tools clear all four columns as they stand: `rfdiffusion, bindcraft,
+rfantibody, pxdesign, boltzgen`. `rfd4` clears three and fails only the Scout
+handoff column, which D1 closes with a one-line addition (section 2.4), making
+six.
 
-### 2.4 Recommended default chain
+### 2.4 The chain the customer chooses (Leo, 2026-12-08)
 
-**Epitope Scout -> RFdiffusion (pilot) -> Boltz-2 cofold of the top 5 designs ->
-designed-chain quality panel plus a server-side ranking.**
+Leo's ruling: do not pick one designer. Use the newest, state-of-the-art
+designers, and take account of what the customer actually wants -- a nanobody
+(VHH) or a mini-protein binder. The shape of the binder is a fork in the TOOL
+SET, not a preset of one tool, so the campaign asks which shape and lists the
+designers that serve it.
 
-Why this one:
+**Do not build a new list.** `shared/tool_chooser.py` already asks exactly this
+question. Its question 2 is "what shape of binder do you want back", with
+options `mini-protein`, `nanobody`, `scfv`, `peptide` and `unsure`
+(`shared/tool_chooser.py:68-74`), resolved against one typed table whose every
+entry cites the tool's own copy (`:106-325`). The claims a customer acts on are
+read off the enforcing code path, and `tests/test_tool_chooser.py` asserts the
+chooser and the gate cannot drift (`shared/tool_chooser.py:19-34`). `/tools`,
+which renders it, needs no login and carries no `noindex`
+(`blueprints/tools.py:2878-2879`), so strangers already answer this question.
 
-1. **Every hop already has code.** Scout -> `rfdiffusion` is in
-   `VALID_HANDOFF_TOOLS` (`scout/handoff.py:65-74`); `rfdiffusion` -> `boltz2`
-   is in `SOURCE_TOOLS` x `DESTINATION_TOOLS` (`shared/refold.py:27-42`,
-   `:46-56`); `rfdiffusion` has an identifiable designed chain (section 2.2);
-   and Boltz-2 is the **only** destination with a measured per-fold money anchor
-   ($0.11, `shared/wallet_guard.py:126`, `:292-321`). ColabFold and ESMFold
-   would put a $0 hole in the middle of a funded chain
-   (`shared/wallet_guard.py:306-312`).
-2. **It fits the smallest top-up.** Chain start = RFdiffusion's derived minimum
-   (approximately $1.13 — UNVERIFIED, see section 6 item 2; the repo gives the
-   derivation at `shared/wallet_guard.py:288-289`, not the number) plus
-   5 x $0.11 = $0.55, so roughly **$1.70**, inside the $5 minimum top-up.
-   BindCraft's equivalent chain starts at $8.55, and
-   `tests/test_signup_credit_covers_smallest_run.py` already pins that the $5
-   minimum cannot start BindCraft at all (`shared/wallet_guard.py:166-167`). A
-   one-click campaign a new user cannot afford is not a funnel.
-3. **Boltz-2 cofolds against the real antigen** — same target, orthogonal
-   predictor, the strongest signal available (`shared/refold.py:46-51`) — and
-   its scores already read back onto the design rows with no new column
-   (`shared/refold_scores.py`).
+Shape to designers, read off that table:
 
-Offer **BindCraft** as an explicitly-more-expensive second option rather than the
-default. Do **not** offer `iggm` (no identifiable designed chain, so the quality
-panel cannot describe its output) or `rfd4` (not reachable from Scout).
+| Shape | Designers the chooser returns | Can run as a chain today |
+| --- | --- | --- |
+| `mini-protein` | rfdiffusion, bindcraft, pxdesign, boltzgen, proteina, rfd4, esmfold2-design | all but `proteina` and `esmfold2-design`; `rfd4` needs one line (below) |
+| `nanobody` | boltzgen, rfantibody | both |
+| `scfv` | esmfold2-design | none -- it takes a target SEQUENCE, so Scout cannot reach it |
 
-Known risk, stated rather than hidden: RFdiffusion's design yield on this hub is
-weak — memory records 2 of 8 runs producing no binder (UNVERIFIED from the repo).
-That is a product-quality question for Leo (Q3), not a plumbing one.
+**Decision: the campaign lists only the chain-capable designers, and `rfd4`
+joins them.** So the lists are:
+
+* **Nanobody / VHH** -- `rfantibody` (dedicated single-domain designer,
+  `tools/rfantibody/__init__.py:192-196`; Bennett et al., Nature 2026,
+  `tools/rfantibody/meta.py:42`) and `boltzgen`'s `nanobody-anything` protocol
+  (`tools/boltzgen/__init__.py:38-42`,
+  `templates/tools/boltzgen_form.html:185`).
+* **Mini-protein** -- `rfd4` (newest on the hub: Corley et al., 2026, a
+  preprint with no DOI, `tools/rfd4/meta.py:30-42`), `boltzgen`
+  (Stark et al., bioRxiv 2025, `tools/boltzgen/meta.py:23-24`), `bindcraft`
+  (Pacesa et al., Nature 2025), `pxdesign` and `rfdiffusion`.
+
+`proteina` is absent because both its ends are closed (section 2.5), and no
+scFv chain exists in phase 1.
+
+**The one-line change `rfd4` needs.** It is missing from
+`VALID_HANDOFF_TOOLS` (`scout/handoff.py:65-74`) while meeting that set's own
+stated membership test -- "its form has a target-structure upload, a
+target-chain field, and a field for the residues"
+(`scout/handoff.py:50-64`). Its form has all three under the standard names:
+`target_pdb`, `target_chain`, `hotspot_residues`
+(`templates/tools/rfd4_form.html:169-192`), and its `validate` REFUSES a submit
+with no hotspots (`tools/rfd4/__init__.py:156-162`), which is precisely what
+Scout supplies. The set lists reasons for excluding `esmfold2-design`,
+`opendde` and `boltz2` and says nothing about `rfd4`, so this is the oversight
+section 6 item 5 already flagged. Adding it is one line plus its entry in
+`tests/test_scout_handoff_prefill.py`.
+
+**Caveat to state on the nanobody list.** `boltzgen`'s nanobody path has never
+been run through this app. Leo's 2026-11-13 ruling on #514 was "strip both,
+keep nanobody, fix its wording", and that commit records that the live nanobody
+proof was filed as deferred in two handoff docs and never recorded since
+(`e9848c4e`, and the surviving note at `tools/boltzgen/__init__.py:25-37`).
+`boltzgen` also has no start-minimum branch, so it falls through to $0
+(`shared/wallet_guard.py:286-287`) -- a named gap, not a measurement
+(`:306-312`), which means a drained balance can start a BoltzGen chain that
+stops with nothing. `rfantibody`, at $2.00, cannot.
+
+Chain cost, design start minimum plus five Boltz-2 folds at $0.11: `boltzgen`
+about $0.55, `rfd4` about $1.55, `pxdesign` and `rfantibody` about $2.55,
+`bindcraft` about $8.55. Only `bindcraft` is outside a $5 minimum top-up.
+
 
 ### 2.5 Chains that are NOT real today
 
@@ -520,6 +560,9 @@ chain is heterogeneous by definition.
 
 ### 3.4 Is a schema change needed?
 
+**Settled by D5: no, in either phase.** The sketch below is kept as a record of
+what was considered and is withdrawn, not deferred.
+
 **Phase 1: no.** Nothing in option (B) writes a column that does not exist.
 
 **Phase 2, only if we take option (A) or add a parent status.** Two precedents
@@ -587,13 +630,14 @@ reads. If it ever becomes unavoidable it needs an idle-fleet window.
 Effort figures are rough developer-days for one session in this repository, and
 exclude Leo's review and any GPU validation wait.
 
-### Phase 1 — "Binder campaign" for one chain, two steps, no migration
+### Phase 1 — "Binder campaign", two steps, no migration
 
-**The smallest thing a customer could actually use:** from a finished Epitope
-Scout feasibility result, one button that runs RFdiffusion at pilot size and,
-when it succeeds, automatically cofolds its top 5 designs on Boltz-2 and lands
-the user on one page showing the designs, the cofold scores and the
-designed-chain quality panel.
+**Gated on D3 passing.** The smallest thing a customer could actually use:
+from a finished Epitope Scout feasibility result, the customer says whether
+they want a nanobody or a mini-protein, picks a designer from the chain-capable
+list for that shape (section 2.4), and one button runs it at pilot size and,
+on success, automatically cofolds its top 5 designs on Boltz-2 and lands them
+on one page showing the designs ranked by the cofold score.
 
 Files touched:
 
@@ -614,9 +658,12 @@ Files touched:
 - `blueprints/jobs.py` — extract the spawn-loop body of `job_refold`
   (`:1583-1590`) so the hook can call it without a request context. No
   behaviour change to the existing route.
-- `templates/` — one chain page and one confirm screen. Full-sentence copy, no
-  pre-run dollar figure, no pass/fail language on the quality panel
-  (`shared/design_quality.py:35-47`).
+- `templates/` — one chain page and one confirm screen, each with an anonymous
+  and a signed-in render (D6). The confirm screen carries the shape question and
+  the per-designer list. Full-sentence copy, no pre-run dollar figure, and no
+  pass/fail language (`shared/design_quality.py:35-47`).
+- `scout/handoff.py` — add `rfd4` to `VALID_HANDOFF_TOOLS` (one line), plus its
+  entry in `tests/test_scout_handoff_prefill.py`.
 
 Tests:
 
@@ -635,16 +682,17 @@ Tests:
 Migration: **none.** GPU run: **one paid end-to-end validation**, Leo-approved
 per job, roughly $1.70 at the figures in section 2.4. Effort: **4-6 days.**
 
-### Phase 2 — the chain object, resume, and a second chain
+### Phase 2 — widen the lists and close the gaps
 
-Only if phase 1 lands and is used.
+Only if phase 1 lands and is used. **No migration** (D5) and **no resume path**
+(D2), both of which this phase originally carried.
 
-- The `design_chains` migration sketched in section 3.4, hand-applied by Leo
-  before the code deploys (`0036_campaign_pause_columns.sql:17-21`).
-- Resume after a top-up, reusing the pause/resume shape
-  (`shared/compute_campaigns.py:2525-2558`).
-- BindCraft as a second chain, behind its $8.00 start minimum, with copy that
-  says so in full sentences.
+- BindCraft on the mini-protein list, behind its $8.00 start minimum, with copy
+  that says so in full sentences — it is the one chain a $5 top-up cannot begin.
+- A measured start minimum for `boltzgen`, closing the $0 gap
+  (`shared/wallet_guard.py:306-312`) so a drained balance cannot start its
+  chain, and a first live run of its nanobody path before that path is
+  advertised as one-click (section 2.4's caveat).
 - A server-side ranking by the Boltz-2 cofold score, so hop 3 is real, plus a
   one-click handoff into the existing wet-lab intake
   (`shared/campaigns.py:240`).
@@ -667,51 +715,70 @@ Effort: **4-7 days**, mostly copy and surface.
 
 ---
 
-## 5. Questions for Leo, each with a recommendation
+## 5. Decisions taken (Leo, 2026-12-08)
 
-**Q1. Is the default chain RFdiffusion or BindCraft?** BindCraft is the better
-designer by reputation; RFdiffusion is the one a $5 top-up can start ($8.00
-versus roughly $1.13, `shared/wallet_guard.py:274` and `:288-289`), and
-`tests/test_signup_credit_covers_smallest_run.py` already pins that the $5
-minimum cannot start BindCraft.
-**Recommendation: RFdiffusion as the default, BindCraft offered as the
-higher-minimum option.**
+All six open questions were settled in one session. Where a decision supersedes
+an earlier recommendation in this document, the superseded text has been
+rewritten rather than left standing.
 
-**Q2. One gate at the start, or a second gate before the fold?** The chain can
-either ask for design plus fold money up front — one commitment, but the user
-may be refused for money they would not spend if step 1 yields nothing — or gate
-the fold again at the spawn, as `refold_gate` does today
-(`shared/wallet_guard.py:323`). The second is already built and already correct.
-**Recommendation: show ONE commitment at the start and keep `refold_gate` at the
-spawn as the real guard. If the balance has drained by then, the chain ends as
-"designs delivered, scoring not funded" with a top-up link.**
+**D1. The customer picks the shape; the campaign lists the designers that serve
+it, and only the ones that can run end to end.** Leo: use the newest,
+state-of-the-art designers and take account of whether the customer wants a VHH
+or a mini-protein. Reuses `shared/tool_chooser.py` rather than adding a second
+list. `rfd4` joins the Scout handoff set (one line). Full detail and the lists
+are in section 2.4, which replaces the single-default recommendation this
+document originally carried.
 
-**Q3. RFdiffusion's design yield.** Memory records RFdiffusion producing no
-binder in 2 of 8 runs on this hub (UNVERIFIED from the repo). A one-click
-campaign that usually returns nothing usable is worse than a tool menu.
-**Recommendation: before phase 1 ships, one Leo-approved paid validation run of
-the exact default chain. If it yields nothing, switch the default to BindCraft
-and accept the higher minimum.**
+**D2. One commitment at the start; the existing gate does the real work before
+scoring.** There is no escrow to reserve against
+(`0034_compute_campaigns.sql:19-29`), so a single commitment can only ever be a
+balance check. `refold_gate` stays where it is, before any Modal submit
+(`shared/wallet_guard.py:323-375`). A chain whose balance has drained by the
+time the designs land ends as "designs delivered, scoring not funded" with a
+top-up link. No second confirm, and nothing is held up front.
 
-**Q4. What does the final step claim?** `shared/design_quality.py:35-47` forbids
-pass/fail copy, and `GATE_COLUMNS` deliberately excludes the developability pair
-from the bar (`shared/score_legends.py:1527`).
-**Recommendation: call the final step "ranked by the Boltz-2 cofold score" and
-name the number. Never "shortlist", never "recommended", no verdict words.**
+**D3. Prove step 2 before building anything, with no new code.** Nothing in
+this repository shows a Boltz-2 cofold ever spawned off a design run, so the
+money gate, the spawn, the cofold against the staged antigen and the score
+join-back are all merged and unexercised (`72d25895`; section 6 item 4). The
+existing second-opinion-fold button on a finished design run exercises all four
+(`blueprints/jobs.py:1509`), at about $0.55 for five designs. Leo approved that
+one job. If it fails, phase 1 does not start until it is fixed.
 
-**Q5. Approve the phase-2 `design_chains` shape (section 3.4) before any code is
-written**, since Leo applies migrations by hand and the 0036 precedent requires
-the schema to land before the deploy.
-**Recommendation: approve the shape now, defer applying it until phase 1 has
-real usage.**
+**D4. The final screen ranks by the cofold score and states no pass count.**
+Ordered by the Boltz-2 score, the number shown per design, and no
+"how many passed" figure. So the chain page calls neither
+`count_candidates_meeting_bar` (`shared/jobs.py:642`) nor the quality-card
+helper (`blueprints/campaigns.py:916-968`), which also keeps it clear of the
+trap that `shared/score_legends.py:1527` names: a design tool's own ipTM is not
+the cofold quantity, so two bars on one screen read as a contradiction. The
+no-pass-or-fail rule (`shared/design_quality.py:35-47`) is satisfied by
+construction.
 
-**Q6. Does the chain confirm screen render for anonymous visitors?** Tool forms
-already render logged-out with a sign-in CTA
-(`blueprints/tools.py:1422-1452`), which is a working SEO surface.
-**Recommendation: yes — logged-out readable, no submit. It is the demo the
-market analysis says distinguishes the hub, and the pattern already exists.**
+**D5. No database table, in either phase.** The chain is built from
+`tool_jobs.campaign_label` plus the underscore-`inputs` provenance keys and read
+back with the jsonb filter `shared/refold_scores.py:19-23` already uses.
+Revisit only if something concrete needs it, such as an admin view. D2 removed
+the paused state a table would have tracked and D4 removed the rollup it would
+have stored, so section 3.4's `design_chains` sketch is **withdrawn, not
+deferred** -- it is kept there only as a record of what was considered.
+**Nothing for Leo to apply by hand in phase 1 or phase 2.**
 
----
+**D6. The campaign page is public and indexable.** Same two-render pattern as
+the tool forms: strangers read the whole page and answer the shape question, the
+submit control becomes a sign-in link, and the SEO title and description are
+added on the anonymous render only (`blueprints/tools.py:1422-1452`). Nothing
+leaks, because no money figure appears before a run in any case (section 3.1).
+
+### What these decisions changed about the build
+
+D4 and D5 both removed work. The phase 1 slice is now smaller than section 4
+originally scoped: no counting code on the chain page, no migration in any
+phase, and no pause or resume logic. D1 added work: a shape question on the
+confirm screen, one line in the Scout handoff set, and per-designer copy for up
+to five mini-protein and two nanobody options. Net effect on phase 1 is roughly
+flat, and phase 2 loses its migration and its resume path entirely.
+
 
 ## 6. What could not be settled from the repository
 
@@ -722,10 +789,12 @@ market analysis says distinguishes the hub, and the pattern already exists.**
    `shared/compute_campaigns.py:63-70` warns in as many words not to trust its
    own comment about `proteina`'s flag. Check the live values before committing
    to a chain.
-2. **The ~$1.13 RFdiffusion start minimum** quoted in section 2.4 comes from
-   memory of the 2026-10-15 live test, not from this repository. The repo gives
-   the derivation (`shared/wallet_guard.py:288-289`), not the number. Recompute
-   it before putting it in a gate.
+2. **The ~$1.13 RFdiffusion start minimum** comes from memory of the 2026-10-15
+   live test, not from this repository. The repo gives the derivation
+   (`shared/wallet_guard.py:288-289`), not the number. Recompute it before
+   putting it in a gate. Less load-bearing after D1, since RFdiffusion is one
+   option in a list rather than the default, but its chain cost is still quoted
+   in section 2.4.
 3. **Whether Scout runs in-process or as a separate service in production.**
    `scout_bp` is registered in this app (`app.py:163`, `:856`), but
    `scout/handoff.py:34` redirects to a `TOOLS_ORIGIN` env var and its module
@@ -737,15 +806,23 @@ market analysis says distinguishes the hub, and the pattern already exists.**
    refold path and its gate are merged (`72d25895`, #506), but no run record in
    this repository shows the chain exercised end to end. Treat phase 1's
    validation run as the first.
-5. **Whether `rfd4` belongs in the Scout handoff set.** It has an identifiable
-   designed chain, a $1.00 start minimum and a working Boltz-2 leg, and it is
-   absent from `VALID_HANDOFF_TOOLS` with no recorded reason —
-   `scout/handoff.py:50-64` gives reasons for `esmfold2-design`, `opendde` and
-   `boltz2`, and says nothing about `rfd4` or `proteina`. That may be an
-   oversight rather than a decision. A follow-up, not part of this scope.
+5. **Why `rfd4` was left out of the Scout handoff set.** SETTLED as an action
+   by D1 — it is being added — but the original reason is still unknown.
+   `scout/handoff.py:50-64` gives reasons for excluding `esmfold2-design`,
+   `opendde` and `boltz2` and says nothing about `rfd4` or `proteina`, and
+   `rfd4` meets the set's own membership test. Treated as an oversight. If it
+   was in fact deliberate, that reason is not in this repository.
 6. **RFdiffusion's design yield.** The "2 of 8 runs produced no binder" figure
-   in section 2.4 and Q3 comes from memory, not from any record in this
-   repository. Treat it as a reason to validate, not as a measurement.
-7. **The two cancel cautions in section 3.1** (a cancel before the first
+   comes from memory, not from any record in this repository. Treat it as a
+   reason to validate, not as a measurement. D1 made it less consequential:
+   RFdiffusion is now one option among five mini-protein designers rather than
+   the default, so a customer who picks it is making their own choice.
+7. **Whether BoltzGen's nanobody path has ever run through this app.** The
+   evidence in the repo is negative but indirect: `e9848c4e` records the live
+   nanobody proof as deferred in two handoff docs with nothing later recording
+   it, and `tools/boltzgen/__init__.py:25-37` keeps that note. Absence of a
+   record is not proof it never ran. It is on the nanobody list under D1, so
+   this matters — confirm before the path is advertised as one-click.
+8. **The two cancel cautions in section 3.1** (a cancel before the first
    heartbeat is $0 with the full hold returned; a native `window.confirm` once
    wedged a cancel POST) come from memory, not from code read in this session.
