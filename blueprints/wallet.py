@@ -1020,29 +1020,38 @@ def _wechat_pay_enabled_global() -> bool:
     return wechat_pay_enabled()
 
 
-def _wechat_pay_on(view):  # noqa: ANN001, ANN202
-    """404 the WeChat Pay routes for a signed-in caller unless WECHAT_PAY_ENABLED is on."""
+@wallet_bp.app_template_global("alipay_enabled")
+def _alipay_enabled_global() -> bool:
+    from shared.feature_flags import alipay_enabled  # noqa: PLC0415
+
+    return alipay_enabled()
+
+
+def _flag_on(flag):  # noqa: ANN001, ANN202
+    """404 the wrapped route for a signed-in caller unless ``flag()`` is true."""
     from functools import wraps  # noqa: PLC0415
 
-    @wraps(view)
-    def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        from shared.feature_flags import wechat_pay_enabled  # noqa: PLC0415
+    def decorator(view):  # noqa: ANN001, ANN202
+        @wraps(view)
+        def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            if not flag():
+                abort(404)
+            return view(*args, **kwargs)
 
-        if not wechat_pay_enabled():
-            abort(404)
-        return view(*args, **kwargs)
+        return wrapped
 
-    return wrapped
+    return decorator
 
 
-@wallet_bp.route("/account/wallet/wechat/quote", methods=["POST"])
-@login_required
-@_wechat_pay_on
-def wallet_wechat_quote():
+_wechat_pay_on = _flag_on(_wechat_pay_enabled_global)
+_alipay_on = _flag_on(_alipay_enabled_global)
+
+
+def _yuan_quote_page(session_key: str, template: str):  # noqa: ANN202
     """Show the yuan price for a USD top-up before any payment is created.
 
-    The quote is kept in the signed session so the confirm step charges
-    exactly what this page showed.
+    The quote is kept in the signed session under ``session_key`` so the
+    confirm step charges exactly what this page showed.
     """
     from billing.wechat import make_quote  # noqa: PLC0415
 
@@ -1056,8 +1065,42 @@ def wallet_wechat_quote():
     quote, err = make_quote((request.form.get("amount_usd") or "").strip())
     if err or not quote:
         return _topup_error_redirect(err or "Could not price the top up.")
-    session["wechat_quote"] = quote
-    return render_template("wallet/wechat.html", quote=quote, pi=None)
+    session[session_key] = quote
+    return render_template(template, quote=quote, pi=None)
+
+
+def _confirmed_yuan_quote(session_key: str):  # noqa: ANN202
+    """Return ``(user_id, quote, None)`` for the quote this POST confirmed.
+
+    Otherwise ``(None, None, response)``, and nothing may be charged.
+    """
+    ctx = load_user_context()
+    if ctx is None:
+        return None, None, redirect(url_for("auth.login"))
+    wallet = get_or_create_wallet(ctx.user_id) or {}
+    if wallet.get("wallet_frozen"):
+        return None, None, redirect(url_for("wallet.wallet_overview") + "?wallet_frozen=1")
+
+    quote = session.pop(session_key, None)
+    if not isinstance(quote, dict):
+        return None, None, _topup_error_redirect("Pick an amount to top up.")
+    # The page that was confirmed must be the quote in the session (another
+    # tab may have replaced it).
+    if (request.form.get("amount_usd"), request.form.get("amount_cny")) != (
+        quote.get("amount_usd"), quote.get("amount_cny")
+    ):
+        return None, None, _topup_error_redirect(
+            "The price changed in another tab. Pick an amount again."
+        )
+    return ctx.user_id, quote, None
+
+
+@wallet_bp.route("/account/wallet/wechat/quote", methods=["POST"])
+@login_required
+@_wechat_pay_on
+def wallet_wechat_quote():
+    """Show the yuan price for a WeChat Pay top-up."""
+    return _yuan_quote_page("wechat_quote", "wallet/wechat.html")
 
 
 @wallet_bp.route("/account/wallet/wechat", methods=["POST"])
@@ -1067,23 +1110,10 @@ def wallet_wechat_create():
     """Create the WeChat Pay PaymentIntent for the quote in the session."""
     from billing.wechat import create_wechat_payment_intent  # noqa: PLC0415
 
-    ctx = load_user_context()
-    if ctx is None:
-        return redirect(url_for("auth.login"))
-    wallet = get_or_create_wallet(ctx.user_id) or {}
-    if wallet.get("wallet_frozen"):
-        return redirect(url_for("wallet.wallet_overview") + "?wallet_frozen=1")
-
-    quote = session.pop("wechat_quote", None)
-    if not isinstance(quote, dict):
-        return _topup_error_redirect("Pick an amount to top up.")
-    # The page that was confirmed must be the quote in the session (another
-    # tab may have replaced it).
-    if (request.form.get("amount_usd"), request.form.get("amount_cny")) != (
-        quote.get("amount_usd"), quote.get("amount_cny")
-    ):
-        return _topup_error_redirect("The price changed in another tab. Pick an amount again.")
-    pi, err = create_wechat_payment_intent(ctx.user_id, quote)
+    user_id, quote, refused = _confirmed_yuan_quote("wechat_quote")
+    if refused is not None:
+        return refused
+    pi, err = create_wechat_payment_intent(user_id, quote)
     if err or not pi or not pi.get("id"):
         return _topup_error_redirect(err or "Could not start the WeChat Pay payment.")
     session["wechat_pi"] = pi["id"]
@@ -1130,6 +1160,76 @@ def wallet_wechat_status():
     if ctx is None:
         return jsonify({"status": "unknown"}), 401
     pi = retrieve_own_payment_intent(session.get("wechat_pi") or "", ctx.user_id)
+    if pi is None:
+        return jsonify({"status": "unknown"}), 404
+    return jsonify({"status": payment_state(pi)})
+
+@wallet_bp.route("/account/wallet/alipay/quote", methods=["POST"])
+@login_required
+@_alipay_on
+def wallet_alipay_quote():
+    """Show the yuan price for an Alipay top-up."""
+    return _yuan_quote_page("alipay_quote", "wallet/alipay.html")
+
+
+@wallet_bp.route("/account/wallet/alipay", methods=["POST"])
+@login_required
+@_alipay_on
+def wallet_alipay_create():
+    """Create the Alipay PaymentIntent for the quote in the session and send the browser to pay."""
+    from billing.alipay import create_alipay_payment_intent, redirect_url  # noqa: PLC0415
+
+    user_id, quote, refused = _confirmed_yuan_quote("alipay_quote")
+    if refused is not None:
+        return refused
+    pi, err = create_alipay_payment_intent(user_id, quote)
+    url = redirect_url(pi)
+    if err or not pi or not pi.get("id") or not url:
+        return _topup_error_redirect(err or "Could not start the Alipay payment. Try again.")
+    session["alipay_pi"] = pi["id"]
+    return redirect(url)
+
+
+@wallet_bp.route("/account/wallet/alipay", methods=["GET"])
+@login_required
+@_alipay_on
+def wallet_alipay_page():
+    """Alipay return page for the caller's own PaymentIntent.
+
+    The PaymentIntent comes from the session; the ``payment_intent`` query
+    parameter Stripe appends is ignored. Never credits.
+    """
+    from billing.alipay import CHANNEL, redirect_url  # noqa: PLC0415
+    from billing.wechat import payment_state, retrieve_own_payment_intent  # noqa: PLC0415
+
+    ctx = load_user_context()
+    if ctx is None:
+        return redirect(url_for("auth.login"))
+    pi = retrieve_own_payment_intent(session.get("alipay_pi") or "", ctx.user_id, CHANNEL)
+    if pi is None:
+        return _topup_error_redirect("No Alipay payment in progress.")
+    state = payment_state(pi)
+    return render_template(
+        "wallet/alipay.html",
+        quote=pi.get("metadata") or {},
+        pi=pi,
+        state=state,
+        continue_url=redirect_url(pi) if state == "pending" else None,
+    )
+
+
+@wallet_bp.route("/account/wallet/alipay/status", methods=["GET"])
+@login_required
+@_alipay_on
+def wallet_alipay_status():
+    """Read-only status of the caller's own Alipay PaymentIntent. Never credits."""
+    from billing.alipay import CHANNEL  # noqa: PLC0415
+    from billing.wechat import payment_state, retrieve_own_payment_intent  # noqa: PLC0415
+
+    ctx = load_user_context()
+    if ctx is None:
+        return jsonify({"status": "unknown"}), 401
+    pi = retrieve_own_payment_intent(session.get("alipay_pi") or "", ctx.user_id, CHANNEL)
     if pi is None:
         return jsonify({"status": "unknown"}), 404
     return jsonify({"status": payment_state(pi)})

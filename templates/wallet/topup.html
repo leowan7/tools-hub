@@ -225,7 +225,7 @@
           </div>
         </div>
 
-        {% if wechat_pay_enabled() %}
+        {% if wechat_pay_enabled() or alipay_enabled() %}
         <fieldset class="wallet-paymethod" style="margin-top: 1.25rem;">
           <legend class="field-label">Pay with</legend>
           <div class="wallet-paymethod-options">
@@ -239,6 +239,7 @@
                 <span class="wallet-paymethod-sub">Charged in US dollars.</span>
               </span>
             </label>
+            {% if wechat_pay_enabled() %}
             <label class="wallet-paymethod-item">
               <input type="radio" name="pay_with" value="wechat" id="pay_with_wechat">
               <span class="wallet-paymethod-icon wallet-paymethod-icon-wechat" aria-hidden="true">
@@ -249,6 +250,17 @@
                 <span class="wallet-paymethod-sub">Charged in Chinese yuan. Scan a QR code with WeChat.</span>
               </span>
             </label>
+            {% endif %}
+            {% if alipay_enabled() %}
+            <label class="wallet-paymethod-item">
+              <input type="radio" name="pay_with" value="alipay" id="pay_with_alipay">
+              <span class="wallet-paymethod-icon wallet-paymethod-icon-alipay" aria-hidden="true"><span lang="zh-Hans">支</span></span>
+              <span class="wallet-paymethod-text">
+                <span class="wallet-paymethod-name">Alipay <span lang="zh-Hans" class="wallet-paymethod-zh">支付宝</span></span>
+                <span class="wallet-paymethod-sub">Charged in Chinese yuan. You finish paying in Alipay.</span>
+              </span>
+            </label>
+            {% endif %}
           </div>
         </fieldset>
         {% endif %}
@@ -283,6 +295,12 @@
           <button type="submit" class="btn-primary submit-cta wallet-paymethod-wechat-only"
                   id="wechat-submit" formaction="/account/wallet/wechat/quote">
             Continue to WeChat Pay
+          </button>
+          {% endif %}
+          {% if alipay_enabled() %}
+          <button type="submit" class="btn-primary submit-cta wallet-paymethod-alipay-only"
+                  id="alipay-submit" formaction="/account/wallet/alipay/quote">
+            Continue to Alipay
           </button>
           {% endif %}
           {% if next_url %}
@@ -395,20 +413,24 @@
           radios.forEach(function (r) { r.checked = false; });
         });
       }
-      {% if wechat_pay_enabled() %}
-      var wechat = document.getElementById('pay_with_wechat');
-      var wechatBtn = document.getElementById('wechat-submit');
+      {% if wechat_pay_enabled() or alipay_enabled() %}
       var cardBtn = form.querySelector('button.wallet-paymethod-card-only');
+      var methods = [
+        [document.getElementById('pay_with_wechat'), document.getElementById('wechat-submit')],
+        [document.getElementById('pay_with_alipay'), document.getElementById('alipay-submit')]
+      ];
       var rerouting = false;
-      // Enter key with WeChat picked: the browser submits via the first
-      // (hidden) card button. Reroute only when that button is hidden, so a
-      // visible card button (no :has() support) is still honoured.
+      // Enter key with a yuan method picked: the browser submits via the
+      // first (hidden) card button. Reroute only when that button is hidden,
+      // so a visible card button (no :has() support) is still honoured.
       form.addEventListener('submit', function (e) {
-        if (rerouting || !wechat || !wechat.checked || !wechatBtn || !cardBtn || !form.requestSubmit) return;
-        if (e.submitter === wechatBtn || cardBtn.getClientRects().length) return;
+        if (rerouting || !cardBtn || !form.requestSubmit) return;
+        var picked = methods.filter(function (m) { return m[0] && m[0].checked && m[1]; })[0];
+        if (!picked) return;
+        if (e.submitter === picked[1] || cardBtn.getClientRects().length) return;
         e.preventDefault();
         rerouting = true;
-        setTimeout(function () { form.requestSubmit(wechatBtn); rerouting = false; }, 0);
+        setTimeout(function () { form.requestSubmit(picked[1]); rerouting = false; }, 0);
       });
       {% endif %}
     })();

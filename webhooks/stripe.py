@@ -16,9 +16,9 @@ Subscribed events
                                     ``shared.wallet.top_up_wallet`` with
                                     ``kind=auto_reload`` and dispatches
                                     the auto reload charged email.
-                                    Also credits a WeChat Pay top-up
-                                    (metadata ``kind=topup``,
-                                    ``channel=wechat_pay``).
+                                    Also credits a WeChat Pay or Alipay
+                                    top-up (metadata ``kind=topup``,
+                                    ``channel=wechat_pay`` or ``alipay``).
 * ``payment_intent.payment_failed`` off session auto reload declined.
                                     Flips ``auto_reload_enabled`` to
                                     false on the wallet and dispatches
@@ -415,7 +415,7 @@ def _apply_payment_intent_succeeded(event: dict) -> dict:
     """Off session auto reload PaymentIntent landed.
 
     Credits when the PI metadata has ``kind=auto_reload``, or routes a
-    WeChat Pay top-up (``channel=wechat_pay``) to its own handler. Card
+    WeChat Pay or Alipay top-up (``channel`` in ``_CNY_CHANNELS``) to its own handler. Card
     top ups also produce a ``payment_intent.succeeded``, but those are
     already credited via ``checkout.session.completed``; ignoring them
     here keeps credit responsibility single sourced and avoids any risk
@@ -423,8 +423,8 @@ def _apply_payment_intent_succeeded(event: dict) -> dict:
     """
     obj = event.get("data", {}).get("object", {}) or {}
     kind = _kind_from_metadata(obj)
-    if kind == "topup" and (obj.get("metadata") or {}).get("channel") == "wechat_pay":
-        return _apply_wechat_topup_succeeded(event, obj)
+    if kind == "topup" and (obj.get("metadata") or {}).get("channel") in _CNY_CHANNELS:
+        return _apply_cny_topup_succeeded(event, obj)
     if kind != "auto_reload":
         logger.info(
             "payment_intent.succeeded kind=%r is not 'auto_reload'; ignoring.",
@@ -483,8 +483,11 @@ def _apply_payment_intent_succeeded(event: dict) -> dict:
     }
 
 
-def _apply_wechat_topup_succeeded(event: dict, obj: dict) -> dict:
-    """A WeChat Pay top-up (billing/wechat.py) was paid, in CNY.
+_CNY_CHANNELS = ("wechat_pay", "alipay")
+
+
+def _apply_cny_topup_succeeded(event: dict, obj: dict) -> dict:
+    """A WeChat Pay or Alipay top-up (billing/wechat.py, billing/alipay.py) was paid, in CNY.
 
     Credits the USD amount stored in metadata when the quote was accepted,
     never a conversion of the CNY amount. Card top-up PIs carry no
@@ -492,7 +495,7 @@ def _apply_wechat_topup_succeeded(event: dict, obj: dict) -> dict:
     """
     if obj.get("currency") != "cny":
         logger.warning(
-            "WeChat top-up event %s has currency %r, not cny; skipping.",
+            "CNY top-up event %s has currency %r, not cny; skipping.",
             event.get("id"), obj.get("currency"),
         )
         return {"status": "skipped", "reason": "unexpected_currency"}
@@ -505,7 +508,7 @@ def _apply_wechat_topup_succeeded(event: dict, obj: dict) -> dict:
         amount_usd = Decimal("0")
     if not amount_usd.is_finite() or amount_usd <= 0:
         logger.warning(
-            "WeChat top-up event %s has no positive amount_usd metadata.",
+            "CNY top-up event %s has no positive amount_usd metadata.",
             event.get("id"),
         )
         return {"status": "skipped", "reason": "non_positive_amount"}
@@ -529,7 +532,11 @@ def _apply_wechat_topup_succeeded(event: dict, obj: dict) -> dict:
     emit(
         EVENTS.TOPUP_COMPLETE,
         user_id=user_id,
-        properties={"amount_usd": float(amount_usd), "kind": "topup", "channel": "wechat_pay"},
+        properties={
+            "amount_usd": float(amount_usd),
+            "kind": "topup",
+            "channel": (obj.get("metadata") or {}).get("channel"),
+        },
     )
     return {
         "status": "ok",
