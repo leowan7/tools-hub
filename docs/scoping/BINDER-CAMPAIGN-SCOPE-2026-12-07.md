@@ -389,9 +389,80 @@ proof was filed as deferred in two handoff docs and never recorded since
 (`:306-312`), which means a drained balance can start a BoltzGen chain that
 stops with nothing. `rfantibody`, at $2.00, cannot.
 
-Chain cost, design start minimum plus five Boltz-2 folds at $0.11: `boltzgen`
-about $0.55, `rfd4` about $1.55, `pxdesign` and `rfantibody` about $2.55,
-`bindcraft` about $8.55. Only `bindcraft` is outside a $5 minimum top-up.
+**INTERNAL FIGURES, NOT CUSTOMER-FACING (see D7).** Chain cost, design start
+minimum plus five Boltz-2 folds at $0.11: `boltzgen` about $0.55, `rfd4` about
+$1.55, `pxdesign` and `rfantibody` about $2.55, `bindcraft` about $8.55. Only
+`bindcraft` is outside a $5 minimum top-up. These exist to size the gate and to
+order the list; none of them appears on any screen.
+
+### 2.4b The sentence beside each designer (Leo, 2026-12-08)
+
+Leo: the sentences saying what each designer IS are important. They are the
+screen's real content -- the list is otherwise five names a bench biologist
+cannot choose between.
+
+**The copy already exists, per tool, in the customer's voice.** Every design
+tool carries a `when_to_use` list in its `about` block, written as the reason a
+customer would pick it:
+
+* `rfantibody` -- "You want a nanobody scaffold rather than a de novo
+  mini-protein." (`tools/rfantibody/meta.py`, `about["when_to_use"]`)
+* `boltzgen` -- "You have not settled on the binder format and want to aim
+  mini-proteins and nanobodies at the same site."
+  (`tools/boltzgen/meta.py`, same key)
+* `bindcraft` -- "You would rather see a filtered shortlist than every candidate
+  the run generated." (`tools/bindcraft/meta.py`, same key)
+* `rfd4` -- "You would rather have sequence and structure out of one model than
+  run a separate sequence-design step." (`tools/rfd4/meta.py`, same key)
+* `pxdesign` and `rfdiffusion` additionally carry a `comparison_one_liner`
+  paragraph in the same register (`tools/pxdesign/meta.py:comparison_one_liner`,
+  `tools/rfdiffusion/meta.py:comparison_one_liner`).
+
+These are the SAME strings `shared/tool_chooser.py`'s table cites as the source
+of each tool's claims (`shared/tool_chooser.py:8-18`), so reusing them is what
+stops the campaign screen and `/tools` drifting apart. Write no new copy for
+this screen.
+
+**THE COPY CANNOT BE LIFTED BLINDLY, and one sentence is already false inside a
+chain.** `rfd4`'s third `when_to_use` bullet reads "You have your own way of
+judging a complex. This tool hands back structures and no score." That is true
+of the tool alone -- `rfd4` streams no score (`shared/refold.py:34-39`) -- and
+FALSE on this screen, because the campaign's entire second step is the score it
+says the customer will not get. Each sentence must be read as it will appear
+inside a chain, and any that describes the standalone tool's limits has to be
+dropped or rewritten. A task, not an assumption.
+
+### 2.4c No money on the choose screen (Leo, 2026-12-08)
+
+Leo: do not give the customer a rough cost to start; they fund a wallet either
+way.
+
+**No figure appears on the shape question, the designer list, or the confirm
+screen.** Not a start minimum, not a chain total, not a band. The internal
+figures above size the gate and order the list and go nowhere near a template.
+
+**This needs no new copy either, because the gate already obeys the rule.**
+When the balance is short the customer gets `templates/wallet/topup.html` with a
+reason, and that page names no amount: the `insufficient_balance` arm reads
+"Your balance does not cover this run. Top up, then go back to the form and run
+the job once your balance updates" (`templates/wallet/topup.html:152-160`), and
+the `wallet_empty` arm likewise (`:139-148`). The campaign-side refusal copy is
+pinned to name no amount as well (`shared/compute_campaigns.py:1653-1661`).
+
+**The one real cost of the rule, stated rather than hidden.** `bindcraft` needs
+$8.00 to start and `MIN_TOPUP_USD` is $5, so a customer who funds the minimum,
+picks BindCraft and is refused has no way to tell how much more is needed. Two
+mitigations, neither of which names a price:
+
+1. **Order each list cheapest-to-start first**, so the default reading order is
+   also the affordable one. `boltzgen`, `rfd4`, `pxdesign`, `rfdiffusion`, then
+   `bindcraft` last. Costs nothing and is where the plan now stands.
+2. `bindcraft` carries one sentence in its own words saying it is the
+   heaviest run on the list -- a sentence about size, not about dollars.
+
+Not mitigated: nothing tells a refused customer the figure. That is the rule
+working as instructed, and it is recorded here so it is a choice rather than a
+defect found later.
 
 
 ### 2.5 Chains that are NOT real today
@@ -660,8 +731,10 @@ Files touched:
   behaviour change to the existing route.
 - `templates/` — one chain page and one confirm screen, each with an anonymous
   and a signed-in render (D6). The confirm screen carries the shape question and
-  the per-designer list. Full-sentence copy, no pre-run dollar figure, and no
-  pass/fail language (`shared/design_quality.py:35-47`).
+  the per-designer list, each designer's sentence lifted from its own
+  `when_to_use` copy and reread for chain context (D7a, section 2.4b). NO money
+  figure on either screen (D7b, section 2.4c). No pass/fail language
+  (`shared/design_quality.py:35-47`).
 - `scout/handoff.py` — add `rfd4` to `VALID_HANDOFF_TOOLS` (one line), plus its
   entry in `tests/test_scout_handoff_prefill.py`.
 
@@ -672,9 +745,12 @@ Tests:
 - Step 1 failing spawns no step 2, and the chain page reports the partial state
   with step 1's designs still listed.
 - The terminal hook is a no-op for a cancelled or refunded step 1.
-- No pre-run figure on either new template
-  (`tests/test_no_prerun_numbers_logged_in.py`), and any rendered money comes
-  from a server-printed string (`tests/money_display_guard.py`).
+- No money figure of ANY kind on either new template, start minimums included
+  (`tests/test_no_prerun_numbers_logged_in.py`); stricter than the existing rule,
+  which allows an estimate-backed figure above a consent checkbox.
+- Each designer's sentence is the live string from that tool's `when_to_use`,
+  not a copy, so a tool's own wording cannot drift from the campaign screen.
+- `rfd4`'s no-score sentence does not appear on the campaign screen (D7a).
 - `tests/test_deploy_paths_exclusions.py` and
   `tests/test_deploy_trigger_covers_dockerfile_copies.py` still pass — they
   will, since nothing under `tools/**` changes.
@@ -769,6 +845,17 @@ the tool forms: strangers read the whole page and answer the shape question, the
 submit control becomes a sign-in link, and the SEO title and description are
 added on the anonymous render only (`blueprints/tools.py:1422-1452`). Nothing
 leaks, because no money figure appears before a run in any case (section 3.1).
+
+**D7. The designer sentences are the screen's content; no money figure is.**
+Two instructions, same screen. (a) The sentence beside each designer matters and
+comes from each tool's existing `when_to_use` copy, not from new writing --
+except that any sentence describing the standalone tool's limits must be reread,
+because `rfd4`'s "hands back structures and no score" is false inside a chain.
+(b) No cost to start appears anywhere on the shape question, the designer list
+or the confirm screen; the customer funds a wallet either way, and the existing
+top-up gate already names no amount. Detail in sections 2.4b and 2.4c. The known
+cost: a customer refused on a $5 balance is told no figure, which is the rule
+working as asked.
 
 ### What these decisions changed about the build
 
