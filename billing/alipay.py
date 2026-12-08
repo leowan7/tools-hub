@@ -1,7 +1,7 @@
 """Alipay wallet top-ups, charged in yuan, credited in US dollars.
 
-Same quote, PaymentIntent and webhook credit path as ``billing/wechat.py``;
-the only difference is how the visitor pays. Stripe returns
+Same quote, PaymentIntent and webhook credit path as ``billing/wechat.py``,
+but the visitor pays on Alipay's page instead of scanning our QR. Stripe returns
 ``next_action.alipay_handle_redirect.url``, the browser is sent there, and
 Stripe sends it back to ``return_url`` on our site. That first hop is a
 ``hooks.stripe.com`` page whose reachability from mainland China is untested;

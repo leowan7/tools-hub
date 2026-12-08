@@ -1199,6 +1199,10 @@ def wallet_alipay_page():
     The PaymentIntent comes from the session; the ``payment_intent`` query
     parameter Stripe appends is ignored. Never credits.
     """
+    # Stripe appends payment_intent_client_secret; redirect it off the URL
+    # before any page (and its analytics) loads.
+    if request.args:
+        return redirect(url_for("wallet.wallet_alipay_page"))
     from billing.alipay import CHANNEL, redirect_url  # noqa: PLC0415
     from billing.wechat import payment_state, retrieve_own_payment_intent  # noqa: PLC0415
 

@@ -166,9 +166,16 @@ def test_frozen_wallet_cannot_quote(client, fake_stripe):
     assert "wallet_frozen=1" in resp.headers["Location"]
 
 
+def test_return_strips_stripe_query_before_rendering(logged_in, fake_stripe):
+    resp = logged_in.get("/account/wallet/alipay?payment_intent=pi_ali_1&payment_intent_client_secret=pi_ali_1_secret_x")
+    assert resp.status_code == 302 and resp.headers["Location"].endswith("/account/wallet/alipay")
+
+
 def test_return_page_uses_session_pi_not_query(logged_in, fake_stripe):
     fake_stripe.PaymentIntent.store["pi_theirs"] = _pi(user_id=OTHER, pi_id="pi_theirs", status="succeeded")
-    resp = logged_in.get("/account/wallet/alipay?payment_intent=pi_theirs")
+    resp = logged_in.get("/account/wallet/alipay?payment_intent=pi_theirs", follow_redirects=True)
+    assert "pi_theirs" not in resp.get_data(as_text=True)
+    resp = logged_in.get("/account/wallet/alipay")
     assert resp.status_code == 302 and "topup_error" in resp.headers["Location"]
     with logged_in.session_transaction() as sess:
         sess["alipay_pi"] = "pi_theirs"
