@@ -54,8 +54,10 @@ def test_the_footer_and_help_hub_link_to_it(client):
 def test_the_page_names_no_stored_target(client):
     """It is static prose: it must not read or render anybody's target.
 
-    ``isolate_supabase`` makes any real client build fail, so a page that
-    queried targets would 500 here rather than pass.
+    ``isolate_supabase`` raises ``_RealSupabaseClientRefused`` from any real
+    client build (tests/conftest.py), and that is a ``BaseException``, so it
+    escapes Flask's error handling rather than becoming a 500. Either way a
+    page that queried targets fails this test instead of passing it.
     """
     body = client.get(PATH).get_data(as_text=True)
     assert "Saved targets" in body

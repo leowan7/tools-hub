@@ -1,7 +1,8 @@
 """The commercial-use promise is stated on the pricing page and in the FAQ.
 
 Why a test: the sentence is a licence claim about every tool offered, verified
-per tool in the pull request that added it (see the PR body's licence table).
+per tool in ``docs/LICENCE-AUDIT-COMMERCIAL-USE-2026-12-08.md``, which cites a
+source for every row.
 If a tool whose terms restrict commercial use of its outputs is ever added, the
 claim stops being true, and the cheapest place to notice is a test naming both
 pages that carry it.
