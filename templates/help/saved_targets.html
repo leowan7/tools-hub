@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+
+{% block title %}Saved targets — Ranomics Tools{% endblock %}
+{% block description %}A saved target holds one uploaded structure with its chain and hotspot residues, so every design tool you run against that protein starts from the same settings and gathers its designs into one ranked table.{% endblock %}
+
+{% block content %}
+  {% include "help/_help_nav.html" with context %}
+
+  <div class="hero">
+    <h1>Saved targets</h1>
+    <p class="subtitle">
+      Upload your protein once, then run as many tools against it as you
+      like without setting it up again.
+    </p>
+  </div>
+
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">What a saved target is</h2>
+    </div>
+    <div class="panel">
+      <div class="panel-body">
+        <p>
+          A saved target is one structure you have uploaded, kept under a
+          name you choose. You give it a PDB or mmCIF file, and an mmCIF is
+          converted to PDB when it is uploaded. Alongside the structure, the
+          target holds the chain you are designing against and the hotspot
+          residues you want a binder to touch. Those two are saved as
+          defaults, and you can still override either of them on any single
+          run.
+        </p>
+        <p>
+          Your targets are private to your account. Every page that reads a
+          target resolves it against the signed-in owner, so nobody else can
+          open or list yours, and these pages are kept out of search
+          results.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">How it connects Epitope Scout to the design tools</h2>
+    </div>
+    <div class="panel">
+      <div class="panel-body">
+        <p>
+          The one field a bench biologist cannot fill in from memory is which
+          residues to steer a design toward.
+          <a href="{{ url_for('scout.index') }}">Epitope Scout</a> answers
+          that question by scoring the surface patches of your structure and
+          ranking the ones a binder could realistically reach. Save that
+          answer on the target, and the form you launch tools from arrives
+          with the chain and the hotspots already filled in, so you carry the
+          answer forward instead of retyping it on every run.
+        </p>
+        <p>
+          From the target you can launch several tools at once. They run in
+          parallel against the same structure, and you pass a single start
+          check for the whole selection rather than one per tool.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">Why the results are easier to read this way</h2>
+    </div>
+    <div class="panel">
+      <div class="panel-body">
+        <p>
+          Designs from every run against one target gather into a single
+          ranked table on that target's page, so you compare candidates from
+          different tools side by side instead of opening one run at a time.
+          The same page exports those designs as a CSV or FASTA file, and
+          the structures as a ZIP archive. A target you have finished with
+          can be archived, which takes it out of your working list without
+          deleting what it holds.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">Getting started</h2>
+    </div>
+    <div class="panel">
+      <div class="panel-body">
+        <p>
+          Sign in, open your targets, and add the structure you are working
+          on. If you are not sure which residues to aim at, score the
+          surface with Epitope Scout first and save its answer on the
+          target.
+        </p>
+        <p style="margin-top: 1rem;">
+          <a href="{{ url_for('targets.targets_list') }}" class="btn-primary">Your saved targets</a>
+          <a href="{{ url_for('tools.tools_comparison') }}" class="btn-secondary" style="margin-left: 0.6rem;">Browse the tools</a>
+        </p>
+      </div>
+    </div>
+  </section>
+{% endblock %}
