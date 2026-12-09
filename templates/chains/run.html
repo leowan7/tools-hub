@@ -40,8 +40,9 @@
         moment and the folds will be here.
       </p>
       <p style="margin: 0;">
-        If they do not appear, the scoring step was held back because your
-        balance did not cover it.
+        If they do not appear, the scoring step did not start. The usual
+        reason is that your balance no longer covered it, and the other is
+        that we could not reach the GPU service to start the folds.
         <a href="{{ url_for('wallet.wallet_topup') }}">Top up your wallet</a>,
         then use the second-opinion fold button on the
         <a href="{{ url_for('jobs.job_detail', job_id=job.id) }}">run page</a>

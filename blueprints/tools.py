@@ -2478,9 +2478,18 @@ def tool_submit(tool: str):
     from shared.chains import STAMP as _CHAIN_STAMP  # noqa: PLC0415
     chain_cofold_n = cofold_request(request.form, adapter.slug)
     if chain_cofold_n:
+        # Back to the campaign screen WITH its handoff: the screen has no
+        # target and no run buttons without one, so dropping it would send a
+        # customer who tops up back to a page that asks them to run Epitope
+        # Scout again. The handoff is still unconsumed here -- mark_consumed
+        # runs after create_job below.
         chain_refusal = chain_gate(
             ctx.user_id, adapter.slug, inputs, chain_cofold_n,
-            url_for("chains.binder_campaign"),
+            url_for(
+                "chains.binder_campaign",
+                handoff=(reuse_token.split(":", 1)[1].strip()
+                         if reuse_token.startswith("handoff:") else None),
+            ),
         )
         if chain_refusal is not None:
             return chain_refusal  # the top-up page plus 402; see chain_gate

@@ -17,7 +17,8 @@ Reused unchanged: the design run is an ordinary form submit
 wallet hold and the Modal submit are the same code every tool form runs. Step 2
 is the second-opinion refold spawn (``blueprints/jobs.py::spawn_refolds_for_job``,
 ``shared/wallet_guard.py::refold_gate``), the path #550 and #551 built and a
-paid production run exercised on 2026-12-09. The scores come back onto the
+production run exercised on 2026-12-09 (reported, not recorded here; see
+``MINI_PROTEIN_DESIGNERS``). The scores come back onto the
 design rows through ``shared/refold_scores.py`` with no new column, and no
 migration is needed (decision D5).
 
@@ -68,16 +69,21 @@ CAMPAIGN_SHAPES: tuple[str, ...] = ("mini-protein", "nanobody")
 #
 # * ``rfd4`` -- its container writes ``entry["sequence"]`` per design
 #   (tools/rfd4/run_pipeline.py::_upload_design).
-# * ``rfdiffusion`` -- proven in production on 2026-12-09: a paid Boltz-2
-#   refold of four RFdiffusion designs ran, scored and billed.
+# * ``rfdiffusion`` -- a paid Boltz-2 refold of four RFdiffusion designs ran,
+#   scored and billed in production on 2026-12-09. NOT A COMMITTED ARTEFACT:
+#   that run is recorded outside this repository, so it is a report rather
+#   than something a reader here can check. The nearest thing in the repo is
+#   that ``rfdiffusion`` is in ``shared/refold.py::SOURCE_TOOLS`` with the
+#   reason its sequences exist (MPNN runs inside its pipeline).
 # * ``pxdesign`` -- its candidates carry NO sequence field. Read live under
 #   build 582e0ebc: the CSV header is ``rank,pdb_key,source_rank,pAE,ipTM,
 #   pLDDT`` and the FASTA download is the empty stub
 #   (docs/qa/QA-2026-09-30-functional.md, finding P1-3).
 # * ``boltzgen`` -- no committed artefact shows a sequence on its rows
 #   (tools/boltzgen/example/result.json carries rank, scores and an inline
-#   structure only), and its $0 start minimum is a named gap
-#   (shared/wallet_guard.py::live_start_usd). Phase 2 widens the list.
+#   structure only), and it has no branch in
+#   ``shared/wallet_guard.py::live_start_usd``, so its start minimum falls
+#   through to $0. Phase 2 widens the list.
 # * ``bindcraft`` -- scope section 4 puts it in phase 2 behind its $8.00 start
 #   minimum, which a $5 minimum top-up cannot begin.
 #
@@ -235,15 +241,26 @@ def campaign_shapes() -> list[dict]:
     ]
 
 
+def listed_designers() -> frozenset[str]:
+    """Every designer the campaign screens offer, whatever the shape."""
+    return frozenset(MINI_PROTEIN_DESIGNERS) | frozenset(NANOBODY_DESIGNERS)
+
+
 def cofold_request(form, tool_slug: str) -> int:
     """How many designs the submitted form asks to cofold, or ``0``.
 
     Read in ``blueprints/tools.py::tool_submit``, so it is a gate on a form
-    field a crafted POST can set: it returns 0 for any tool that is not
-    chain-capable, which is what stops a campaign stamp being attached to a
-    run whose designs nothing could fold.
+    field a crafted POST can set. BOTH tests, not just ``chain_capable``: a
+    tool can clear every capability clause and still be off the list, and
+    ``pxdesign`` is exactly that -- it is a refold source, a handoff target and
+    a designer with a pilot preset, while its rows carry no designed sequence,
+    which is why :data:`MINI_PROTEIN_DESIGNERS` leaves it out. Without the
+    membership test a hand-written POST would stamp such a run, double-fund it,
+    and then fold nothing.
     """
     if str(form.get("chain_cofold") or "").strip() not in ("1", "true", "on"):
+        return 0
+    if tool_slug not in listed_designers():
         return 0
     if not chain_capable(tool_slug):
         return 0
@@ -297,6 +314,40 @@ def chain_gate(user_id: str, tool_slug: str, params: dict, n_folds: int,
         extra_usd=live_start_usd(tool_slug, params or {}),
         tool_slug=tool_slug,
     )
+
+
+def cofold_affordable(user_id: str, n_folds: int) -> bool:
+    """Whether the balance still covers ``n_folds`` Boltz-2 cofolds.
+
+    THE GATE AT THE SPAWN, and the campaign cannot do without it. Each fold's
+    own ``place_run_hold`` admits any positive balance, because boltz2's start
+    minimum is $0 by design -- it has no branch in ``live_start_usd``, so a
+    standalone boltz2 fold is not refused. That is the hole
+    ``blueprints/jobs.py::job_refold`` names and closes with ``refold_gate``
+    before its spawn loop, and the automatic step needs the same check: the
+    balance the hook meets is whatever the design run left, which can be a few
+    cents. Five live-metered folds started on a few cents stop at $0 with no
+    score, and the customer has paid for them.
+
+    A refusal here is the state decision D2 describes -- designs delivered,
+    scoring not funded -- and the campaign page says so with a top-up link.
+
+    Not ``refold_gate`` itself: that renders a template and returns a
+    response, and this runs from a completion hook that has no page to render.
+    Same figure (``refold_start_usd``), same frozen-and-unreadable-wallet
+    rule: a wallet that cannot be read is refused, as
+    ``shared/wallet.py::wallet_preflight`` orders it.
+    """
+    from decimal import Decimal as _D  # noqa: PLC0415
+
+    from shared.wallet import get_or_create_wallet  # noqa: PLC0415
+    from shared.wallet_guard import refold_start_usd  # noqa: PLC0415
+
+    wallet = get_or_create_wallet(user_id)
+    if not wallet or bool(wallet.get("wallet_frozen")):
+        return False
+    need = refold_start_usd(COFOLD_DEST, n_folds)
+    return _D(str(wallet.get("balance_usd") or 0)) >= need
 
 
 def cofold_n_for(job) -> int:

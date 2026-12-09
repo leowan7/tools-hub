@@ -2563,13 +2563,36 @@ def _spawn_chain_cofold(job: "ToolJob") -> None:
     try:
         if job is None or job.status != "succeeded":
             return
-        from shared.chains import COFOLD_DEST, cofold_n_for  # noqa: PLC0415
+        from shared.chains import (  # noqa: PLC0415
+            COFOLD_DEST, cofold_affordable, cofold_n_for,
+        )
 
         n = cofold_n_for(job)
         if n <= 0:
             return
+        # The money gate, at the spawn and before any Modal submit. Each
+        # fold's own hold admits any positive balance (boltz2's start minimum
+        # is $0 on purpose), so without this a design run that drained the
+        # wallet would buy five folds that stop at $0 with no score.
+        if not cofold_affordable(job.user_id, n):
+            logger.info(
+                "binder campaign: job %s cofold not funded; nothing spawned",
+                job.id,
+            )
+            return
+        from flask import url_for  # noqa: PLC0415
         from blueprints.jobs import spawn_refolds_for_job  # noqa: PLC0415
 
+        # The spawn builds each fold's webhook and upload URLs with
+        # ``url_for(..., _external=True)``, which needs a request or a
+        # configured SERVER_NAME. ``complete_job`` also runs from the stuck-job
+        # sweeper and the live meter, which have an app context only
+        # (cron/sweep_stuck_jobs.py, cron/tick_campaigns.py). Asking for one
+        # URL first is what keeps that path from creating five boltz2 rows and
+        # then marking every one of them failed on the submit: it returns here
+        # instead, and the Refold button on the run page is the way through.
+        url_for("modal_result", job_id=job.id, job_token="probe",
+                _external=True)
         spawned = spawn_refolds_for_job(
             job.user_id, job, COFOLD_DEST, n,
             campaign_label=f"campaign-of-{job.id[:8]}",

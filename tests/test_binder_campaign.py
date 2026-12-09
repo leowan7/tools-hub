@@ -217,8 +217,14 @@ def test_the_refold_routes_gate_is_unchanged(all_tools_app, monkeypatch):
 
 @pytest.fixture
 def hook(monkeypatch):
-    """``_spawn_chain_cofold`` with the spawn loop recorded, not run."""
+    """``_spawn_chain_cofold`` with the spawn loop recorded, not run.
+
+    The funding check and the URL build are stubbed to their passing answers,
+    so each test below drives one gate at a time; both have their own test.
+    """
     import blueprints.jobs as J
+    import flask
+    import shared.chains as chains
     import shared.jobs as jobs
 
     calls = []
@@ -226,6 +232,8 @@ def hook(monkeypatch):
         J, "spawn_refolds_for_job",
         lambda *a, **k: calls.append((a, k)) or ["fold-1"],
     )
+    monkeypatch.setattr(chains, "cofold_affordable", lambda uid, n: True)
+    monkeypatch.setattr(flask, "url_for", lambda *a, **k: "http://hook")
     return SimpleNamespace(run=jobs._spawn_chain_cofold, calls=calls)
 
 
@@ -276,8 +284,14 @@ def test_the_stamp_is_clamped_to_the_refold_cap():
 
 def test_only_a_campaign_tool_can_ask_for_a_cofold(all_tools_app):
     """``cofold_request`` is read off a FORM field, so a crafted submit must
-    not be able to attach a cofold to a run whose designs nothing can fold."""
-    from shared.chains import cofold_request
+    not be able to attach a cofold to a run whose designs nothing can fold.
+
+    ``pxdesign`` is the case that needs the membership test and not just the
+    capability test: it is a refold source, a handoff target and a designer
+    with a pilot preset, so every clause of ``chain_capable`` passes, while
+    its rows carry no designed sequence.
+    """
+    from shared.chains import chain_capable, cofold_request
 
     flask_app, _slugs = all_tools_app
     with flask_app.app_context():
@@ -285,6 +299,62 @@ def test_only_a_campaign_tool_can_ask_for_a_cofold(all_tools_app):
         assert cofold_request({"chain_cofold": "1"}, "iggm") == 0
         assert cofold_request({}, "rfd4") == 0
         assert cofold_request({"chain_cofold": "1"}, "rfd4") > 0
+        assert chain_capable("pxdesign"), (
+            "pxdesign no longer passes the capability clauses; this test no "
+            "longer covers a capable-but-unlisted tool"
+        )
+        assert cofold_request({"chain_cofold": "1"}, "pxdesign") == 0
+
+
+# --- the money gate at the spawn ----------------------------------------
+
+
+def test_the_cofolds_are_not_spawned_on_a_balance_that_cannot_fund_them(
+        monkeypatch):
+    """Each fold's own hold admits any positive balance, because boltz2's
+    start minimum is $0, so the hook has to check before it spawns."""
+    import shared.chains as chains
+    import shared.wallet as wallet
+    from shared.wallet_guard import refold_start_usd
+
+    need = refold_start_usd("boltz2", 5)
+    monkeypatch.setattr(
+        wallet, "get_or_create_wallet",
+        lambda uid: _wallet(balance=str(need - Decimal("0.01"))))
+    assert chains.cofold_affordable("u-1", 5) is False
+    monkeypatch.setattr(
+        wallet, "get_or_create_wallet", lambda uid: _wallet(balance=str(need)))
+    assert chains.cofold_affordable("u-1", 5) is True
+    # Frozen, and unreadable, are both refused however full.
+    monkeypatch.setattr(
+        wallet, "get_or_create_wallet",
+        lambda uid: _wallet(balance="500", frozen=True))
+    assert chains.cofold_affordable("u-1", 5) is False
+    monkeypatch.setattr(wallet, "get_or_create_wallet", lambda uid: None)
+    assert chains.cofold_affordable("u-1", 5) is False
+
+
+def test_an_unfunded_hook_spawns_nothing(hook, monkeypatch):
+    import shared.chains as chains
+
+    monkeypatch.setattr(chains, "cofold_affordable", lambda uid, n: False)
+    hook.run(_job())
+    assert hook.calls == []
+
+
+def test_the_hook_spawns_nothing_when_it_cannot_build_a_webhook_url(
+        hook, monkeypatch):
+    """``complete_job`` also runs from the stuck-job sweeper and the live
+    meter, which have no request. Creating five boltz2 rows and marking every
+    one of them failed on the submit is worse than not starting."""
+    import flask
+
+    def no_url(*a, **k):
+        raise RuntimeError("Application was not able to create a URL adapter")
+
+    monkeypatch.setattr(flask, "url_for", no_url)
+    hook.run(_job())
+    assert hook.calls == []
 
 
 # --- step 1 delivered, step 2 did not run -------------------------------
