@@ -1,8 +1,8 @@
 """A refold-spawned job keeps its Modal call id.
 
 Boltz-2 has no terminal webhook, so job_status and tick_campaigns settle it
-by polling ``modal_function_call_id``; a row without the id stays running
-forever (12-09 prod test: four cofolds wedged, unbilled).
+by polling ``modal_function_call_id``; a row without the id never settles
+through those polls (12-09 prod test: four cofolds wedged, unbilled).
 """
 from types import SimpleNamespace
 
