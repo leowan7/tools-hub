@@ -29,6 +29,7 @@ def test_refold_spawn_stores_the_modal_call_id(monkeypatch, dest_tool):
         lambda job_id, fc_id: stored.setdefault(job_id, fc_id) and True,
         raising=False,
     )
+    monkeypatch.setattr(jobs_bp, "place_run_hold", lambda *a: {"hold_tx_id": "h-1"})
     monkeypatch.setattr(
         jobs_bp, "mark_failed",
         lambda *a, **k: pytest.fail("refold spawn took the failure path"),

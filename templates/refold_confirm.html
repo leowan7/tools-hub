@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Confirm re-fold — Ranomics Tools{% endblock %}
+{% block robots %}noindex,follow{% endblock %}
+{% block content %}
+  <div class="hero">
+    <h1>Re-fold {{ n_folds }} design{{ '' if n_folds == 1 else 's' }} with {{ dest_label }}?</h1>
+    <p class="subtitle">
+      This starts {{ n_folds }} separate {{ dest_label }} run{{ '' if n_folds == 1 else 's' }},
+      one for each design listed below. Nothing runs until you confirm.
+    </p>
+  </div>
+
+  <div class="panel" style="margin-bottom: 1.25rem;">
+    <div class="panel-body">
+      <ul style="margin: 0 0 1rem 1.2rem;">
+        {% for name in design_names %}<li>{{ name }}</li>{% endfor %}
+      </ul>
+      <p style="margin: 0 0 0.5rem 0;">
+        Your balance is <strong>${{ display_balance_usd(balance_usd) }}</strong>.
+      </p>
+      <p style="margin: 0 0 1rem 0;">
+        Each run is billed to your wallet like any other {{ dest_label }} run.
+        You pay for the GPU time it uses, and cancelling does not refund GPU
+        time already used. A run that fails on our side is refunded.
+      </p>
+      <form method="POST" action="{{ action }}" style="display: inline-flex; gap: 0.65rem; align-items: center;">
+        {{ csrf_input() }}
+        <input type="hidden" name="dest_tool" value="{{ dest_tool }}">
+        <input type="hidden" name="n" value="{{ n }}">
+        <input type="hidden" name="confirm" value="1">
+        <button type="submit" class="btn-primary">Start {{ n_folds }} run{{ '' if n_folds == 1 else 's' }}</button>
+        <a href="{{ back_url }}">Go back without running</a>
+      </form>
+    </div>
+  </div>
+{% endblock %}
