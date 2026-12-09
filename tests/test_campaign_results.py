@@ -607,8 +607,10 @@ def test_spawn_refold_boltz2_falls_back_to_campaign_antigen(monkeypatch):
     class _MC:
         def submit(self, *a, **k):
             captured["submitted"] = True
+            return {"function_call_id": "fc-1"}
 
     monkeypatch.setattr(J, "current_app", SimpleNamespace(modal_client=_MC()))
+    monkeypatch.setattr(J, "set_modal_call", lambda *a: True)
 
     class _Adapter:
         slug = "boltz2"
@@ -657,8 +659,9 @@ def test_spawn_refold_inherits_the_source_jobs_target(monkeypatch):
     monkeypatch.setattr(J, "url_for", lambda *a, **k: "http://hook")
     monkeypatch.setattr(
         J, "current_app",
-        SimpleNamespace(modal_client=SimpleNamespace(submit=lambda *a, **k: None)),
+        SimpleNamespace(modal_client=SimpleNamespace(submit=lambda *a, **k: {"function_call_id": "fc-1"})),
     )
+    monkeypatch.setattr(J, "set_modal_call", lambda *a: True)
 
     class _Adapter:
         slug = "esmfold"
@@ -690,8 +693,9 @@ def test_spawn_refold_of_an_untargeted_run_carries_no_target(monkeypatch):
     monkeypatch.setattr(J, "url_for", lambda *a, **k: "http://hook")
     monkeypatch.setattr(
         J, "current_app",
-        SimpleNamespace(modal_client=SimpleNamespace(submit=lambda *a, **k: None)),
+        SimpleNamespace(modal_client=SimpleNamespace(submit=lambda *a, **k: {"function_call_id": "fc-1"})),
     )
+    monkeypatch.setattr(J, "set_modal_call", lambda *a: True)
 
     J._spawn_refold_job(
         SimpleNamespace(user_id="u"), SimpleNamespace(

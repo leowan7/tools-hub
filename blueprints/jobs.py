@@ -51,6 +51,7 @@ from shared.jobs import (
     list_jobs_paginated,
     mark_failed,
     mark_running,
+    set_modal_call,
     timeout_stuck_job,
 )
 from shared.pdb_intake import job_preflight_for_display
@@ -1485,7 +1486,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
                 job_token=job.job_token,
                 _external=True,
             )
-        current_app.modal_client.submit(
+        submit_result = current_app.modal_client.submit(
             dest_adapter.slug,
             "standalone",
             inputs=submit_inputs,
@@ -1493,6 +1494,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
             job_token=job.job_token,
             webhook_url=webhook_url,
         )
+        set_modal_call(job.id, submit_result["function_call_id"])
         return job.id
     except Exception:
         logger.exception("refold: modal submit failed for job %s", job.id)
