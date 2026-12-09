@@ -1121,7 +1121,9 @@ def compute_campaign_refold(campaign_id):
     )
     from shared.feature_flags import tool_enabled  # noqa: PLC0415
     from shared.jobs import get_job  # noqa: PLC0415
-    from blueprints.jobs import _spawn_refold_job  # noqa: PLC0415
+    from blueprints.jobs import (  # noqa: PLC0415
+        _refold_confirm_page, _spawn_refold_job,
+    )
     from shared.wallet_guard import refold_gate  # noqa: PLC0415
 
     ctx = load_user_context()
@@ -1183,9 +1185,18 @@ def compute_campaign_refold(campaign_id):
 
     # Same pre-spawn funding gate as the single-job route; see the comment
     # there (blueprints/jobs.py::job_refold).
+    if not spawnable:
+        return redirect(detail)
     gate = refold_gate(ctx.user_id, dest_tool, len(spawnable), detail)
     if gate is not None:
         return gate  # a page plus 402; see refold_gate
+    if request.form.get("confirm") != "1":
+        return _refold_confirm_page(
+            ctx.user_id, dest_adapter, dest_tool, n,
+            [cs for cs, _ in spawnable],
+            url_for("campaigns.compute_campaign_refold", campaign_id=campaign_id),
+            detail,
+        )
 
     campaign_label = f"validation-of-campaign-{campaign_id[:8]}"
     spawned: list[str] = []
@@ -1198,7 +1209,8 @@ def compute_campaign_refold(campaign_id):
             spawned.append(jid)
 
     if not spawned:
-        return redirect(detail)
+        # Every fold's hold refused: see the same branch in job_refold.
+        return refold_gate(ctx.user_id, dest_tool, len(spawnable), detail) or redirect(detail)
 
     from shared.events import EVENTS, emit  # noqa: PLC0415
     emit(

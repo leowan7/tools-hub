@@ -121,8 +121,8 @@ RFD4_START_USD = Decimal("1.00")
 _LIVE_BATCH_ONLY = frozenset({"af2", "colabfold", "esmfold"})
 
 # What one spawned second-opinion fold must be funded for, per destination
-# tool. See ``refold_start_usd``; a tool absent here contributes $0, which is
-# a named gap and not a measurement.
+# tool. See ``refold_start_usd``; a tool absent here is asked for its
+# cushioned hold per fold instead.
 _REFOLD_PER_FOLD_USD: dict[str, Decimal] = {"boltz2": Decimal("0.11")}
 
 
@@ -303,12 +303,10 @@ def refold_start_usd(dest_tool: str, n_folds: int) -> Decimal:
     fold would cost). The batched $0.21-$0.31 figure in the same table is
     for eight records in ONE process and does not apply here.
 
-    colabfold and esmfold return $0, so this gate never refuses them. That is
-    a gap, not a judgement that they are free: no measured per-fold anchor
-    exists for either in this repository, and inventing one to put in a money
-    gate would be worse than leaving the hole named. They also both fall
-    through ``live_start_usd`` to $0 today, so the gate matches the status quo
-    for them and changes behaviour only for boltz2.
+    colabfold and esmfold have no measured per-fold anchor, so each fold asks
+    for the cushioned hold ``place_run_hold`` will reserve for it, which a
+    refold of either now takes per fold. A $0 figure here would let the
+    chain start on a balance that then refuses every fold's hold.
 
     Not a cap and not a hold: the spawned jobs still go through the normal
     completion-side settlement (shared/wallet.py::settle_hold,
@@ -316,7 +314,9 @@ def refold_start_usd(dest_tool: str, n_folds: int) -> Decimal:
     existing cap already covers the leg (see ``live_start_usd``). This figure
     only decides whether the chain may start.
     """
-    per_fold = _REFOLD_PER_FOLD_USD.get(dest_tool, Decimal("0"))
+    per_fold = _REFOLD_PER_FOLD_USD.get(dest_tool)
+    if per_fold is None:
+        per_fold = cushioned_hold_usd(None, dest_tool, {"preset": "standalone"})
     return per_fold * max(int(n_folds), 0)
 
 
@@ -332,12 +332,9 @@ def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str):
 
     A frozen wallet is refused whatever the balance AND whatever the
     destination costs, which is the order shared/wallet.py::wallet_preflight
-    uses (its frozen branch precedes every cost comparison).
-    ``_spawn_refold_job`` does not go through ``requires_wallet``, so this
-    gate is the only wallet check the refold path has: a balance comparison
-    alone would let a frozen wallet spawn the chain, and a frozen test placed
-    after the ``need <= 0`` exit would leave colabfold and esmfold -- the two
-    destinations with no per-fold figure -- bypassing it entirely.
+    uses (its frozen branch precedes every cost comparison). Each fold's
+    own hold (``place_run_hold``) refuses a frozen wallet too; checking here
+    as well refuses the whole chain on one page instead of spawning none.
 
     A wallet that cannot be READ is refused the same way, for the same
     reason and with the same reason code as shared/wallet.py:586-594: a
@@ -373,6 +370,45 @@ def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str):
         gate_reason=reason,
         tool_slug=dest_tool,
     ), 402
+
+
+def place_run_hold(user_id: str, tool_slug: str, params: dict):
+    """The ``inputs["_wallet"]`` for one run spawned without a submit form,
+    with its hold placed; ``None`` when the wallet refuses it.
+
+    Takes the allow branch of ``requires_wallet`` below: a $0 live anchor on a
+    live-charging tool, a cushioned hold otherwise, nothing to hold on a $0
+    estimate. ``shared/jobs.py::_settle_wallet_hold_for_completed_job`` then
+    settles or refunds it like any form-submitted run. Used by
+    blueprints/jobs.py::_spawn_refold_job.
+    """
+    try:
+        estimate = estimated_cost_for_tool(user_id, tool_slug, params)
+    except Exception:  # noqa: BLE001
+        logger.warning("place_run_hold: estimate failed for tool=%s",
+                       tool_slug, exc_info=True)
+        return None
+    pre = wallet_preflight(user_id, tool_slug, estimate, params)
+    live = estimate > 0 and live_charging_enabled(tool_slug, params)
+    if not pre.allow and not (live and pre.reason == REASON_INSUFFICIENT):
+        return None
+    wallet_ctx = {"estimate_usd": str(estimate), "tool_slug": tool_slug}
+    if estimate <= 0:
+        return wallet_ctx
+    if live:
+        if pre.balance_usd <= 0 or pre.balance_usd < live_start_usd(tool_slug, params):
+            return None
+        hold_tx_id = open_live_run(user_id, tool_slug)
+        wallet_ctx["live"] = True
+    else:
+        hold_tx_id = wallet_reserve_hold(
+            user_id, tool_slug, None,
+            cushioned_hold_usd(user_id, tool_slug, params), params,
+        )
+    if not hold_tx_id:
+        return None
+    wallet_ctx["hold_tx_id"] = hold_tx_id
+    return wallet_ctx
 
 
 def _esmfold2_seeds(params: dict) -> int:

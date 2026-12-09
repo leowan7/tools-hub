@@ -51,6 +51,7 @@ from shared.jobs import (
     list_jobs_paginated,
     mark_failed,
     mark_running,
+    set_modal_call,
     timeout_stuck_job,
 )
 from shared.pdb_intake import job_preflight_for_display
@@ -64,6 +65,8 @@ from shared.storage import (
 )
 from shared.refold_scores import cofold_scores_for_source
 from shared.tools_catalog import designs_against_a_target
+from shared.wallet import release_hold as wallet_release_hold
+from shared.wallet_guard import place_run_hold
 from tools import base as tool_base
 
 logger = logging.getLogger(__name__)
@@ -1449,6 +1452,21 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
     else:
         return None
 
+    # Billed like a form-submitted run of the same tool: the hold or live
+    # anchor goes on ``inputs._wallet``, which the completion path settles,
+    # meters (live) or refunds (failed on our side).
+    wallet_ctx = place_run_hold(ctx.user_id, dest_adapter.slug, {
+        k: v for k, v in inputs.items() if not k.startswith("_")
+    })
+    if wallet_ctx is None:
+        logger.info(
+            "refold: wallet refused rank %s (%s -> %s)",
+            seq.rank, src.tool, dest_tool,
+        )
+        return None
+    inputs["_wallet"] = wallet_ctx
+    hold_tx_id = wallet_ctx.get("hold_tx_id")
+
     job = create_job(
         user_id=ctx.user_id,
         tool=dest_adapter.slug,
@@ -1462,6 +1480,8 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
             "refold: create_job failed for rank %s (%s -> %s)",
             seq.rank, src.tool, dest_tool,
         )
+        if hold_tx_id:
+            wallet_release_hold(hold_tx_id, reason="refold_create_failed")
         return None
 
     try:
@@ -1485,7 +1505,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
                 job_token=job.job_token,
                 _external=True,
             )
-        current_app.modal_client.submit(
+        submit_result = current_app.modal_client.submit(
             dest_adapter.slug,
             "standalone",
             inputs=submit_inputs,
@@ -1493,6 +1513,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
             job_token=job.job_token,
             webhook_url=webhook_url,
         )
+        set_modal_call(job.id, submit_result["function_call_id"])
         return job.id
     except Exception:
         logger.exception("refold: modal submit failed for job %s", job.id)
@@ -1500,7 +1521,28 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
             job.id,
             error={"bucket": "modal-submit", "detail": "refold spawn failed"},
         )
+        if hold_tx_id:
+            wallet_release_hold(hold_tx_id, reason="refold_modal_submit_failed")
         return None
+
+
+def _refold_confirm_page(user_id, dest_adapter, dest_tool, n, seqs, action,
+                         back_url):
+    """The page a refold POST shows before it spawns anything; its button
+    re-posts the same form with ``confirm=1``."""
+    from shared.wallet import get_or_create_wallet  # noqa: PLC0415
+    wallet = get_or_create_wallet(user_id) or {}
+    return render_template(
+        "refold_confirm.html",
+        n_folds=len(seqs),
+        design_names=[s.fasta_header for s in seqs],
+        dest_label=dest_adapter.label,
+        dest_tool=dest_tool,
+        n=n,
+        balance_usd=wallet.get("balance_usd") or 0,
+        action=action,
+        back_url=back_url,
+    )
 
 
 @jobs_bp.route("/jobs/<job_id>/refold", methods=["POST"])
@@ -1518,8 +1560,9 @@ def job_refold(job_id: str):
 
     Each spawned job runs in the destination tool's "standalone"
     preset with the candidate's binder sequence as a single-monomer
-    FASTA. Per-job wallet billing happens on the existing
-    completion-side path (charge_for_job).
+    FASTA. A POST without ``confirm=1`` only renders the confirmation
+    page; each spawned job takes its own wallet hold in
+    ``_spawn_refold_job``.
     """
     from shared.refold import (  # noqa: PLC0415
         DEFAULT_REFOLD_N, MAX_REFOLD_N, can_refold,
@@ -1559,10 +1602,9 @@ def job_refold(job_id: str):
         # rare (e.g. partially failed runs that completed early).
         return redirect(url_for("jobs.job_detail", job_id=job_id))
 
-    # Fund the chain before it starts. Nothing downstream does:
-    # ``_spawn_refold_job`` below calls ``create_job`` and
-    # ``modal_client.submit`` and no wallet helper at all -- no preflight, no
-    # hold -- and boltz2's start minimum is $0. So without this gate a balance
+    # Fund the whole chain before it starts. ``_spawn_refold_job`` places
+    # each fold's own hold, but boltz2's start minimum is $0, so per fold
+    # that admits any positive balance. Without this gate a balance
     # drained by the source run buys structures with no scores: the hole scope
     # section 7C.4 names, closed here rather than by giving boltz2 a non-zero
     # minimum that would refuse standalone folds. This is a START MINIMUM, not
@@ -1576,6 +1618,12 @@ def job_refold(job_id: str):
     )
     if gate is not None:
         return gate  # a page plus 402; see refold_gate
+    if request.form.get("confirm") != "1":
+        return _refold_confirm_page(
+            ctx.user_id, dest_adapter, dest_tool, n, seqs,
+            url_for("jobs.job_refold", job_id=job_id),
+            url_for("jobs.job_detail", job_id=job_id),
+        )
 
     # Spawn one job per sequence. The shared campaign_label lets
     # /jobs/compare and future C4 campaign work group them later.
@@ -1589,7 +1637,10 @@ def job_refold(job_id: str):
             spawned.append(jid)
 
     if not spawned:
-        return redirect(url_for("jobs.job_detail", job_id=job_id))
+        # Every fold's hold refused: the top-up page, with a 402 so
+        # @idempotent does not store it, else back to the job.
+        back = url_for("jobs.job_detail", job_id=job_id)
+        return refold_gate(ctx.user_id, dest_tool, len(seqs), back) or redirect(back)
 
     # D3 funnel fire. The refold is a per-batch handoff from the
     # source tool to the destination predictor; ``n`` is the actual

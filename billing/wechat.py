@@ -72,7 +72,7 @@ def make_quote(amount_usd) -> Tuple[Optional[dict], Optional[str]]:
         return None, err
     rate, rate_date = usd_cny_rate()
     if rate is None:
-        return None, "WeChat Pay is unavailable right now. Try again in a few minutes."
+        return None, "Paying in Chinese yuan is unavailable right now. Try again in a few minutes."
     amount_cny = (amount * rate).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
     return {
         "amount_usd": str(amount),
@@ -83,13 +83,28 @@ def make_quote(amount_usd) -> Tuple[Optional[dict], Optional[str]]:
     }, None
 
 
+_LABELS = {"wechat_pay": "WeChat Pay", "alipay": "Alipay"}
+
+
 def create_wechat_payment_intent(
     user_id: str, quote: dict
 ) -> Tuple[Optional[dict], Optional[str]]:
-    """Create and confirm a CNY WeChat Pay PaymentIntent for a stored quote.
+    """Create and confirm a CNY WeChat Pay PaymentIntent for a stored quote."""
+    return create_cny_payment_intent(
+        user_id, quote, CHANNEL,
+        payment_method_options={"wechat_pay": {"client": "web"}},
+    )
 
+
+def create_cny_payment_intent(
+    user_id: str, quote: dict, channel: str, **params
+) -> Tuple[Optional[dict], Optional[str]]:
+    """Create and confirm a CNY PaymentIntent of payment method ``channel`` for a stored quote.
+
+    ``params`` are extra ``PaymentIntent.create`` arguments for that method.
     Returns ``(payment_intent_dict, None)`` or ``(None, error)``.
     """
+    label = _LABELS[channel]
     if not user_id:
         return None, "Missing user_id."
     try:
@@ -109,39 +124,41 @@ def create_wechat_payment_intent(
         intent = stripe.PaymentIntent.create(
             amount=int(amount_cny * 100),
             currency="cny",
-            payment_method_types=["wechat_pay"],
-            payment_method_data={"type": "wechat_pay"},
-            payment_method_options={"wechat_pay": {"client": "web"}},
+            payment_method_types=[channel],
+            payment_method_data={"type": channel},
             confirm=True,
             description="Ranomics Tools wallet top-up",
             metadata={
                 "user_id": user_id,
                 "kind": "topup",
-                "channel": CHANNEL,
+                "channel": channel,
                 "amount_usd": str(amount_usd),
                 "amount_cny": str(amount_cny),
                 "usd_cny_rate": str(quote.get("usd_cny_rate") or ""),
                 "rate_date": str(quote.get("rate_date") or ""),
             },
+            **params,
         )
     except Exception as exc:
         logger.error(
-            "WeChat PaymentIntent.create failed user=%s usd=%s cny=%s: %s",
-            user_id, amount_usd, amount_cny, exc, exc_info=True,
+            "%s PaymentIntent.create failed user=%s usd=%s cny=%s: %s",
+            channel, user_id, amount_usd, amount_cny, exc, exc_info=True,
         )
-        return None, "Could not start the WeChat Pay payment. Try again."
+        return None, f"Could not start the {label} payment. Try again."
     pi = as_dict(intent)
     # Our own record of the quote the visitor accepted, next to the PI id.
     logger.info(
-        "WeChat top-up PI created id=%s user=%s usd=%s cny=%s rate=%s rate_date=%s",
-        pi.get("id"), user_id, amount_usd, amount_cny,
+        "%s top-up PI created id=%s user=%s usd=%s cny=%s rate=%s rate_date=%s",
+        channel, pi.get("id"), user_id, amount_usd, amount_cny,
         quote.get("usd_cny_rate"), quote.get("rate_date"),
     )
     return pi, None
 
 
-def retrieve_own_payment_intent(pi_id: str, user_id: str) -> Optional[dict]:
-    """Fetch a WeChat top-up PI, or ``None`` unless it belongs to ``user_id``."""
+def retrieve_own_payment_intent(
+    pi_id: str, user_id: str, channel: str = CHANNEL
+) -> Optional[dict]:
+    """Fetch a ``channel`` top-up PI, or ``None`` unless it belongs to ``user_id``."""
     if not pi_id or not user_id:
         return None
     stripe = _stripe_client()
@@ -150,11 +167,11 @@ def retrieve_own_payment_intent(pi_id: str, user_id: str) -> Optional[dict]:
     try:
         pi = as_dict(stripe.PaymentIntent.retrieve(pi_id))
     except Exception:
-        logger.warning("WeChat PaymentIntent.retrieve failed for %s", pi_id, exc_info=True)
+        logger.warning("%s PaymentIntent.retrieve failed for %s", channel, pi_id, exc_info=True)
         return None
     meta = pi.get("metadata") or {}
-    if meta.get("user_id") != user_id or meta.get("channel") != CHANNEL:
-        logger.warning("WeChat PI %s does not belong to user %s", pi_id, user_id)
+    if meta.get("user_id") != user_id or meta.get("channel") != channel:
+        logger.warning("%s PI %s does not belong to user %s", channel, pi_id, user_id)
         return None
     return pi
 

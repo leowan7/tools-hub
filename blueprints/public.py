@@ -198,6 +198,7 @@ def sitemap_xml():
         "/pricing",
         "/help",
         "/help/getting-started",
+        "/help/saved-targets",
         "/help/faq",
         "/help/troubleshooting",
         "/scout/",
@@ -558,6 +559,16 @@ def help_tool_guide(tool: str):
         short_name=short_name,
         breadcrumbs=breadcrumbs,
     )
+
+@public_bp.route("/help/saved-targets", methods=["GET"])
+def help_saved_targets():
+    """Public explainer for the saved-targets feature.
+
+    The feature's own pages (``templates/targets/``) are per-user and
+    ``noindex``, so nothing a visitor can crawl described it. This page is
+    static prose and reads no target: it names no user's data.
+    """
+    return render_template("help/saved_targets.html")
 
 @public_bp.route("/help/faq", methods=["GET"])
 def help_faq():
