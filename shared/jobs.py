@@ -2570,11 +2570,23 @@ def _spawn_chain_cofold(job: "ToolJob") -> None:
         n = cofold_n_for(job)
         if n <= 0:
             return
+        from shared.refold import extract_top_n_sequences  # noqa: PLC0415
+
+        # How many folds will ACTUALLY spawn, not how many the stamp asked
+        # for: a run can deliver fewer designs than that, or deliver designs
+        # that carry no sequence. ``job_refold`` prices its own gate the same
+        # way, on ``len(seqs)`` rather than the requested ``n``, and pricing
+        # the request instead would withhold the scoring of a short run whose
+        # folds the balance covers. ``spawn_refolds_for_job`` re-extracts the
+        # same set, by the same call.
+        n_folds = len(extract_top_n_sequences(job.result or {}, n))
+        if n_folds <= 0:
+            return
         # The money gate, at the spawn and before any Modal submit. Each
         # fold's own hold admits any positive balance (boltz2's start minimum
         # is $0 on purpose), so without this a design run that drained the
         # wallet would buy five folds that stop at $0 with no score.
-        if not cofold_affordable(job.user_id, n):
+        if not cofold_affordable(job.user_id, n_folds):
             logger.info(
                 "binder campaign: job %s cofold not funded; nothing spawned",
                 job.id,

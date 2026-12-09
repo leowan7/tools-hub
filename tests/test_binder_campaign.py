@@ -44,7 +44,12 @@ def _job(status="succeeded", n=5, result=None, inputs=None):
     base.update(inputs or {})
     return SimpleNamespace(
         id="src-12345678", user_id="u-1", tool="rfd4", status=status,
-        target_id=None, result=result, inputs=base,
+        target_id=None,
+        # Two designs that carry a sequence unless the test says otherwise:
+        # the hook prices and spawns off the run's own foldable designs, so a
+        # resultless job would make every hook test pass for that reason.
+        result=_RESULT if result is None else result,
+        inputs=base,
     )
 
 
@@ -243,7 +248,7 @@ def test_a_succeeded_step_one_spawns_the_cofolds(hook):
     args, kwargs = hook.calls[0]
     assert args[0] == "u-1"
     assert args[2] == "boltz2"
-    assert args[3] == 5
+    assert args[3] == 5  # the stamped count; the spawn re-extracts it
     assert kwargs["campaign_label"].startswith("campaign-of-")
 
 
@@ -332,6 +337,30 @@ def test_the_cofolds_are_not_spawned_on_a_balance_that_cannot_fund_them(
     assert chains.cofold_affordable("u-1", 5) is False
     monkeypatch.setattr(wallet, "get_or_create_wallet", lambda uid: None)
     assert chains.cofold_affordable("u-1", 5) is False
+
+
+def test_the_gate_prices_the_folds_that_will_spawn(hook, monkeypatch):
+    """A run that delivered two designs is priced at two folds, not five.
+
+    Pricing the stamped request would withhold the scoring of a short-yield
+    run whose folds the balance does in fact cover, while the Refold button on
+    the same run page -- which prices ``len(seqs)`` -- would go through.
+    """
+    import shared.chains as chains
+
+    asked = []
+    monkeypatch.setattr(
+        chains, "cofold_affordable",
+        lambda uid, n: asked.append(n) or True,
+    )
+    hook.run(_job(result=_RESULT))  # two designs, both with a sequence
+    assert asked == [2]
+    assert hook.calls and hook.calls[0][0][3] == 5
+
+
+def test_a_run_with_no_foldable_design_spawns_nothing(hook):
+    hook.run(_job(result={"designs": [{"rank": 1, "pdb_key": "d1.pdb"}]}))
+    assert hook.calls == []
 
 
 def test_an_unfunded_hook_spawns_nothing(hook, monkeypatch):
