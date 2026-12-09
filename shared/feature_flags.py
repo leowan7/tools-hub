@@ -44,6 +44,12 @@ def wechat_pay_enabled() -> bool:
     return value in {"1", "true"}
 
 
+def alipay_enabled() -> bool:
+    """Return True only when ``ALIPAY_ENABLED`` is ``1`` or ``true``."""
+    value = os.environ.get("ALIPAY_ENABLED", "").strip().lower()
+    return value in {"1", "true"}
+
+
 def abandoned_cart_email_enabled() -> bool:
     """Return True only when ``ABANDONED_CART_EMAIL_ENABLED`` is ``1`` or ``true``."""
     value = os.environ.get("ABANDONED_CART_EMAIL_ENABLED", "").strip().lower()

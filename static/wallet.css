@@ -369,7 +369,7 @@
   margin-top: 1rem;
 }
 
-/* Payment method choice (card or WeChat Pay) on the top up form. */
+/* Payment method choice (card, WeChat Pay or Alipay) on the top up form. */
 .wallet-paymethod {
   border: 0;
   padding: 0;
@@ -449,8 +449,18 @@
   font-size: 0.8rem;
   line-height: 1.45;
 }
+.wallet-paymethod-icon-alipay {
+  background: #1677FF;
+  color: #fff;
+  font-weight: 700;
+  font-size: 1.1rem;
+}
 .wallet-topup-form:has(#pay_with_card:checked) .wallet-paymethod-wechat-only,
-.wallet-topup-form:has(#pay_with_wechat:checked) .wallet-paymethod-card-only {
+.wallet-topup-form:has(#pay_with_card:checked) .wallet-paymethod-alipay-only,
+.wallet-topup-form:has(#pay_with_wechat:checked) .wallet-paymethod-card-only,
+.wallet-topup-form:has(#pay_with_wechat:checked) .wallet-paymethod-alipay-only,
+.wallet-topup-form:has(#pay_with_alipay:checked) .wallet-paymethod-card-only,
+.wallet-topup-form:has(#pay_with_alipay:checked) .wallet-paymethod-wechat-only {
   display: none;
 }
 
