@@ -1087,7 +1087,9 @@ class TestRefoldToBoltz2Folds:
                             lambda **k: SimpleNamespace(id="new-job", job_token="tok"))
         monkeypatch.setattr(J, "url_for", lambda *a, **k: "http://hook")
         monkeypatch.setattr(J, "current_app", SimpleNamespace(
-            modal_client=SimpleNamespace(submit=lambda *a, **k: submitted.update(k))))
+            modal_client=SimpleNamespace(submit=lambda *a, **k: submitted.update(k)
+                                         or {"function_call_id": "fc-1"})))
+        monkeypatch.setattr(J, "set_modal_call", lambda *a: True)
 
         assert J._spawn_refold_job(
             SimpleNamespace(user_id="u"), b2.adapter, "boltz2", seq, src, "label",
