@@ -440,9 +440,9 @@ def test_the_rfd4_scoring_fold_is_covered_by_boltz2s_existing_cap():
     assert "rfd4" in refold.SOURCE_TOOLS
     assert refold_start_usd("boltz2", 1) == Decimal("0.11")
     assert refold_start_usd("boltz2", 8) == Decimal("0.88")
-    # Named gap, not a measurement: neither has a per-fold anchor here.
-    assert refold_start_usd("colabfold", 8) == 0
-    assert refold_start_usd("esmfold", 8) == 0
+    # No per-fold anchor for these two: each fold asks for its hold.
+    assert refold_start_usd("colabfold", 8) > 0
+    assert refold_start_usd("esmfold", 8) > 0
 
 
 def test_proteina_below_its_start_minimum_is_refused():
@@ -1773,12 +1773,11 @@ def test_wallet_history_explains_an_absorbed_row(monkeypatch):
 
 
 def test_a_frozen_wallet_cannot_start_a_refold_chain(monkeypatch):
-    """The refold gate is the ONLY wallet check on the spawn path.
+    """The refold gate refuses a frozen wallet before any fold spawns.
 
-    ``_spawn_refold_job`` does not go through ``requires_wallet``, so a
-    balance comparison alone would let a frozen wallet (chargeback dispute)
-    spawn the whole chain. shared/wallet.py::wallet_preflight refuses frozen
-    before it looks at the balance; this gate now matches that order.
+    A balance comparison alone would let a frozen wallet (chargeback dispute)
+    through this gate. shared/wallet.py::wallet_preflight refuses frozen
+    before it looks at the balance; this gate matches that order.
     """
     import shared.wallet_guard as wg
 
@@ -1809,13 +1808,10 @@ def test_a_frozen_wallet_cannot_start_a_refold_chain(monkeypatch):
     assert wg.refold_gate("u", "boltz2", 8, "/back")[1] == 402
     assert seen["gate_reason"] == "insufficient_balance"
 
-    # A destination with no per-fold figure is never refused for MONEY...
+    # colabfold asks for its per-fold hold, so an empty wallet is refused...
     wallet("0.00", False)
-    assert wg.refold_gate("u", "colabfold", 8, "/back") is None
-    # ...but a frozen wallet is still refused there. The frozen test must not
-    # sit behind the ``need <= 0`` exit, or colabfold and esmfold -- the two
-    # destinations ``_REFOLD_PER_FOLD_USD`` has no figure for -- bypass it and
-    # a chargeback-frozen wallet spawns up to MAX_REFOLD_N GPU jobs.
+    assert wg.refold_gate("u", "colabfold", 8, "/back")[1] == 402
+    # ...and a frozen wallet is refused there whatever the balance.
     wallet("5.00", True)
     assert wg.refold_gate("u", "colabfold", 8, "/back")[1] == 402
     assert seen["gate_reason"] == "wallet_frozen"
