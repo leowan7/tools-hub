@@ -1,0 +1,102 @@
+{#
+  The binder campaign's first screen: the shape question, then the designers
+  that serve that shape. One form per designer, posting to that tool's own
+  submit route, so this page starts nothing of its own.
+
+  Two rules this template is held to by tests/test_binder_campaign.py:
+  no money figure of any kind (decision D7b, docs/scoping/
+  BINDER-CAMPAIGN-SCOPE-2026-12-07.md section 2.4c), and each designer's
+  sentence is the live string from that tool's own about["when_to_use"] copy
+  (decision D7a), passed in by shared/chains.py::designer_sentence.
+#}
+{% extends "base.html" %}
+{% block title %}{{ page_title or "Binder campaign — Ranomics Tools" }}{% endblock %}
+{% block content %}
+  <div class="hero">
+    <h1>Run a binder campaign</h1>
+    <p class="subtitle">
+      One run designs binders against your target, and when it finishes, its
+      top {{ cofold_n }} designs are folded again together with your target on
+      Boltz-2. You end up on one page that lists the designs with that score,
+      strongest first. Tell us what shape of binder you want back, then pick
+      the designer you would like to use.
+    </p>
+  </div>
+
+  {% if authenticated and not handoff %}
+  <div class="panel" style="margin-bottom: 1.25rem;">
+    <div class="panel-body">
+      <p style="margin: 0;">
+        A campaign starts from a target and the residues you want gripped, and
+        this link does not carry either. Run
+        <a href="{{ url_for('scout.feasibility_page') }}">Epitope Scout</a> on your
+        target, pick the patch you want to aim at, and choose
+        <strong>Run a binder campaign</strong> on the result.
+      </p>
+    </div>
+  </div>
+  {% endif %}
+
+  {% for shape in shapes %}
+  <div class="panel" style="margin-bottom: 1.25rem;">
+    <div class="panel-header">
+      <span class="panel-title">{{ shape.label }}</span>
+    </div>
+    <div class="panel-body">
+      {% if not shape.designers %}
+        <p style="margin: 0;">
+          No designer on the hub can run this shape as a campaign yet. The
+          designers that produce it do not record the designed sequence on the
+          design row, so the second step would have nothing to fold. You can
+          still run those tools on their own forms.
+        </p>
+      {% else %}
+        {% for d in shape.designers %}
+        <div style="margin-bottom: 1.1rem;">
+          <h3 style="margin: 0 0 0.3rem 0;">{{ d.label }}</h3>
+          {% if d.sentence %}
+          <p style="color: var(--text-secondary); max-width: 62ch; margin: 0 0 0.5rem 0;">
+            {{ d.sentence }}
+          </p>
+          {% endif %}
+          {% if authenticated and handoff %}
+          <form method="POST" action="{{ url_for('tools.tool_submit', tool=d.slug) }}">
+            {{ csrf_input() }}
+            <input type="hidden" name="preset" value="{{ d.preset }}">
+            <input type="hidden" name="reuse_pdb_token" value="handoff:{{ handoff.id }}">
+            <input type="hidden" name="target_chain" value="{{ handoff.target_chain }}">
+            <input type="hidden" name="hotspot_residues" value="{{ hotspots }}">
+            <input type="hidden" name="chain_cofold" value="1">
+            <button type="submit" class="btn-primary">Run a campaign with {{ d.label }}</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endfor %}
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
+
+  <div class="panel">
+    <div class="panel-body">
+      {% if not authenticated %}
+      <p style="margin: 0 0 0.75rem 0;">
+        <a href="{{ url_for('auth.login', next=request.full_path) }}">Sign in</a>
+        to run a campaign. You start one from an Epitope Scout result, which
+        carries your target structure and the residues you picked into the
+        design run for you.
+      </p>
+      {% endif %}
+      <p style="margin: 0 0 0.75rem 0;">
+        Both steps are billed to your wallet the way every other run on the hub
+        is. You pay for the GPU time each one delivers, and you keep the
+        designs the first step produced even if the scoring step does not run.
+      </p>
+      <p style="margin: 0;">
+        One campaign uses the target you handed over, so pick a single designer
+        here. To try another designer against the same patch, go back to your
+        Epitope Scout result and start a second campaign.
+      </p>
+    </div>
+  </div>
+{% endblock %}

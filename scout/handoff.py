@@ -70,6 +70,15 @@ VALID_HANDOFF_TOOLS = frozenset(
         "boltzgen",
         "rfdiffusion",
         "iggm",
+        # rfd4 meets this set's own membership test and was simply absent:
+        # its form has ``target_pdb``, ``target_chain`` and
+        # ``hotspot_residues`` (templates/tools/rfd4_form.html), and its
+        # ``validate`` REFUSES a submit with no hotspots
+        # (tools/rfd4/__init__.py), which is exactly what Scout supplies. The
+        # reasons above cover esmfold2-design, opendde and boltz2 and say
+        # nothing about rfd4, so this was an oversight rather than a decision
+        # (docs/scoping/BINDER-CAMPAIGN-SCOPE-2026-12-07.md section 2.4).
+        "rfd4",
     }
 )
 
@@ -237,3 +246,14 @@ def create_handoff(
 def handoff_redirect_url(tool_slug: str, handoff_id: str) -> str:
     """Build the tools-hub URL the browser is redirected to."""
     return f"{TOOLS_ORIGIN}/tools/{tool_slug}?handoff={handoff_id}"
+
+
+def campaign_redirect_url(handoff_id: str) -> str:
+    """The binder campaign screen for a staged handoff.
+
+    The same staged row and the same ``?handoff=`` argument as
+    :func:`handoff_redirect_url`; the difference is that the campaign screen
+    asks which SHAPE of binder the customer wants and then which designer,
+    so the Scout POST names no tool (blueprints/chains.py::binder_campaign).
+    """
+    return f"{TOOLS_ORIGIN}/binder-campaign?handoff={handoff_id}"

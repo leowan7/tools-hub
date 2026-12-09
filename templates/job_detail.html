@@ -117,6 +117,18 @@
       <a href="{{ url_for('campaigns.compute_campaign_detail', campaign_id=job.campaign_id) }}" style="color:var(--accent-text,#2B9E7E);text-decoration:none;">&larr; This full-size run</a>
     </p>
     {% endif %}
+    {# Step 1 of a binder campaign carries shared/chains.py::STAMP, and the
+       campaign page is the only place its cofold scores are ranked. Without
+       this link a customer who leaves that page cannot find it again. #}
+    {# ``is mapping``, not a truth test: ``tool_jobs.inputs`` is jsonb NOT NULL
+       and a bare scalar is a legal value of that column, so ``.get`` on a
+       legacy row would raise here (the row shape
+       shared/refold_scores.py guards for the same reason). #}
+    {% if job.inputs is mapping and job.inputs.get('_chain_cofold_n') %}
+    <p style="margin:0 0 .4rem;font-size:.8rem;">
+      <a href="{{ url_for('chains.campaign_run', job_id=job.id) }}" style="color:var(--accent-text,#2B9E7E);text-decoration:none;">&larr; This binder campaign</a>
+    </p>
+    {% endif %}
     <h1>{{ tool_label }} — job {{ job.id[:8] }}</h1>
     <p class="subtitle">
       Preset <strong>{{ job.preset | preset_label }}</strong> ·

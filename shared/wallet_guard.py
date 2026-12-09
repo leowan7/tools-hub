@@ -19,6 +19,7 @@ NOTE: this is distinct from the legacy, unused ``shared.wallet.requires_wallet``
 
 import logging
 from decimal import Decimal
+from typing import Optional
 from functools import wraps
 
 from flask import g, render_template, request, session, url_for
@@ -320,8 +321,17 @@ def refold_start_usd(dest_tool: str, n_folds: int) -> Decimal:
     return per_fold * max(int(n_folds), 0)
 
 
-def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str):
+def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str,
+                extra_usd: Decimal = Decimal("0"),
+                tool_slug: Optional[str] = None):
     """``None`` when the balance covers the chain, else the top-up page.
+
+    ``extra_usd`` is another step's start minimum to fund in the SAME check,
+    and ``tool_slug`` names the tool the page blames. Both exist for the binder
+    campaign, which commits once for a design run and the cofold of its designs
+    (``shared/chains.py::chain_gate`` passes ``live_start_usd`` of the designer
+    and that designer's slug). Defaults leave the two refold routes exactly as
+    they were: ``$0`` extra, and the destination tool as the slug.
 
     Called before the spawn loop, so a refusal happens before any Modal
     submit and therefore before any GPU starts. The page is the same
@@ -355,7 +365,7 @@ def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str):
     wallet = get_or_create_wallet(user_id)
     frozen = not wallet or bool(wallet.get("wallet_frozen"))
     wallet = wallet or {}
-    need = refold_start_usd(dest_tool, n_folds)
+    need = refold_start_usd(dest_tool, n_folds) + extra_usd
     balance = Decimal(str(wallet.get("balance_usd") or 0))
     if not frozen and (need <= 0 or balance >= need):
         return None
@@ -368,7 +378,7 @@ def refold_gate(user_id: str, dest_tool: str, n_folds: int, back_url: str):
         min_topup_usd=MIN_TOPUP_USD,
         next_url=back_url,
         gate_reason=reason,
-        tool_slug=dest_tool,
+        tool_slug=tool_slug or dest_tool,
     ), 402
 
 

@@ -2522,6 +2522,7 @@ def complete_job(
         # not of one writer.
         fresh = _keep_streamed_designs(fresh, status="timeout")
     _settle_wallet_hold_for_completed_job(fresh)
+    _spawn_chain_cofold(fresh)
     if fresh.campaign_id:
         # Compute-campaign sub-job: suppress the per-child completion email
         # (the campaign owns its own summary) and re-drive the campaign so
@@ -2531,6 +2532,56 @@ def complete_job(
     else:
         _send_completion_email(fresh)
     return fresh
+
+
+def _spawn_chain_cofold(job: "ToolJob") -> None:
+    """Step 2 of a binder campaign: cofold a finished design run's top designs.
+
+    A no-op for every job that is not step 1 of a campaign -- the stamp
+    ``shared/chains.py::STAMP`` is what marks one, and nothing else writes it.
+
+    IT CHECKS THE TERMINAL STATE ITSELF, and on the ROW rather than on what
+    the caller was asked to write: ``job_status`` has no terminal guard, so a
+    persist-time write can land on a run that was already cancelled or
+    refunded (``shared/design_quality.py``'s note, and the time streamed
+    designs were delivered on a refunded run). ``succeeded`` is also the only
+    state step 2 could use: the webhook sanitiser strips sequences from
+    mid-run heartbeats, so a cancelled or timed-out run has nothing to fold.
+
+    IT RUNS ONCE PER RUN because of where it is called from, not because it
+    checks: its call site is past the CAS-lost return above, and
+    ``mark_succeeded`` is constrained to a non-terminal row, so a replayed
+    webhook or a concurrent poll leaves ``transitioned`` False and returns
+    before reaching here.
+
+    Best-effort, like ``_drive_campaign_after_terminal``: every error is
+    swallowed, because the design run is finished and billed, and a failure
+    here must not corrupt its terminal write. When it spawns nothing the
+    customer keeps the designs and the campaign page says the scoring has not
+    run, with the Refold button on the run page as the manual route.
+    """
+    try:
+        if job is None or job.status != "succeeded":
+            return
+        from shared.chains import COFOLD_DEST, cofold_n_for  # noqa: PLC0415
+
+        n = cofold_n_for(job)
+        if n <= 0:
+            return
+        from blueprints.jobs import spawn_refolds_for_job  # noqa: PLC0415
+
+        spawned = spawn_refolds_for_job(
+            job.user_id, job, COFOLD_DEST, n,
+            campaign_label=f"campaign-of-{job.id[:8]}",
+        )
+        logger.info(
+            "binder campaign: job %s spawned %d cofold(s)", job.id, len(spawned),
+        )
+    except Exception:
+        logger.warning(
+            "binder campaign cofold hook raised for job %s",
+            getattr(job, "id", None), exc_info=True,
+        )
 
 
 def _drive_campaign_after_terminal(job: "ToolJob") -> None:

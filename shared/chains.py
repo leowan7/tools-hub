@@ -1,0 +1,315 @@
+"""The binder campaign: one design run, then a Boltz-2 cofold of its designs.
+
+Phase 1 of docs/scoping/BINDER-CAMPAIGN-SCOPE-2026-12-07.md. The customer
+answers one question -- what shape of binder do you want back -- picks a
+designer from the list for that shape, and one button runs the design job and,
+when it succeeds, cofolds its top designs on Boltz-2 so the designs land on one
+page ranked by the cofold score.
+
+WHAT IS NEW HERE AND WHAT IS REUSED
+-----------------------------------
+New: this module (the designer lists, the summed start gate, the stamp that
+marks a design run as a campaign step), two routes in blueprints/chains.py, two
+templates, and one hook in shared/jobs.py::complete_job.
+
+Reused unchanged: the design run is an ordinary form submit
+(``blueprints/tools.py::tool_submit``), so validate, the PDB staging, the
+wallet hold and the Modal submit are the same code every tool form runs. Step 2
+is the second-opinion refold spawn (``blueprints/jobs.py::spawn_refolds_for_job``,
+``shared/wallet_guard.py::refold_gate``), the path #550 and #551 built and a
+paid production run exercised on 2026-12-09. The scores come back onto the
+design rows through ``shared/refold_scores.py`` with no new column, and no
+migration is needed (decision D5).
+
+NO MONEY FIGURE REACHES EITHER TEMPLATE (decision D7b). The figures below size
+the gate only. A customer the gate refuses is sent to the ordinary top-up page,
+which names no amount either (templates/wallet/topup.html).
+"""
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+# Step 2 is always a Boltz-2 cofold against the design run's own antigen: the
+# only destination in shared/refold.py::DESTINATION_TOOLS that folds the binder
+# WITH the target, so the only one whose number says anything about binding.
+COFOLD_DEST = "boltz2"
+
+# How many of the run's top designs step 2 folds. shared.refold's own default,
+# so the campaign and the Refold button fold the same number.
+def cofold_n() -> int:
+    from shared.refold import DEFAULT_REFOLD_N  # noqa: PLC0415
+
+    return DEFAULT_REFOLD_N
+
+
+# The ``inputs`` key that marks a design run as step 1 of a campaign, and
+# carries how many designs step 2 should fold. Underscore-prefixed, the
+# established convention for provenance that is not a tool parameter
+# (``_refold_of_job_id``, ``_pdb_storage_path``); ``create_job`` keeps it and
+# the settle and cap-math paths skip the prefix.
+STAMP = "_chain_cofold_n"
+
+# Question 2 of shared/tool_chooser.py, which already asks exactly this and is
+# the one place the question's wording lives. Phase 1 offers two of its five
+# answers: scfv and peptide have no chain at all (scope section 2.4) and
+# "unsure" is not a shape a designer list can be built from.
+CAMPAIGN_SHAPES: tuple[str, ...] = ("mini-protein", "nanobody")
+
+# Mini-protein designers, CHEAPEST TO START FIRST (decision D7b's first
+# mitigation: the default reading order is also the affordable one).
+#
+# Two, not the five of scope section 2.4, and the cut is about evidence rather
+# than taste: step 2 can only fold a design whose ROW carries the designed
+# sequence, and for three of those five the row does not.
+#
+# * ``rfd4`` -- its container writes ``entry["sequence"]`` per design
+#   (tools/rfd4/run_pipeline.py::_upload_design).
+# * ``rfdiffusion`` -- proven in production on 2026-12-09: a paid Boltz-2
+#   refold of four RFdiffusion designs ran, scored and billed.
+# * ``pxdesign`` -- its candidates carry NO sequence field. Read live under
+#   build 582e0ebc: the CSV header is ``rank,pdb_key,source_rank,pAE,ipTM,
+#   pLDDT`` and the FASTA download is the empty stub
+#   (docs/qa/QA-2026-09-30-functional.md, finding P1-3).
+# * ``boltzgen`` -- no committed artefact shows a sequence on its rows
+#   (tools/boltzgen/example/result.json carries rank, scores and an inline
+#   structure only), and its $0 start minimum is a named gap
+#   (shared/wallet_guard.py::live_start_usd). Phase 2 widens the list.
+# * ``bindcraft`` -- scope section 4 puts it in phase 2 behind its $8.00 start
+#   minimum, which a $5 minimum top-up cannot begin.
+#
+# A designer whose rows carry no sequence would run, bill, deliver designs and
+# then silently fold nothing, which is the one failure this list exists to
+# avoid. Adding one is a one-line change here plus one paid run to confirm the
+# row shape.
+MINI_PROTEIN_DESIGNERS: tuple[str, ...] = ("rfd4", "rfdiffusion")
+
+# EMPTY ON PURPOSE, so the nanobody arm is listed and refused rather than
+# offered and broken. Neither nanobody designer can reach step 2 today:
+#
+# * ``rfantibody`` -- its rows carry ``rank``, ``pdb_key`` and ``scores`` and no
+#   sequence (tools/rfantibody/example/result.json; the 4,840-design 12HP
+#   campaign's sequences had to be read out of the structure files). The binder
+#   sequence IS recoverable from the row's stored chains
+#   (``shared/exports.py::stored_chains``), but nothing in this repository says
+#   WHICH of those chains is the nanobody: ``target_chain_for_export`` is an
+#   allow-list of one tool (rfd4) precisely because the form's ``target_chain``
+#   cannot be trusted for the others, and ``designed_chains``'s second rule
+#   needs that name. Picking the chain by its id or its length would be a new
+#   per-tool rule of the kind shared/design_quality.py section 2.2 refuses.
+# * ``boltzgen``'s nanobody protocol -- no record that it has ever run through
+#   this app (scope section 6 item 7).
+NANOBODY_DESIGNERS: tuple[str, ...] = ()
+
+_DESIGNERS_BY_SHAPE: dict[str, tuple[str, ...]] = {
+    "mini-protein": MINI_PROTEIN_DESIGNERS,
+    "nanobody": NANOBODY_DESIGNERS,
+}
+
+# A ``when_to_use`` bullet that is true of the tool alone and FALSE inside a
+# campaign, so it is skipped rather than rendered (decision D7a). rfd4's third
+# bullet is "You have your own way of judging a complex. This tool hands back
+# structures and no score." -- and the campaign's whole second step is the score
+# it says the customer will not get.
+_NOT_TRUE_IN_A_CAMPAIGN = ("no score", "and no score")
+
+
+def shape_label(shape: str) -> str:
+    """The wording of one shape answer, read from the chooser that asks the
+    question rather than written again here
+    (``shared/tool_chooser.py::SHAPE_CHOICES``)."""
+    from shared.tool_chooser import SHAPE_CHOICES  # noqa: PLC0415
+
+    for value, label in SHAPE_CHOICES:
+        if value == shape:
+            return label
+    return shape
+
+
+def campaign_preset(adapter) -> Optional[str]:
+    """The preset a campaign runs ``adapter`` at, or ``None`` when its form
+    offers a choice this screen cannot make for the customer.
+
+    "Pilot size" is not a universal slug: rfdiffusion's only preset is
+    ``pilot`` and rfd4's only preset is ``binder_design``
+    (tools/*/__init__.py). So: the pilot tier when the tool has one, else the
+    tool's single tier, else nothing -- a tool with several non-pilot tiers is
+    dropped from the list instead of being run at a tier nobody chose.
+    """
+    slugs = [p.slug for p in getattr(adapter, "presets", ())]
+    if "pilot" in slugs:
+        return "pilot"
+    return slugs[0] if len(slugs) == 1 else None
+
+
+def designer_sentence(slug: str) -> str:
+    """The sentence shown beside a designer: the first of that tool's own
+    ``about["when_to_use"]`` bullets that is still true inside a campaign.
+
+    The live string, not a copy, so a tool's own wording and this screen cannot
+    drift apart -- they are the same strings shared/tool_chooser.py cites.
+    Empty when the tool carries no such copy, and the template then shows the
+    tool's name alone rather than a sentence this module invented.
+    """
+    from shared.tool_meta import meta_for  # noqa: PLC0415
+
+    meta = meta_for(slug)
+    about = getattr(meta, "about", None) or {}
+    for bullet in about.get("when_to_use") or ():
+        text = str(bullet or "").strip()
+        if not text:
+            continue
+        low = text.lower()
+        if any(bad in low for bad in _NOT_TRUE_IN_A_CAMPAIGN):
+            continue
+        return text
+    return ""
+
+
+def chain_capable(slug: str) -> bool:
+    """Whether ``slug`` can be step 1 of a campaign TODAY.
+
+    Every clause is read off the code that enforces it, so a tool cannot be
+    offered here and then refused one hop later:
+
+    * it is enabled in this environment (``shared.feature_flags``);
+    * Epitope Scout can hand a target to it (``scout.handoff.VALID_HANDOFF_TOOLS``);
+    * its designs can be re-folded on Boltz-2 (``shared.refold.can_refold``);
+    * a row of it yields one identifiable designed chain
+      (``shared.design_quality.designs_its_own_chain``);
+    * and :func:`campaign_preset` can name the tier to run it at.
+    """
+    from scout.handoff import VALID_HANDOFF_TOOLS  # noqa: PLC0415
+    from shared.design_quality import designs_its_own_chain  # noqa: PLC0415
+    from shared.feature_flags import tool_enabled  # noqa: PLC0415
+    from shared.refold import can_refold  # noqa: PLC0415
+    from tools import base as tool_base  # noqa: PLC0415
+
+    if not tool_enabled(slug):
+        return False
+    if slug not in VALID_HANDOFF_TOOLS:
+        return False
+    if not can_refold(slug, COFOLD_DEST):
+        return False
+    if not designs_its_own_chain(slug):
+        return False
+    adapter = tool_base.get(slug)
+    return adapter is not None and campaign_preset(adapter) is not None
+
+
+def designers_for_shape(shape: str) -> list[dict]:
+    """The designer cards for one shape: ``slug``, ``label``, ``preset`` and
+    ``sentence``, in the order :data:`MINI_PROTEIN_DESIGNERS` gives (cheapest
+    to start first). Only chain-capable tools, so the list cannot offer a
+    designer this deployment would refuse."""
+    from tools import base as tool_base  # noqa: PLC0415
+
+    out: list[dict] = []
+    for slug in _DESIGNERS_BY_SHAPE.get(shape, ()):
+        if not chain_capable(slug):
+            continue
+        adapter = tool_base.get(slug)
+        out.append({
+            "slug": slug,
+            "label": adapter.label,
+            "preset": campaign_preset(adapter),
+            "sentence": designer_sentence(slug),
+        })
+    return out
+
+
+def campaign_shapes() -> list[dict]:
+    """One entry per shape the campaign asks about: ``shape``, ``label`` and
+    its ``designers``. A shape with no designers is kept, so the screen says
+    the arm is not available instead of hiding the question."""
+    return [
+        {
+            "shape": shape,
+            "label": shape_label(shape),
+            "designers": designers_for_shape(shape),
+        }
+        for shape in CAMPAIGN_SHAPES
+    ]
+
+
+def cofold_request(form, tool_slug: str) -> int:
+    """How many designs the submitted form asks to cofold, or ``0``.
+
+    Read in ``blueprints/tools.py::tool_submit``, so it is a gate on a form
+    field a crafted POST can set: it returns 0 for any tool that is not
+    chain-capable, which is what stops a campaign stamp being attached to a
+    run whose designs nothing could fold.
+    """
+    if str(form.get("chain_cofold") or "").strip() not in ("1", "true", "on"):
+        return 0
+    if not chain_capable(tool_slug):
+        return 0
+    return cofold_n()
+
+
+def chain_start_usd(tool_slug: str, params: dict, n_folds: int) -> Decimal:
+    """The balance a whole campaign needs before step 1 starts: the design
+    run's start minimum plus the cofold's.
+
+    SUMMED, NOT LOOPED, and checked without debiting -- there is no escrow
+    anywhere in this application (supabase/migrations/0034_compute_campaigns.sql
+    records why), so one commitment at the start can only ever be a balance
+    check (decision D2). Both halves are the existing figures:
+    ``live_start_usd`` for the design run, which is the same figure its own
+    form gate applies, and ``refold_start_usd`` for the folds, which is the
+    figure ``refold_gate`` applies at the spawn.
+
+    The spawn's own gate is still the real guard on step 2: by the time the
+    designs land the balance may have drained, and then the campaign ends as
+    designs delivered and scoring not funded. This figure does not reserve
+    anything against that.
+    """
+    from shared.wallet_guard import live_start_usd, refold_start_usd  # noqa: PLC0415
+
+    return (
+        live_start_usd(tool_slug, params or {})
+        + refold_start_usd(COFOLD_DEST, n_folds)
+    )
+
+
+def chain_gate(user_id: str, tool_slug: str, params: dict, n_folds: int,
+               back_url: str):
+    """``None`` when the balance covers the whole campaign, else the top-up
+    page with status 402.
+
+    IT IS ``refold_gate`` ITSELF, asked for the design step's minimum as well:
+    one wallet read, one comparison, the same page, the same reason codes and
+    the same 402. That status is the reason this is not a plain boolean -- the
+    caller is ``@idempotent()``, and a 200 refusal would be stored for the
+    idempotency TTL and replayed to a customer who had topped up in another
+    tab (``shared/wallet_guard.py::refold_gate``). The page names no amount,
+    which is also decision D7b.
+    """
+    from shared.wallet_guard import (  # noqa: PLC0415
+        live_start_usd, refold_gate,
+    )
+
+    return refold_gate(
+        user_id, COFOLD_DEST, n_folds, back_url,
+        extra_usd=live_start_usd(tool_slug, params or {}),
+        tool_slug=tool_slug,
+    )
+
+
+def cofold_n_for(job) -> int:
+    """How many designs of a finished job step 2 should fold: the number
+    :data:`STAMP` carries, clamped to ``shared.refold.MAX_REFOLD_N``, or ``0``
+    for a job that is not a campaign step."""
+    from shared.refold import MAX_REFOLD_N  # noqa: PLC0415
+
+    inputs = getattr(job, "inputs", None)
+    if not isinstance(inputs, dict):
+        return 0
+    try:
+        n = int(inputs.get(STAMP) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(n, MAX_REFOLD_N))
