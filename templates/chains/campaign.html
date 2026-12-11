@@ -70,6 +70,11 @@
             <input type="hidden" name="target_chain" value="{{ handoff.target_chain }}">
             <input type="hidden" name="hotspot_residues" value="{{ hotspots }}">
             <input type="hidden" name="chain_cofold" value="1">
+            {# The shape the customer picked, where the tool's own default
+               would otherwise decide it (shared/chains.py::_SHAPE_FIELDS). #}
+            {% for name, value in (d.fields or {}).items() %}
+            <input type="hidden" name="{{ name }}" value="{{ value }}">
+            {% endfor %}
             <button type="submit" class="btn-primary">Run a campaign with {{ d.label }}</button>
           </form>
           {% endif %}

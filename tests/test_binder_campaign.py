@@ -765,3 +765,110 @@ def test_the_nanobody_note_does_not_claim_a_finished_run(all_tools_app):
     assert "scores a single-domain binder" in note
     for claimed in ("validated", "proven", "has run", "customers have"):
         assert claimed not in note
+
+
+# --- the three defects round one found ----------------------------------
+
+
+def test_a_sequenceless_rows_score_joins_back_to_its_design(
+        all_tools_app, structures):
+    """The cofolds the fallback spawns must be showable.
+
+    The join key is rank plus the pdb_key stem and never held the sequence,
+    but it was BUILT by asking the row for its sequence, so an rfantibody or
+    boltzgen row got no key: its folds were spawned, billed, and could never
+    be matched back to the design they scored.
+    """
+    from shared.refold import extract_top_n_sequences
+    from shared.refold_scores import design_key
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    row = {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}}
+    src = _src("rfantibody", [row])
+
+    spawned = extract_top_n_sequences(src.result, 5, job=src)
+
+    assert [s.fasta_header for s in spawned] == ["rank1_d1"]
+    assert design_key(row, 0) == "rank1_d1"
+
+
+def test_the_boltzgen_nanobody_button_asks_for_a_nanobody(all_tools_app):
+    """``tools/boltzgen/__init__.py::validate`` defaults the protocol to
+    ``protein-anything`` and the binder length to 50-100 aa, so a campaign
+    form that names neither would bill a nanobody customer for
+    mini-proteins."""
+    from tools.boltzgen import ALLOWED_PROTOCOLS
+
+    from shared.chains import designers_for_shape
+
+    flask_app, _slugs = all_tools_app
+    with flask_app.app_context():
+        cards = {d["slug"]: d for d in designers_for_shape("nanobody")}
+
+    fields = cards["boltzgen"]["fields"]
+    assert fields["protocol"] == "nanobody-anything"
+    assert fields["protocol"] in ALLOWED_PROTOCOLS
+    assert int(fields["binder_length_min"]) >= 110
+    assert int(fields["binder_length_max"]) <= 130
+
+
+def test_the_shape_fields_reach_the_submitted_form(all_tools_app, monkeypatch):
+    """A field that never renders decides nothing."""
+    import blueprints.chains as C
+
+    flask_app, _slugs = all_tools_app
+    handoff = SimpleNamespace(
+        id="h-1", target_chain="A", hotspot_residues=[33, 34],
+        storage_path="x.pdb",
+    )
+    monkeypatch.setattr(C, "get_handoff", lambda *a, **k: handoff)
+    monkeypatch.setattr(
+        C, "load_user_context", lambda: SimpleNamespace(user_id="u-1"),
+    )
+    client = flask_app.test_client()
+    with client.session_transaction() as sess:
+        sess["user_email"] = "a@b.c"
+    page = client.get("/binder-campaign?handoff=h-1").get_data(as_text=True)
+
+    assert 'name="protocol" value="nanobody-anything"' in page
+    assert 'name="binder_length_min" value="110"' in page
+
+
+def test_the_structure_fallback_gives_up_instead_of_reading_every_row(
+        all_tools_app, structures):
+    """A run of a thousand designs whose rows never resolve must not make a
+    thousand blocking Storage reads inside one request."""
+    from shared.refold import extract_top_n_sequences
+
+    rows = []
+    for i in range(1, 51):
+        # Every design is the target alone, so no chain is ever left over.
+        structures.store[f"src-12345678/designs/d{i}.pdb"] = _pdb(
+            {"T": _TARGET_SEQ},
+        )
+        rows.append({"rank": i, "pdb_key": f"designs/d{i}.pdb", "scores": {}})
+    src = _src("rfantibody", rows)
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+    assert len(structures.calls["output"]) == 5
+
+
+def test_rows_that_resolve_are_still_found_after_an_early_miss(
+        all_tools_app, structures):
+    """The bound must not stop a run whose first rows simply fail."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb({"T": _TARGET_SEQ})
+    structures.store["src-12345678/designs/d2.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+        {"rank": 2, "pdb_key": "designs/d2.pdb", "scores": {}},
+    ])
+
+    seqs = extract_top_n_sequences(src.result, 5, job=src)
+
+    assert [s.fasta_header for s in seqs] == ["rank2_d2"]

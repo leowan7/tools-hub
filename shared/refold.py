@@ -102,6 +102,30 @@ def _candidate_seq(cand: dict, idx: int, seq: str) -> CandidateSeq:
     return CandidateSeq(rank=int(rank), pdb_key=str(pdb_key), sequence=seq)
 
 
+def design_fasta_header(cand: dict, idx: int) -> Optional[str]:
+    """The FASTA header a refold of this row would carry, or ``None`` for a
+    row that is not a dict or whose ``rank`` is not a number.
+
+    THE HEADER DOES NOT DEPEND ON THE SEQUENCE -- it is rank plus the
+    ``pdb_key`` stem (:attr:`CandidateSeq.fasta_header`) -- and that is why
+    this is separate from :func:`candidate_seq_from_record`.
+    ``shared/refold_scores.py::design_key`` joins a cofold's scores back onto
+    its source row by this header, and while it built the header by asking for
+    the row's SEQUENCE, a row that stores none could be refolded (through
+    :func:`designed_sequence_from_structure`) and then never matched to its
+    own score. The customer paid for those folds and the campaign page showed
+    every design as not yet folded. Pinned by
+    tests/test_binder_campaign.py::
+    test_a_sequenceless_rows_score_joins_back_to_its_design.
+    """
+    if not isinstance(cand, dict):
+        return None
+    try:
+        return _candidate_seq(cand, idx, "").fasta_header
+    except (TypeError, ValueError):
+        return None
+
+
 def candidate_seq_from_record(cand: dict, idx: int) -> Optional[CandidateSeq]:
     """A :class:`CandidateSeq` for one candidate record, or None when it
     carries no designed sequence. ``idx`` seeds the rank/pdb_key fallbacks."""
@@ -137,10 +161,12 @@ def uploaded_target_sequences(job) -> Optional[frozenset[str]]:
     """The chain sequences of the run's UPLOADED TARGET, upper-cased, or
     ``None`` when the target cannot be read.
 
-    ``_pdb_storage_path`` is the same staged object the Boltz-2 cofold itself
-    targets (``blueprints/jobs.py::_spawn_refold_job``, the ``dest_tool ==
-    "boltz2"`` branch), so a run that has no readable target here has nothing
-    to cofold against either.
+    ``_pdb_storage_path`` is the staged object the Boltz-2 cofold targets for
+    the callers that reach this fallback (``blueprints/jobs.py::
+    _spawn_refold_job``, the ``dest_tool == "boltz2"`` branch, which neither
+    ``job_refold`` nor ``shared/jobs.py::_spawn_chain_cofold`` gives an
+    ``antigen_storage_path`` to). So for them a run with no readable target
+    here has nothing to cofold against either.
     """
     from shared.exports import structure_chain_sequences  # noqa: PLC0415
     from shared.storage import download_input  # noqa: PLC0415
@@ -257,10 +283,11 @@ def extract_top_n_sequences(
     ``job`` is optional and changes nothing for a row that stores its own
     sequence. Given one, a row that stores none falls back to
     :func:`designed_sequence_from_structure`, which reads the sequence off
-    that row's stored structure. That fallback costs one read of the uploaded
-    target per call plus one read per sequence-less row, so a caller that
-    passes ``job`` should be a user-initiated request or a completion hook,
-    not a page render.
+    that row's stored structure. That fallback costs at most one read of the
+    uploaded target per call plus one read per sequence-less row -- a row
+    carrying an inline ``pdb_content_b64`` needs no read of its own -- so a
+    caller that passes ``job`` should be a user-initiated request or a
+    completion hook, not a page render.
     """
     from shared.jobs import candidate_records  # noqa: PLC0415
 
@@ -270,11 +297,21 @@ def extract_top_n_sequences(
     candidates: Iterable[dict] = candidate_records(job_result)
     target_seqs: Optional[frozenset[str]] = None
     target_read = False
+    # THE FALLBACK IS BOUNDED, because each attempt can cost a Storage read
+    # and the loop otherwise walks every row of a run that can have a thousand
+    # designs (``tools/rfantibody/__init__.py``'s num_designs cap). A run whose
+    # rows never resolve -- an antigen delivered cropped, say -- would then
+    # make a thousand blocking reads inside a user's POST and again inside the
+    # completion hook, which runs synchronously from the Modal webhook. After
+    # ``n`` fruitless attempts this gives up and returns what it has; the
+    # caller spawns that many folds and the rest render as not folded.
+    misses = 0
     for idx, cand in enumerate(candidates):
         if len(out) >= n:
             break
         cs = candidate_seq_from_record(cand, idx)
-        if cs is None and job is not None and isinstance(cand, dict):
+        if (cs is None and job is not None and isinstance(cand, dict)
+                and misses < n):
             if not target_read:
                 # Read once per call, and only once a row actually needs it.
                 target_seqs = uploaded_target_sequences(job)
@@ -282,6 +319,8 @@ def extract_top_n_sequences(
             seq = designed_sequence_from_structure(cand, idx, job, target_seqs)
             if seq:
                 cs = _candidate_seq(cand, idx, seq)
+            else:
+                misses += 1
         if cs is not None:
             out.append(cs)
     return out

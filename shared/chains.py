@@ -218,11 +218,36 @@ def chain_capable(slug: str) -> bool:
     return adapter is not None and campaign_preset(adapter) is not None
 
 
+# Form fields a designer needs so that the run it starts is the SHAPE the
+# customer picked. The campaign card posts the tool's own submit route with no
+# form for the customer to fill, so any choice the tool's own form would have
+# offered has to be made here or the tool's default decides it.
+#
+# boltzgen is the one that needs this, and without it the nanobody button was
+# a lie: ``tools/boltzgen/__init__.py::validate`` defaults ``protocol`` to
+# ``protein-anything`` and the binder length to 50-100 aa, so a customer who
+# asked for a nanobody would have been billed for mini-proteins. The lengths
+# are the nanobody range that validator's own comment quotes (110-130 aa), and
+# ``nanobody-anything`` is in its ``ALLOWED_PROTOCOLS``.
+#
+# rfantibody needs no entry: its one preset designs VHH candidates
+# (tools/rfantibody/__init__.py, the pilot preset's description), so the shape
+# the customer picked is the only thing it makes.
+_SHAPE_FIELDS: dict[tuple[str, str], dict[str, str]] = {
+    ("nanobody", "boltzgen"): {
+        "protocol": "nanobody-anything",
+        "binder_length_min": "110",
+        "binder_length_max": "130",
+    },
+}
+
+
 def designers_for_shape(shape: str) -> list[dict]:
-    """The designer cards for one shape: ``slug``, ``label``, ``preset`` and
-    ``sentence``, in the order :data:`MINI_PROTEIN_DESIGNERS` gives (cheapest
-    to start first). Only chain-capable tools, so the list cannot offer a
-    designer this deployment would refuse."""
+    """The designer cards for one shape: ``slug``, ``label``, ``preset``,
+    ``sentence`` and any ``fields`` the shape needs, in the order
+    :data:`MINI_PROTEIN_DESIGNERS` gives (cheapest to start first). Only
+    chain-capable tools, so the list cannot offer a designer this deployment
+    would refuse."""
     from tools import base as tool_base  # noqa: PLC0415
 
     out: list[dict] = []
@@ -235,6 +260,7 @@ def designers_for_shape(shape: str) -> list[dict]:
             "label": adapter.label,
             "preset": campaign_preset(adapter),
             "sentence": designer_sentence(slug),
+            "fields": _SHAPE_FIELDS.get((shape, slug), {}),
         })
     return out
 
