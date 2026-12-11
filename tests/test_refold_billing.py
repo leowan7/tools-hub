@@ -63,7 +63,7 @@ def spawn(monkeypatch):
         )
         seq = SimpleNamespace(fasta_header="d1", sequence="ACDEFGHIK", rank=1)
         return J._spawn_refold_job(
-            SimpleNamespace(user_id="u-1"), tool_base.get(dest_tool),
+            "u-1", tool_base.get(dest_tool),
             dest_tool, seq, src, "validation-of-src",
         )
 

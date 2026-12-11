@@ -2464,6 +2464,37 @@ def tool_submit(tool: str):
                 inputs["_preflight"]["alphafold_accession_used"] = \
                     af_accession_for_reuse
 
+    # Binder campaign (shared/chains.py): this submit is step 1 of a chain, so
+    # it is funded for BOTH steps in one check and stamped so the terminal hook
+    # knows to cofold its designs. ``cofold_request`` returns 0 for any tool
+    # the campaign does not list, so a crafted form field cannot attach a
+    # cofold to a run whose designs nothing could fold.
+    #
+    # The gate sits here, before create_job, for the reason the missing-PDB and
+    # reuse-target gates above give: returning leaves ``g.wallet_hold_consumed``
+    # False, so ``requires_wallet`` releases the hold it placed and the
+    # customer is charged nothing. It must stay above that flag's assignment.
+    from shared.chains import chain_gate, cofold_request  # noqa: PLC0415
+    from shared.chains import STAMP as _CHAIN_STAMP  # noqa: PLC0415
+    chain_cofold_n = cofold_request(request.form, adapter.slug)
+    if chain_cofold_n:
+        # Back to the campaign screen WITH its handoff: the screen has no
+        # target and no run buttons without one, so dropping it would send a
+        # customer who tops up back to a page that asks them to run Epitope
+        # Scout again. The handoff is still unconsumed here -- mark_consumed
+        # runs after create_job below.
+        chain_refusal = chain_gate(
+            ctx.user_id, adapter.slug, inputs, chain_cofold_n,
+            url_for(
+                "chains.binder_campaign",
+                handoff=(reuse_token.split(":", 1)[1].strip()
+                         if reuse_token.startswith("handoff:") else None),
+            ),
+        )
+        if chain_refusal is not None:
+            return chain_refusal  # the top-up page plus 402; see chain_gate
+        inputs = {**inputs, _CHAIN_STAMP: chain_cofold_n}
+
     # Create the tool_jobs row so we have job_id + job_token for the
     # Modal payload and a persistent handle even if Modal submit
     # raises. Workspace IDs (when present) are stashed in inputs._workspace
@@ -2869,6 +2900,10 @@ def tool_submit(tool: str):
         },
     )
 
+    if chain_cofold_n:
+        # Step 1 of a binder campaign lands on the campaign page, which shows
+        # the designs and, once the cofolds finish, their scores.
+        return redirect(url_for("chains.campaign_run", job_id=job.id))
     return redirect(url_for("jobs.job_detail", job_id=job.id))
 
 # ------------------------------------------------------------------

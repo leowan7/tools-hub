@@ -1,0 +1,139 @@
+{#
+  The binder campaign's result page: the design run's designs, ranked by the
+  Boltz-2 cofold score that step 2 measured.
+
+  No pass count and no second bar (decision D4): the design tool's own
+  confidence number is not the cofold quantity, so showing both would read as
+  a contradiction (shared/score_legends.py's note). No money figure, and no
+  wording that reads as a pass or a fail (shared/design_quality.py).
+#}
+{% extends "base.html" %}
+{% block title %}Binder campaign — Ranomics Tools{% endblock %}
+{% block robots %}noindex,follow{% endblock %}
+{% block content %}
+  <div class="hero">
+    <h1>Binder campaign</h1>
+    <p class="subtitle">
+      {% if designing %}
+        Your designs are being generated. When the run finishes, its top
+        designs are folded again with your target on Boltz-2, and the scores
+        appear in the table below. You can leave this page and come back.
+      {% elif job.status == 'succeeded' %}
+        Your designs are ready. The score beside each one is from folding that
+        design together with your target on Boltz-2, and the designs are listed
+        with the strongest score first.
+      {% else %}
+        The design run ended without delivering a full set of designs. Anything
+        it did deliver is listed below, and its
+        <a href="{{ url_for('jobs.job_detail', job_id=job.id) }}">run page</a>
+        says what happened.
+      {% endif %}
+    </p>
+  </div>
+
+  {% if scoring_not_started %}
+  <div class="panel" style="margin-bottom: 1.25rem;">
+    <div class="panel-body">
+      <p style="margin: 0 0 0.5rem 0;">
+        The designs are yours and they are listed below. The scoring step is
+        not on this page yet. If the run has only just finished, reload in a
+        moment and the folds will be here.
+      </p>
+      <p style="margin: 0;">
+        If they do not appear, the scoring step did not start. The usual
+        reason is that your balance no longer covered it, and the other is
+        that we could not reach the GPU service to start the folds.
+        <a href="{{ url_for('wallet.wallet_topup') }}">Top up your wallet</a>,
+        then use the second-opinion fold button on the
+        <a href="{{ url_for('jobs.job_detail', job_id=job.id) }}">run page</a>
+        to score these designs.
+      </p>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">Designs</span>
+    </div>
+    <div class="panel-body">
+      {% if not rows %}
+        <p style="margin: 0;">No designs have arrived yet.</p>
+      {% else %}
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Design</th>
+            <th>Boltz-2 ipTM with your target</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+          <tr>
+            <td>{{ row.name }}</td>
+            <td>
+              {% if row.iptm is not none %}
+                {% if row.fold_job_id %}
+                  <a href="{{ url_for('jobs.job_detail', job_id=row.fold_job_id) }}">{{ '%.3f'|format(row.iptm) }}</a>
+                {% else %}
+                  {{ '%.3f'|format(row.iptm) }}
+                {% endif %}
+              {% elif row.state == 'running' %}
+                Folding now
+              {% elif row.state == 'succeeded' %}
+                The fold finished without a number
+              {% elif row.state == 'failed' %}
+                The fold did not finish
+              {% elif row.state == 'cancelled' %}
+                You cancelled this fold
+              {% else %}
+                Not folded
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p style="color: var(--text-tertiary); font-size: 0.78rem; margin: 0.9rem 0 0 0;">
+        ipTM is a confidence number from the Boltz-2 prediction of that design
+        bound to your target. It is a screening number on a predicted
+        structure, so treat it as a way of ordering the designs rather than as
+        a measurement of binding. The
+        <a href="{{ url_for('jobs.job_detail', job_id=job.id) }}">run page</a>
+        has the structures and the downloads.
+      </p>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if designing or folding_ids %}
+  <script>
+  // Boltz-2 returns inline and posts no terminal webhook, so a cofold settles
+  // when something polls it (shared/compute_campaigns.py's inline reconcile
+  // exists for the same reason). This page polls the jobs it is waiting on
+  // through their own status endpoint and reloads when they are all done,
+  // rather than adding a second status route.
+  (function () {
+    var waiting = {{ folding_ids|tojson }};
+    var designing = {{ 'true' if designing else 'false' }};
+    var parent = {{ job.id|tojson }};
+    function poll() {
+      var ids = waiting.slice();
+      if (designing) { ids.push(parent); }
+      if (!ids.length) { return; }
+      Promise.all(ids.map(function (id) {
+        return fetch('/jobs/' + id + '/status.json', { credentials: 'same-origin' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .catch(function () { return null; });
+      })).then(function (results) {
+        var done = results.every(function (r) {
+          return r && r.status && ['pending', 'running'].indexOf(r.status) === -1;
+        });
+        if (done) { window.location.reload(); }
+      });
+    }
+    setInterval(poll, 15000);
+  })();
+  </script>
+  {% endif %}
+{% endblock %}
