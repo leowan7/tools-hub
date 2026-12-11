@@ -93,22 +93,34 @@ CAMPAIGN_SHAPES: tuple[str, ...] = ("mini-protein", "nanobody")
 # row shape.
 MINI_PROTEIN_DESIGNERS: tuple[str, ...] = ("rfd4", "rfdiffusion")
 
-# EMPTY ON PURPOSE, so the nanobody arm is listed and refused rather than
-# offered and broken. Neither nanobody designer can reach step 2 today:
+# Both are nanobody designers by the hub's OWN mapping, not by a judgment made
+# here: ``shared/tool_chooser.py::_FACTS`` gives rfantibody ``shapes={
+# "nanobody"}`` and boltzgen ``shapes={"mini-protein", "nanobody"}``.
 #
-# * ``rfantibody`` -- its rows carry ``rank``, ``pdb_key`` and ``scores`` and no
-#   sequence (tools/rfantibody/example/result.json; the 4,840-design 12HP
-#   campaign's sequences had to be read out of the structure files). The binder
-#   sequence IS recoverable from the row's stored chains
-#   (``shared/exports.py::stored_chains``), but nothing in this repository says
-#   WHICH of those chains is the nanobody: ``target_chain_for_export`` is an
-#   allow-list of one tool (rfd4) precisely because the form's ``target_chain``
-#   cannot be trusted for the others, and ``designed_chains``'s second rule
-#   needs that name. Picking the chain by its id or its length would be a new
-#   per-tool rule of the kind shared/design_quality.py section 2.2 refuses.
-# * ``boltzgen``'s nanobody protocol -- no record that it has ever run through
-#   this app (scope section 6 item 7).
-NANOBODY_DESIGNERS: tuple[str, ...] = ()
+# NEITHER ROW CARRIES A SEQUENCE. rfantibody's candidates carry ``rank``,
+# ``pdb_key`` and ``scores``; boltzgen's carry ``rank``, ``pdb_content_b64``
+# and ``scores`` (tools/*/example/result.json). They reach step 2 because
+# ``shared/refold.py::designed_sequence_from_structure`` reads the designed
+# chain's sequence back off the design's own structure, naming that chain by
+# eliminating the chains of the uploaded target rather than by letter or
+# length. A design whose antigen cannot be matched, or that leaves more than
+# one chain -- a full heavy-plus-light antibody run does -- yields no sequence
+# and spawns no fold, which is the pre-existing "the scoring step did not
+# start" path.
+#
+# NO NANOBODY CAMPAIGN HAS RUN END TO END IN PRODUCTION (2026-12-11). The
+# fallback is covered by tests on the committed rfantibody- and
+# boltzgen-shaped rows, and by nothing else.
+#
+# boltzgen's start minimum is $0 (``shared/wallet_guard.py::live_start_usd``
+# has no branch for it, measured 2026-12-11), so a boltzgen campaign's summed
+# gate asks only for the folds. That is how a standalone boltzgen run already
+# behaves on its own form; this screen does not change it.
+#
+# ``pxdesign`` is NOT here and is not fixed by that fallback: its rows carry
+# ``rank`` and ``scores`` only, with no structure of any kind to read
+# (tools/pxdesign/example/result.json).
+NANOBODY_DESIGNERS: tuple[str, ...] = ("rfantibody", "boltzgen")
 
 _DESIGNERS_BY_SHAPE: dict[str, tuple[str, ...]] = {
     "mini-protein": MINI_PROTEIN_DESIGNERS,
@@ -227,15 +239,34 @@ def designers_for_shape(shape: str) -> list[dict]:
     return out
 
 
+# A sentence shown under a shape's heading, above its designers. The nanobody
+# one says what the scoring step needs, because that arm reaches step 2 through
+# ``shared/refold.py::designed_sequence_from_structure``, which names the
+# designed chain only when one chain is left after the target's chains are
+# removed. A run that returns a paired heavy and light chain leaves two, so it
+# scores nothing -- and the customer is better told that here than after
+# paying. It claims no result: no nanobody campaign has run end to end in
+# production (2026-12-11).
+SHAPE_NOTES: dict[str, str] = {
+    "nanobody": (
+        "The scoring step reads the designed chain out of each design's own "
+        "structure, so it scores a single-domain binder. A run that returns a "
+        "paired heavy and light chain together is delivered and kept, but it "
+        "is not scored."
+    ),
+}
+
+
 def campaign_shapes() -> list[dict]:
-    """One entry per shape the campaign asks about: ``shape``, ``label`` and
-    its ``designers``. A shape with no designers is kept, so the screen says
-    the arm is not available instead of hiding the question."""
+    """One entry per shape the campaign asks about: ``shape``, ``label``, its
+    ``designers`` and any ``note``. A shape with no designers is kept, so the
+    screen says the arm is not available instead of hiding the question."""
     return [
         {
             "shape": shape,
             "label": shape_label(shape),
             "designers": designers_for_shape(shape),
+            "note": SHAPE_NOTES.get(shape),
         }
         for shape in CAMPAIGN_SHAPES
     ]

@@ -51,6 +51,9 @@
           still run those tools on their own forms.
         </p>
       {% else %}
+        {% if shape.note %}
+          <p class="muted" style="margin: 0 0 1rem;">{{ shape.note }}</p>
+        {% endif %}
         {% for d in shape.designers %}
         <div style="margin-bottom: 1.1rem;">
           <h3 style="margin: 0 0 0.3rem 0;">{{ d.label }}</h3>

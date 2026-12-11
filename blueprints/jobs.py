@@ -1555,7 +1555,7 @@ def spawn_refolds_for_job(user_id, src, dest_tool, n, campaign_label=None,
     if dest_adapter is None:
         return []
     seqs = extract_top_n_sequences(
-        src.result or {}, max(1, min(int(n), MAX_REFOLD_N)),
+        src.result or {}, max(1, min(int(n), MAX_REFOLD_N)), job=src,
     )
     label = campaign_label or f"validation-of-{src.id[:8]}"
     spawned: list[str] = []
@@ -1637,7 +1637,7 @@ def job_refold(job_id: str):
     if dest_adapter is None:
         return redirect(url_for("jobs.job_detail", job_id=job_id))
 
-    seqs = extract_top_n_sequences(src.result or {}, n)
+    seqs = extract_top_n_sequences(src.result or {}, n, job=src)
     if not seqs:
         # Source job has no extractable sequences. Bail back to the
         # source detail page; the calling button is only rendered

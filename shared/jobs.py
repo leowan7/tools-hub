@@ -2579,7 +2579,7 @@ def _spawn_chain_cofold(job: "ToolJob") -> None:
         # the request instead would withhold the scoring of a short run whose
         # folds the balance covers. ``spawn_refolds_for_job`` re-extracts the
         # same set, by the same call.
-        n_folds = len(extract_top_n_sequences(job.result or {}, n))
+        n_folds = len(extract_top_n_sequences(job.result or {}, n, job=job))
         if n_folds <= 0:
             return
         # The money gate, at the spawn and before any Modal submit. Each

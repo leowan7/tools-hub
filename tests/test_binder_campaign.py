@@ -79,22 +79,26 @@ def test_the_lists_only_hold_tools_that_can_reach_step_two(all_tools_app):
         assert designs_its_own_chain(slug)
 
 
-def test_the_nanobody_arm_is_listed_and_empty(all_tools_app):
-    """The nanobody question is asked and answered with "not yet".
+def test_both_arms_offer_a_designer_and_the_nanobody_arm_is_noted(
+        all_tools_app):
+    """Both shapes the campaign asks about can be run.
 
-    Neither nanobody designer can reach step 2: rfantibody's rows carry no
-    designed sequence, and nothing in this repository says which of its stored
-    chains is the nanobody. Phase 1 says so on the page instead of offering a
-    designer whose scoring step would silently do nothing.
+    The nanobody arm reaches step 2 only through
+    ``shared/refold.py::designed_sequence_from_structure``, because neither
+    of its designers stores a sequence on the design row; its note is what
+    tells the customer which designs that step can score.
     """
     from shared import chains
 
     flask_app, _slugs = all_tools_app
     with flask_app.app_context():
         shapes = {s["shape"]: s for s in chains.campaign_shapes()}
-    assert "nanobody" in shapes
-    assert shapes["nanobody"]["designers"] == []
     assert shapes["mini-protein"]["designers"]
+    assert [d["slug"] for d in shapes["nanobody"]["designers"]] == [
+        "rfantibody", "boltzgen",
+    ]
+    assert shapes["nanobody"]["note"]
+    assert shapes["mini-protein"]["note"] is None
 
 
 def test_rfd4_is_a_scout_handoff_target():
@@ -492,6 +496,13 @@ def test_the_campaign_screen_renders_for_a_stranger(all_tools_app):
     assert "Sign in" in page
     assert "/submit" not in page, "a stranger was shown a run button"
     assert not _figures(page)
+    # The nanobody arm's caveat is on the page, not only in the module.
+    from markupsafe import escape
+
+    from shared.chains import SHAPE_NOTES
+    # Escaped: the note contains an apostrophe, which Jinja renders as an
+    # entity, so a raw comparison would pass only while the copy has none.
+    assert str(escape(SHAPE_NOTES["nanobody"])) in page
 
 
 def test_the_signed_in_screen_posts_to_the_tools_own_submit_route(
@@ -519,3 +530,238 @@ def test_the_signed_in_screen_posts_to_the_tools_own_submit_route(
     assert 'name="target_chain" value="B"' in page
     assert 'name="hotspot_residues" value="11,12"' in page
     assert not _figures(page)
+
+
+# --- the designed sequence read off the design's own structure ----------
+#
+# The nanobody arm depends on this: rfantibody and boltzgen rows store no
+# sequence, so without it the cofold step spawns nothing for them.
+
+_AA3 = {"A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE",
+        "G": "GLY", "H": "HIS", "I": "ILE", "K": "LYS", "L": "LEU",
+        "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN", "R": "ARG",
+        "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR"}
+
+_TARGET_SEQ = "ACDEFGHIKLM"
+_BINDER_SEQ = "WYVTSRQPNML"
+_LIGHT_SEQ = "GGAGGAGGAVV"
+
+
+def _pdb(chains: dict[str, str]) -> bytes:
+    """PDB bytes with one CA atom per residue, chains in the given order."""
+    lines, serial = [], 1
+    for cid, seq in chains.items():
+        for i, aa in enumerate(seq, start=1):
+            lines.append(
+                f"ATOM  {serial:>5}  CA  {_AA3[aa]} {cid}{i:>4}"
+                f"    {0.0:8.3f}{0.0:8.3f}{float(i):8.3f}"
+                f"  1.00  0.00           C"
+            )
+            serial += 1
+    lines.append("END")
+    return ("\n".join(lines) + "\n").encode()
+
+
+@pytest.fixture
+def structures(monkeypatch):
+    """Patch both Storage reads the fallback can make and record them."""
+    import shared.storage as storage
+
+    calls = {"input": [], "output": []}
+    store = {"target": _pdb({"T": _TARGET_SEQ})}
+
+    def _download_input(path):
+        calls["input"].append(path)
+        if path not in store:
+            raise storage.StorageError("missing")
+        return store[path]
+
+    def _download_output(user_id, job_id, filename):
+        calls["output"].append((job_id, filename))
+        key = f"{job_id}/{filename}"
+        if key not in store:
+            raise storage.StorageError("missing")
+        return store[key]
+
+    monkeypatch.setattr(storage, "download_input", _download_input)
+    monkeypatch.setattr(storage, "download_output", _download_output)
+    return SimpleNamespace(calls=calls, store=store)
+
+
+def _src(tool, candidates, target_path="target"):
+    inputs = {"_pdb_storage_path": target_path} if target_path else {}
+    return SimpleNamespace(
+        id="src-12345678", user_id="u-1", tool=tool, status="succeeded",
+        target_id=None, inputs=inputs, result={"candidates": candidates},
+    )
+
+
+def test_an_rfantibody_row_folds_the_chain_that_is_not_the_target(
+        all_tools_app, structures):
+    """The committed rfantibody row shape: rank, pdb_key, scores, no
+    sequence (tools/rfantibody/example/result.json)."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb",
+         "scores": {"pLDDT": 91.0}},
+    ])
+
+    seqs = extract_top_n_sequences(src.result, 5, job=src)
+
+    assert [s.sequence for s in seqs] == [_BINDER_SEQ]
+    assert seqs[0].fasta_header == "rank1_d1"
+    # The target is read once, not once per design.
+    assert structures.calls["input"] == ["target"]
+
+
+def test_a_boltzgen_row_reads_its_inline_structure_without_a_storage_read(
+        all_tools_app, structures):
+    """The committed boltzgen row shape: rank, pdb_content_b64, scores, no
+    sequence (tools/boltzgen/example/result.json)."""
+    import base64
+
+    from shared.refold import extract_top_n_sequences
+
+    inline = base64.b64encode(
+        _pdb({"A": _BINDER_SEQ, "T": _TARGET_SEQ}),
+    ).decode()
+    src = _src("boltzgen", [
+        {"rank": 1, "pdb_content_b64": inline, "scores": {"ipTM": 0.65}},
+    ])
+
+    seqs = extract_top_n_sequences(src.result, 5, job=src)
+
+    assert [s.sequence for s in seqs] == [_BINDER_SEQ]
+    assert structures.calls["output"] == []
+
+
+def test_a_row_with_no_structure_yields_no_sequence(
+        all_tools_app, structures):
+    """pxdesign's shape: rank and scores, no sequence and no structure
+    (tools/pxdesign/example/result.json). It stays unfixed."""
+    from shared.refold import extract_top_n_sequences
+
+    src = _src("pxdesign", [{"rank": 1, "scores": {"ipTM": 0.88}}])
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+
+
+def test_a_design_whose_target_is_absent_is_not_folded(
+        all_tools_app, structures):
+    """No chain matches the uploaded target, so nothing identifies the
+    binder and the antigen must not be folded by elimination."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"A": _BINDER_SEQ, "B": _LIGHT_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+    ])
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+
+
+def test_a_paired_heavy_and_light_design_is_not_folded(
+        all_tools_app, structures):
+    """Two chains are left after the target, so no single designed chain
+    can be named and a monomer refold of either would not be that design."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ, "L": _LIGHT_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+    ])
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+
+
+def test_a_run_with_no_uploaded_target_reads_no_structures(
+        all_tools_app, structures):
+    """Without the staged target there is nothing to eliminate, and the
+    Boltz-2 cofold would have no antigen either."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+    ], target_path=None)
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+    assert structures.calls["output"] == []
+
+
+def test_a_target_that_cannot_be_read_yields_no_sequence(
+        all_tools_app, structures):
+    """A storage miss on the target is "no sequence", not an exception."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+    ], target_path="gone")
+
+    assert extract_top_n_sequences(src.result, 5, job=src) == []
+
+
+def test_a_row_that_carries_a_sequence_reads_no_structure_at_all(
+        all_tools_app, structures):
+    """The fallback runs only for a row that has no sequence, so nothing
+    changes for rfd4 or rfdiffusion."""
+    from shared.refold import extract_top_n_sequences
+
+    src = _src("rfd4", _RESULT["designs"])
+
+    seqs = extract_top_n_sequences(src.result, 5, job=src)
+
+    assert [s.sequence for s in seqs] == ["ACDEFGHIK", "KLMNPQRST"]
+    assert structures.calls == {"input": [], "output": []}
+
+
+def test_the_fallback_is_off_unless_the_caller_passes_the_job(
+        all_tools_app, structures):
+    """``extract_top_n_sequences`` without a job behaves as it always did."""
+    from shared.refold import extract_top_n_sequences
+
+    structures.store["src-12345678/designs/d1.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    src = _src("rfantibody", [
+        {"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}},
+    ])
+
+    assert extract_top_n_sequences(src.result, 5) == []
+    assert structures.calls == {"input": [], "output": []}
+
+
+def test_the_nanobody_arm_offers_the_hubs_own_nanobody_designers(
+        all_tools_app):
+    """``shared/tool_chooser.py::_FACTS`` is what says which tools make a
+    nanobody; this list must not invent a different answer."""
+    from shared import chains
+    from shared.tool_chooser import _FACTS
+
+    for slug in chains.NANOBODY_DESIGNERS:
+        assert "nanobody" in _FACTS[slug].shapes, slug
+    assert "pxdesign" not in chains.NANOBODY_DESIGNERS
+
+
+def test_the_nanobody_note_does_not_claim_a_finished_run(all_tools_app):
+    """Copy guard: the arm is new and unexercised in production, so the
+    note may describe what the step does and must not report a result."""
+    from shared.chains import SHAPE_NOTES
+
+    note = SHAPE_NOTES["nanobody"].lower()
+    assert "scores a single-domain binder" in note
+    for claimed in ("validated", "proven", "has run", "customers have"):
+        assert claimed not in note
