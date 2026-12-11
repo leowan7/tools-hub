@@ -852,7 +852,9 @@ def test_the_structure_fallback_gives_up_instead_of_reading_every_row(
     src = _src("rfantibody", rows)
 
     assert extract_top_n_sequences(src.result, 5, job=src) == []
-    assert len(structures.calls["output"]) == 5
+    # 2n reads, not one per row: the budget is Storage reads, so a row with
+    # an inline structure never spends it.
+    assert len(structures.calls["output"]) == 10
 
 
 def test_rows_that_resolve_are_still_found_after_an_early_miss(
@@ -872,3 +874,27 @@ def test_rows_that_resolve_are_still_found_after_an_early_miss(
     seqs = extract_top_n_sequences(src.result, 5, job=src)
 
     assert [s.fasta_header for s in seqs] == ["rank2_d2"]
+
+
+def test_a_bad_leading_design_does_not_cancel_the_whole_scoring_step(
+        all_tools_app, structures):
+    """Round two: a budget of n attempts meant one unresolvable design
+    ahead of good ones left the run with no folds at all and no error."""
+    from shared.refold import extract_top_n_sequences
+
+    rows = []
+    for i in range(1, 4):
+        # The target alone: nothing is left over, so these never resolve.
+        structures.store[f"src-12345678/designs/bad{i}.pdb"] = _pdb(
+            {"T": _TARGET_SEQ},
+        )
+        rows.append({"rank": i, "pdb_key": f"designs/bad{i}.pdb", "scores": {}})
+    structures.store["src-12345678/designs/good.pdb"] = _pdb(
+        {"T": _TARGET_SEQ, "H": _BINDER_SEQ},
+    )
+    rows.append({"rank": 4, "pdb_key": "designs/good.pdb", "scores": {}})
+    src = _src("rfantibody", rows)
+
+    seqs = extract_top_n_sequences(src.result, 2, job=src)
+
+    assert [s.fasta_header for s in seqs] == ["rank4_good"]

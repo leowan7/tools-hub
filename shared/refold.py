@@ -191,6 +191,7 @@ def uploaded_target_sequences(job) -> Optional[frozenset[str]]:
 
 def designed_sequence_from_structure(
     cand: dict, idx: int, job, target_seqs: Optional[frozenset[str]],
+    fetch_bytes=None,
 ) -> Optional[str]:
     """The designed chain's sequence, read off the design's OWN STORED
     STRUCTURE, for a row that stores no sequence. ``None`` whenever the
@@ -241,7 +242,9 @@ def designed_sequence_from_structure(
         return None
 
     data = _structure_bytes(
-        cand, export_key(cand, idx), _structure_fetcher(job), job.id,
+        cand, export_key(cand, idx),
+        fetch_bytes if fetch_bytes is not None else _structure_fetcher(job),
+        job.id,
     )
     if not data:
         return None
@@ -297,30 +300,42 @@ def extract_top_n_sequences(
     candidates: Iterable[dict] = candidate_records(job_result)
     target_seqs: Optional[frozenset[str]] = None
     target_read = False
-    # THE FALLBACK IS BOUNDED, because each attempt can cost a Storage read
-    # and the loop otherwise walks every row of a run that can have a thousand
-    # designs (``tools/rfantibody/__init__.py``'s num_designs cap). A run whose
-    # rows never resolve -- an antigen delivered cropped, say -- would then
-    # make a thousand blocking reads inside a user's POST and again inside the
-    # completion hook, which runs synchronously from the Modal webhook. After
-    # ``n`` fruitless attempts this gives up and returns what it has; the
-    # caller spawns that many folds and the rest render as not folded.
-    misses = 0
+    # THE FALLBACK IS BOUNDED BY STORAGE READS, because the loop otherwise
+    # walks every row of a run that can carry a thousand designs
+    # (``tools/rfantibody/__init__.py``'s num_designs cap). A run whose rows
+    # never resolve -- an antigen delivered cropped, say -- would make one
+    # blocking read per row inside a user's POST and again inside the
+    # completion hook, which runs synchronously from the Modal webhook.
+    #
+    # READS, NOT ATTEMPTS, and the budget is 2n rather than n. Counting
+    # attempts charged a boltzgen row carrying an inline ``pdb_content_b64``
+    # for IO it never did, and a budget of n meant a single unresolvable
+    # design ahead of good ones left the whole run with no folds at all and no
+    # error anywhere. 2n reads still bounds the pathological run at ten reads
+    # instead of a thousand, while tolerating n bad rows before n good ones.
+    reads = 0
+    base_fetch = _structure_fetcher(job) if job is not None else None
+
+    def _counted_fetch(src_job_id: str, filename: str):
+        nonlocal reads
+        reads += 1
+        return base_fetch(src_job_id, filename)
+
     for idx, cand in enumerate(candidates):
         if len(out) >= n:
             break
         cs = candidate_seq_from_record(cand, idx)
         if (cs is None and job is not None and isinstance(cand, dict)
-                and misses < n):
+                and reads < 2 * n):
             if not target_read:
                 # Read once per call, and only once a row actually needs it.
                 target_seqs = uploaded_target_sequences(job)
                 target_read = True
-            seq = designed_sequence_from_structure(cand, idx, job, target_seqs)
+            seq = designed_sequence_from_structure(
+                cand, idx, job, target_seqs, _counted_fetch,
+            )
             if seq:
                 cs = _candidate_seq(cand, idx, seq)
-            else:
-                misses += 1
         if cs is not None:
             out.append(cs)
     return out
