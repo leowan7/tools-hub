@@ -19,6 +19,7 @@ either screen (decision D7b), and neither says anything passed or failed
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 from flask import (
     Blueprint,
@@ -154,12 +155,28 @@ def campaign_run(job_id: str):
     if cofold_n_for(job) <= 0:
         return redirect(url_for("jobs.job_detail", job_id=job.id))
 
+    from blueprints.jobs import design_progress, job_runtime  # noqa: PLC0415
+
     rows = _campaign_rows(ctx.user_id, job)
+    designing = job.status in ("pending", "running")
+    folding = [r["fold_job_id"] for r in rows if r["state"] == "running" and r["fold_job_id"]]
     return render_template(
         "chains/run.html",
         job=job,
         rows=rows,
-        designing=job.status in ("pending", "running"),
+        designing=designing,
+        # The progress line, from what this route already holds: the
+        # heartbeat's design count, the run's elapsed time, and how many
+        # cofolds are running or scored. ``design_progress`` returns None for
+        # a designer that writes no heartbeat, and the template then shows the
+        # status and the elapsed time with no bar.
+        progress=design_progress(job),
+        runtime=job_runtime(job, datetime.now(timezone.utc)),
+        folds_running=len(folding),
+        folds_scored=sum(1 for r in rows if r["iptm"] is not None),
+        # Reload only while something is still moving, so a finished campaign
+        # is a static page (templates/chains/run.html's head_extra block).
+        live=designing or bool(folding),
         # Step 2 has not started for a succeeded run with no fold on any row.
         # It is the state decision D2 describes: the designs are delivered and
         # the scoring was not funded, or the spawn could not reach Modal.
@@ -168,8 +185,5 @@ def campaign_run(job_id: str):
             and bool(rows)
             and not any(r["state"] for r in rows)
         ),
-        folding_ids=[
-            r["fold_job_id"] for r in rows
-            if r["state"] == "running" and r["fold_job_id"]
-        ],
+        folding_ids=folding,
     )

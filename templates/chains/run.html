@@ -10,6 +10,14 @@
 {% extends "base.html" %}
 {% block title %}Binder campaign — Ranomics Tools{% endblock %}
 {% block robots %}noindex,follow{% endblock %}
+{% block head_extra %}
+  {# A campaign that is still moving reloads itself so the line below and the
+     scores advance without the reader pressing anything. The refresh is
+     declared only while ``live`` is true (blueprints/chains.py::campaign_run
+     sets it from the design run's status and the folds still running), so a
+     finished campaign is a static page. #}
+  {% if live %}<meta http-equiv="refresh" content="20">{% endif %}
+{% endblock %}
 {% block content %}
   <div class="hero">
     <h1>Binder campaign</h1>
@@ -30,6 +38,51 @@
       {% endif %}
     </p>
   </div>
+
+  {#
+    Where the campaign has got to, from state the route already held: the
+    design run's status and elapsed time, the heartbeat's design count, and how
+    many cofolds are running or have scored. No money figure (decision D7b) and
+    no pass count (decision D4). ``progress`` is None for a designer that
+    writes no heartbeat, and then the status and the time render on their own
+    rather than an empty bar or a "0/0".
+  #}
+  {% if live %}
+  <div class="panel" style="margin-bottom: 1.25rem;">
+    <div class="panel-body">
+      <p style="margin: 0 0 0.5rem 0;">
+        {% if designing %}
+          {# 'pending' and 'running' are the only two statuses that reach this
+             branch (blueprints/chains.py::campaign_run sets ``designing`` from
+             exactly those two), so the status word is spelled for a reader
+             rather than printed raw. #}
+          {% if job.status == 'pending' %}
+            The design run is queued and has not started on a GPU yet.
+          {% else %}
+            The design run is running{% if runtime %} and has been going for {{ runtime }}{% endif %}.
+          {% endif %}
+        {% else %}
+          The design run has finished{% if runtime %}, after {{ runtime }}{% endif %}, and the scoring folds are running.
+        {% endif %}
+      </p>
+      {% if progress %}
+      <p style="margin: 0 0 0.5rem 0;">
+        <progress class="jobs-progress" max="{{ progress.total }}" value="{{ progress.done }}"></progress>
+        <span class="jobs-num">{{ progress.done }}/{{ progress.total }} designs</span>
+      </p>
+      {% endif %}
+      {% if folds_running or folds_scored %}
+      <p style="margin: 0 0 0.5rem 0;">
+        {{ folds_scored }} of {{ folds_scored + folds_running }} scoring folds have finished.
+      </p>
+      {% endif %}
+      <p style="margin: 0; color: var(--text-secondary); font-size: 0.9rem;">
+        This page refreshes itself while the campaign is running, so you can
+        leave it open.
+      </p>
+    </div>
+  </div>
+  {% endif %}
 
   {% if scoring_not_started %}
   <div class="panel" style="margin-bottom: 1.25rem;">

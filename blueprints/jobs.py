@@ -492,6 +492,52 @@ def _fmt_duration(seconds: float) -> str:
     return f"{s // 3600}h {s % 3600 // 60:02d}m"
 
 
+def design_progress(job) -> dict | None:  # noqa: ANN001
+    """``{"done": M, "total": N}`` from the heartbeat, or ``None``.
+
+    ``None`` for every case a caller must not render a bar for: a terminal
+    job, a job whose ``inputs._progress`` is absent or not a dict, and one
+    whose ``designs_total`` is missing, unparseable or not positive. A
+    designer that writes no heartbeat therefore gets no bar rather than an
+    empty one or a "0/0" (pinned by
+    tests/test_binder_campaign.py::test_a_designer_that_writes_no_progress_gets_no_bar).
+    ``done`` is clamped into ``[0, total]`` because the heartbeat and the
+    terminal write race on the last design.
+
+    Shared by the jobs table and the campaign page so one heartbeat shape is
+    read in one place.
+    """
+    inputs = getattr(job, "inputs", None)
+    prog = inputs.get("_progress") if isinstance(inputs, dict) else None
+    if getattr(job, "status", None) not in ("pending", "running"):
+        return None
+    if not isinstance(prog, dict):
+        return None
+    try:
+        total = int(prog.get("designs_total"))
+        done = int(prog.get("designs_completed") or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return {"done": max(0, min(done, total)), "total": total}
+
+
+def job_runtime(job, now: datetime) -> str | None:  # noqa: ANN001
+    """How long the job has been running, formatted, or ``None``.
+
+    ``now - started_at`` while running and ``completed_at - started_at`` once
+    terminal; ``None`` for a pending job, a missing timestamp or a completion
+    that precedes its start. Shared by the jobs table and the campaign page.
+    """
+    status = getattr(job, "status", None)
+    started = _parse_ts(getattr(job, "started_at", None))
+    end = now if status == "running" else _parse_ts(getattr(job, "completed_at", None))
+    if started and end and status != "pending" and end >= started:
+        return _fmt_duration((end - started).total_seconds())
+    return None
+
+
 def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN001
     """``{job.id: {runtime, spend, spend_note, progress}}`` for the jobs table.
 
@@ -521,12 +567,7 @@ def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN00
     spend = job_spend_by_hold(user_id, holds) if holds else {}
     cells = {}
     for job in jobs:
-        status = getattr(job, "status", None)
-        started = _parse_ts(getattr(job, "started_at", None))
-        end = now if status == "running" else _parse_ts(getattr(job, "completed_at", None))
-        runtime = None
-        if started and end and status != "pending" and end >= started:
-            runtime = _fmt_duration((end - started).total_seconds())
+        runtime = job_runtime(job, now)
 
         spend_text = spend_note = None
         ledger = spend.get(_hold_id(job)) if _hold_id(job) else None
@@ -553,17 +594,7 @@ def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN00
                 # the figure is a charge and gets no note.
                 spend_note = "not charged"
 
-        progress = None
-        prog = _inputs(job).get("_progress")
-        if status in ("pending", "running") and isinstance(prog, dict):
-            try:
-                total = int(prog.get("designs_total"))
-                done = int(prog.get("designs_completed") or 0)
-            except (TypeError, ValueError):
-                total = 0
-            if total > 0:
-                done = max(0, min(done, total))
-                progress = {"done": done, "total": total}
+        progress = design_progress(job)
 
         cells[getattr(job, "id", None)] = {
             "runtime": runtime,

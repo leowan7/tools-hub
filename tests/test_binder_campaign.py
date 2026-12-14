@@ -898,3 +898,104 @@ def test_a_bad_leading_design_does_not_cancel_the_whole_scoring_step(
     seqs = extract_top_n_sequences(src.result, 2, job=src)
 
     assert [s.fasta_header for s in seqs] == ["rank4_good"]
+
+
+# --- the progress line while the campaign is moving ----------------------
+
+
+def test_the_page_shows_the_design_count_while_the_run_is_going(
+        all_tools_app, monkeypatch):
+    """The gap Leo found on the first paid run: the page said only "No
+    designs have arrived yet" for the whole design half."""
+    flask_app, _slugs = all_tools_app
+    job = _job(
+        status="running",
+        result={"designs": []},
+        inputs={"_progress": {"designs_total": 8, "designs_completed": 2}},
+    )
+
+    page = _render_run_page(flask_app, monkeypatch, job, {}).get_data(as_text=True)
+
+    assert "2/8 designs" in page
+    assert "<progress" in page
+    assert "The design run is running" in page
+
+
+def test_a_designer_that_writes_no_progress_gets_no_bar(
+        all_tools_app, monkeypatch):
+    """Five designers write no heartbeat at all -- bindcraft, boltzgen,
+    pxdesign, rfantibody and rfdiffusion carry no ``designs_total`` anywhere
+    under ``tools/`` -- so its absence must read as "running" and not as a
+    stuck empty bar."""
+    flask_app, _slugs = all_tools_app
+    job = _job(status="running", result={"designs": []})
+
+    resp = _render_run_page(flask_app, monkeypatch, job, {})
+    page = resp.get_data(as_text=True)
+
+    assert resp.status_code == 200
+    assert "The design run is running" in page
+    assert "<progress" not in page
+    assert "0/0" not in page
+    assert "designs" in page  # the page still rendered its own sections
+
+
+def test_the_page_counts_the_folds_while_they_run(all_tools_app, monkeypatch):
+    from shared.refold_scores import design_key
+
+    flask_app, _slugs = all_tools_app
+    keys = [design_key(c, i) for i, c in enumerate(_RESULT["designs"])]
+    scores = {
+        keys[0]: {"state": "succeeded", "iptm": 0.41, "job_id": "f1"},
+        keys[1]: {"state": "running", "iptm": None, "job_id": "f2"},
+    }
+
+    page = _render_run_page(
+        flask_app, monkeypatch, _job(result=_RESULT), scores,
+    ).get_data(as_text=True)
+
+    assert "1 of 2 scoring folds have finished." in page
+
+
+def test_a_finished_campaign_stops_refreshing_itself(all_tools_app, monkeypatch):
+    """The refresh is the only moving part added here, so the page that no
+    longer has anything to wait for must not declare one."""
+    from shared.refold_scores import design_key
+
+    flask_app, _slugs = all_tools_app
+    keys = [design_key(c, i) for i, c in enumerate(_RESULT["designs"])]
+    scores = {
+        k: {"state": "succeeded", "iptm": 0.5, "job_id": f"f{i}"}
+        for i, k in enumerate(keys)
+    }
+
+    done = _render_run_page(
+        flask_app, monkeypatch, _job(result=_RESULT), scores,
+    ).get_data(as_text=True)
+    moving = _render_run_page(
+        flask_app, monkeypatch, _job(status="running", result={"designs": []}), {},
+    ).get_data(as_text=True)
+
+    assert "http-equiv=\"refresh\"" not in done
+    assert "http-equiv=\"refresh\"" in moving
+
+
+def test_the_progress_helper_returns_none_for_every_unrenderable_case(all_tools_app):
+    """``design_progress`` is the clamp the jobs table used inline. A
+    terminal job, a heartbeat that is not a dict and a non-positive total all
+    have to come back None, because the template renders a bar for anything
+    that is not None."""
+    from blueprints.jobs import design_progress
+
+    def j(status, prog):
+        return SimpleNamespace(status=status, inputs={"_progress": prog})
+
+    assert design_progress(j("running", {"designs_total": 4, "designs_completed": 9})) == {
+        "done": 4, "total": 4,
+    }
+    assert design_progress(j("running", {"designs_total": 4})) == {"done": 0, "total": 4}
+    assert design_progress(j("succeeded", {"designs_total": 4, "designs_completed": 1})) is None
+    assert design_progress(j("running", {"designs_total": 0})) is None
+    assert design_progress(j("running", {"designs_total": "many"})) is None
+    assert design_progress(j("running", "2/8")) is None
+    assert design_progress(SimpleNamespace(status="running", inputs=None)) is None
