@@ -923,10 +923,17 @@ def test_the_page_shows_the_design_count_while_the_run_is_going(
 
 def test_a_designer_that_writes_no_progress_gets_no_bar(
         all_tools_app, monkeypatch):
-    """Five designers write no heartbeat at all -- bindcraft, boltzgen,
-    pxdesign, rfantibody and rfdiffusion carry no ``designs_total`` anywhere
-    under ``tools/`` -- so its absence must read as "running" and not as a
-    stuck empty bar."""
+    """A run with no heartbeat yet must read as "running" and not as a stuck
+    empty bar.
+
+    Do NOT infer from ``tools/`` which designers have one: the heartbeat is
+    written by the webhook handler
+    (``webhooks/modal.py::_hb_merge_inputs`` sets ``inputs._progress``), not
+    by the tool package, so a designer whose own directory never mentions
+    ``designs_total`` still gets a bar. This docstring claimed the opposite
+    and the 12-14 rfantibody run disproved it on screen, showing "0/4
+    designs". What is still true, and all this test needs, is that the page
+    renders before any heartbeat has landed."""
     flask_app, _slugs = all_tools_app
     job = _job(status="running", result={"designs": []})
 
