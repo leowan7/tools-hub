@@ -492,6 +492,52 @@ def _fmt_duration(seconds: float) -> str:
     return f"{s // 3600}h {s % 3600 // 60:02d}m"
 
 
+def design_progress(job) -> dict | None:  # noqa: ANN001
+    """``{"done": M, "total": N}`` from the heartbeat, or ``None``.
+
+    ``None`` for every case a caller must not render a bar for: a terminal
+    job, a job whose ``inputs._progress`` is absent or not a dict, and one
+    whose ``designs_total`` is missing, unparseable or not positive. A
+    designer that writes no heartbeat therefore gets no bar rather than an
+    empty one or a "0/0" (pinned by
+    tests/test_binder_campaign.py::test_a_designer_that_writes_no_progress_gets_no_bar).
+    ``done`` is clamped into ``[0, total]`` because the heartbeat and the
+    terminal write race on the last design.
+
+    Shared by the jobs table and the campaign page so one heartbeat shape is
+    read in one place.
+    """
+    inputs = getattr(job, "inputs", None)
+    prog = inputs.get("_progress") if isinstance(inputs, dict) else None
+    if getattr(job, "status", None) not in ("pending", "running"):
+        return None
+    if not isinstance(prog, dict):
+        return None
+    try:
+        total = int(prog.get("designs_total"))
+        done = int(prog.get("designs_completed") or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return {"done": max(0, min(done, total)), "total": total}
+
+
+def job_runtime(job, now: datetime) -> str | None:  # noqa: ANN001
+    """How long the job has been running, formatted, or ``None``.
+
+    ``now - started_at`` while running and ``completed_at - started_at`` once
+    terminal; ``None`` for a pending job, a missing timestamp or a completion
+    that precedes its start. Shared by the jobs table and the campaign page.
+    """
+    status = getattr(job, "status", None)
+    started = _parse_ts(getattr(job, "started_at", None))
+    end = now if status == "running" else _parse_ts(getattr(job, "completed_at", None))
+    if started and end and status != "pending" and end >= started:
+        return _fmt_duration((end - started).total_seconds())
+    return None
+
+
 def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN001
     """``{job.id: {runtime, spend, spend_note, progress}}`` for the jobs table.
 
@@ -521,12 +567,7 @@ def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN00
     spend = job_spend_by_hold(user_id, holds) if holds else {}
     cells = {}
     for job in jobs:
-        status = getattr(job, "status", None)
-        started = _parse_ts(getattr(job, "started_at", None))
-        end = now if status == "running" else _parse_ts(getattr(job, "completed_at", None))
-        runtime = None
-        if started and end and status != "pending" and end >= started:
-            runtime = _fmt_duration((end - started).total_seconds())
+        runtime = job_runtime(job, now)
 
         spend_text = spend_note = None
         ledger = spend.get(_hold_id(job)) if _hold_id(job) else None
@@ -553,17 +594,7 @@ def _jobs_table_cells(jobs, user_id: str, now: datetime) -> dict:  # noqa: ANN00
                 # the figure is a charge and gets no note.
                 spend_note = "not charged"
 
-        progress = None
-        prog = _inputs(job).get("_progress")
-        if status in ("pending", "running") and isinstance(prog, dict):
-            try:
-                total = int(prog.get("designs_total"))
-                done = int(prog.get("designs_completed") or 0)
-            except (TypeError, ValueError):
-                total = 0
-            if total > 0:
-                done = max(0, min(done, total))
-                progress = {"done": done, "total": total}
+        progress = design_progress(job)
 
         cells[getattr(job, "id", None)] = {
             "runtime": runtime,
@@ -1363,7 +1394,7 @@ def _refold_hotspot_ints(raw) -> list:
     return out
 
 
-def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
+def _spawn_refold_job(user_id, dest_adapter, dest_tool, seq, src, campaign_label,
                       antigen_storage_path=None):
     """Spawn one orthogonal second-opinion fold of ``seq`` (a CandidateSeq from
     completed job ``src``) in ``dest_tool``, returning the new job id or None.
@@ -1455,7 +1486,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
     # Billed like a form-submitted run of the same tool: the hold or live
     # anchor goes on ``inputs._wallet``, which the completion path settles,
     # meters (live) or refunds (failed on our side).
-    wallet_ctx = place_run_hold(ctx.user_id, dest_adapter.slug, {
+    wallet_ctx = place_run_hold(user_id, dest_adapter.slug, {
         k: v for k, v in inputs.items() if not k.startswith("_")
     })
     if wallet_ctx is None:
@@ -1468,7 +1499,7 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
     hold_tx_id = wallet_ctx.get("hold_tx_id")
 
     job = create_job(
-        user_id=ctx.user_id,
+        user_id=user_id,
         tool=dest_adapter.slug,
         preset="standalone",
         inputs=inputs,
@@ -1524,6 +1555,49 @@ def _spawn_refold_job(ctx, dest_adapter, dest_tool, seq, src, campaign_label,
         if hold_tx_id:
             wallet_release_hold(hold_tx_id, reason="refold_modal_submit_failed")
         return None
+
+
+def spawn_refolds_for_job(user_id, src, dest_tool, n, campaign_label=None,
+                          antigen_storage_path=None) -> list[str]:
+    """Spawn up to ``n`` second-opinion folds of ``src``'s top designs in
+    ``dest_tool``; the ids that landed, newest-last, or ``[]``.
+
+    The spawn loop of :func:`job_refold`, lifted out so a caller that has no
+    request can run it -- the binder campaign's terminal hook
+    (``shared/jobs.py::_spawn_chain_cofold``) calls it when step 1 succeeds.
+    It still needs an APP context, because each spawn builds the webhook and
+    upload URLs with ``url_for(..., _external=True)`` and submits through
+    ``current_app.modal_client``.
+
+    No gate of its own: each fold's ``place_run_hold`` refuses what the wallet
+    will not fund, so a drained balance spawns nothing and the caller sees an
+    empty list. The route adds ``refold_gate`` on top of that, before the
+    first Modal submit.
+    """
+    from shared.refold import (  # noqa: PLC0415
+        MAX_REFOLD_N, can_refold, extract_top_n_sequences,
+    )
+
+    if src is None or src.status != "succeeded":
+        return []
+    if not can_refold(src.tool, dest_tool) or not tool_enabled(dest_tool):
+        return []
+    dest_adapter = tool_base.get(dest_tool)
+    if dest_adapter is None:
+        return []
+    seqs = extract_top_n_sequences(
+        src.result or {}, max(1, min(int(n), MAX_REFOLD_N)), job=src,
+    )
+    label = campaign_label or f"validation-of-{src.id[:8]}"
+    spawned: list[str] = []
+    for seq in seqs:
+        jid = _spawn_refold_job(
+            user_id, dest_adapter, dest_tool, seq, src, label,
+            antigen_storage_path=antigen_storage_path,
+        )
+        if jid is not None:
+            spawned.append(jid)
+    return spawned
 
 
 def _refold_confirm_page(user_id, dest_adapter, dest_tool, n, seqs, action,
@@ -1594,7 +1668,7 @@ def job_refold(job_id: str):
     if dest_adapter is None:
         return redirect(url_for("jobs.job_detail", job_id=job_id))
 
-    seqs = extract_top_n_sequences(src.result or {}, n)
+    seqs = extract_top_n_sequences(src.result or {}, n, job=src)
     if not seqs:
         # Source job has no extractable sequences. Bail back to the
         # source detail page; the calling button is only rendered
@@ -1625,16 +1699,10 @@ def job_refold(job_id: str):
             url_for("jobs.job_detail", job_id=job_id),
         )
 
-    # Spawn one job per sequence. The shared campaign_label lets
-    # /jobs/compare and future C4 campaign work group them later.
-    campaign_label = f"validation-of-{src.id[:8]}"
-    spawned: list[str] = []
-    for seq in seqs:
-        jid = _spawn_refold_job(
-            ctx, dest_adapter, dest_tool, seq, src, campaign_label,
-        )
-        if jid is not None:
-            spawned.append(jid)
+    # Spawn one job per sequence. The shared campaign_label
+    # ``spawn_refolds_for_job`` defaults to lets /jobs/compare and future C4
+    # campaign work group them later.
+    spawned = spawn_refolds_for_job(ctx.user_id, src, dest_tool, len(seqs))
 
     if not spawned:
         # Every fold's hold refused: the top-up page, with a 402 so

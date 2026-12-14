@@ -620,7 +620,7 @@ def test_spawn_refold_boltz2_falls_back_to_campaign_antigen(monkeypatch):
             return dict(inputs)
 
     jid = J._spawn_refold_job(
-        SimpleNamespace(user_id="u"), _Adapter(), "boltz2", seq, src, "label",
+        "u", _Adapter(), "boltz2", seq, src, "label",
         antigen_storage_path="lab-campaigns/x/target.pdb",
     )
     assert jid == "new-job"
@@ -636,7 +636,7 @@ def test_spawn_refold_boltz2_still_noops_without_any_antigen(monkeypatch):
                           inputs={"target_chain": "A"})
     seq = SimpleNamespace(rank=1, pdb_key="d.pdb", sequence="MK", fasta_header="h")
     assert J._spawn_refold_job(
-        SimpleNamespace(user_id="u"), SimpleNamespace(slug="boltz2"), "boltz2",
+        "u", SimpleNamespace(slug="boltz2"), "boltz2",
         seq, src, "label", antigen_storage_path=None,
     ) is None
 
@@ -672,7 +672,7 @@ def test_spawn_refold_inherits_the_source_jobs_target(monkeypatch):
             return dict(inputs)
 
     jid = J._spawn_refold_job(
-        SimpleNamespace(user_id="u"), _Adapter(), "esmfold", seq, src, "label",
+        "u", _Adapter(), "esmfold", seq, src, "label",
     )
     assert jid == "new-job"
     assert captured["target_id"] == "t-42"
@@ -701,7 +701,7 @@ def test_spawn_refold_of_an_untargeted_run_carries_no_target(monkeypatch):
     monkeypatch.setattr(J, "place_run_hold", lambda *a: {"hold_tx_id": "h-1"})
 
     J._spawn_refold_job(
-        SimpleNamespace(user_id="u"), SimpleNamespace(
+        "u", SimpleNamespace(
             slug="esmfold", build_payload=lambda i, u: dict(i),
         ), "esmfold", seq, src, "label",
     )

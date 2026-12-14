@@ -231,13 +231,32 @@
                      and tests/test_scout_handoff_prefill.py checks that this
                      list and that set agree. #}
                   <option value="rfdiffusion">RFdiffusion: de novo backbone</option>
+                  {# rfd4 joined VALID_HANDOFF_TOOLS with the binder campaign
+                     (scout/handoff.py records why it was absent), and this
+                     picker must offer every tool that set accepts. #}
+                  <option value="rfd4">RFD4-Proteina: sequence and structure together</option>
                   <option value="iggm">IgGM: antibody / nanobody</option>
                 </select>
               </div>
               <button type="submit" class="btn-primary" id="handoff-submit">
                 Open tool form
               </button>
+              {# The binder campaign posts THIS form, so it reuses the hidden
+                 fields populateHandoffForm already fills. ``campaign=1`` tells
+                 scout/routes.py::handoff_to_tool to send the staged target to
+                 the campaign screen instead of one tool's form; the tool
+                 select above is not read on that branch. #}
+              <button type="submit" class="btn-secondary" name="campaign" value="1"
+                      id="handoff-campaign-submit">
+                Run a binder campaign instead
+              </button>
             </form>
+            <p style="color: var(--text-secondary); max-width: 62ch; margin: 0 0 0.75rem 0;">
+              A binder campaign does both steps for you: it designs binders
+              against this target, and when that run finishes it folds its top
+              designs together with your target on Boltz-2, so the designs
+              arrive already ordered by that score.
+            </p>
             {% else %}
             <p style="margin: 0 0 0.75rem 0;">
               <a href="{{ url_for('auth.login', next=request.full_path) }}">Sign in</a>

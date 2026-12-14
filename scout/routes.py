@@ -2224,15 +2224,24 @@ def _handoff_failed(code: str, scout_job_id: str, epitope_id: str, chain: str):
 @scout_bp.route("/handoff/tool", methods=["POST"])
 @login_required
 def handoff_to_tool():
-    from scout.handoff import create_handoff, handoff_redirect_url  # noqa: PLC0415
+    from scout.handoff import (  # noqa: PLC0415
+        campaign_redirect_url, create_handoff, handoff_redirect_url,
+    )
 
+    # The binder campaign button posts the same form, with the same staged
+    # target, and asks for the campaign screen instead of one tool's form.
+    # The tool check below is skipped for it because no tool has been chosen
+    # yet -- the campaign screen asks for the binder shape first, and only
+    # then lists designers (blueprints/chains.py::binder_campaign). The
+    # select's value still rides along in the POST and is not read.
+    wants_campaign = (request.form.get("campaign") or "").strip() == "1"
     tool = (request.form.get("tool") or "").strip().lower()
     scout_job_id = (request.form.get("scout_job_id") or "").strip()
     target_chain = (request.form.get("target_chain") or "A").strip() or "A"
     hotspots_raw = (request.form.get("hotspot_residues") or "").strip()
     scout_epitope_id = (request.form.get("scout_epitope_id") or "").strip() or None
 
-    if tool not in VALID_HANDOFF_TOOLS:
+    if not wants_campaign and tool not in VALID_HANDOFF_TOOLS:
         return jsonify({"error": f"Unknown tool: {tool}"}), 400
     if not scout_job_id:
         return jsonify({"error": "scout_job_id is required"}), 400
@@ -2299,6 +2308,11 @@ def handoff_to_tool():
         user_id=session.get("user_id") or (_resolve_user_id(email) if email else None),
         session_id=session.get("anon_session_id"),
         path="/scout/handoff/tool",
-        props={"tool": tool, "hotspot_count": len(hotspots)},
+        props={
+            "tool": "binder-campaign" if wants_campaign else tool,
+            "hotspot_count": len(hotspots),
+        },
     )
+    if wants_campaign:
+        return redirect(campaign_redirect_url(handoff_id))
     return redirect(handoff_redirect_url(tool, handoff_id))

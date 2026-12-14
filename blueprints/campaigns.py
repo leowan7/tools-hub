@@ -1202,7 +1202,7 @@ def compute_campaign_refold(campaign_id):
     spawned: list[str] = []
     for cs, src_job in spawnable:
         jid = _spawn_refold_job(
-            ctx, dest_adapter, dest_tool, cs, src_job, campaign_label,
+            ctx.user_id, dest_adapter, dest_tool, cs, src_job, campaign_label,
             antigen_storage_path=campaign.target_storage_path,
         )
         if jid is not None:

@@ -2522,6 +2522,7 @@ def complete_job(
         # not of one writer.
         fresh = _keep_streamed_designs(fresh, status="timeout")
     _settle_wallet_hold_for_completed_job(fresh)
+    _spawn_chain_cofold(fresh)
     if fresh.campaign_id:
         # Compute-campaign sub-job: suppress the per-child completion email
         # (the campaign owns its own summary) and re-drive the campaign so
@@ -2531,6 +2532,91 @@ def complete_job(
     else:
         _send_completion_email(fresh)
     return fresh
+
+
+def _spawn_chain_cofold(job: "ToolJob") -> None:
+    """Step 2 of a binder campaign: cofold a finished design run's top designs.
+
+    A no-op for every job that is not step 1 of a campaign -- the stamp
+    ``shared/chains.py::STAMP`` is what marks one, and nothing else writes it.
+
+    IT CHECKS THE TERMINAL STATE ITSELF, and on the ROW rather than on what
+    the caller was asked to write: ``job_status`` has no terminal guard, so a
+    persist-time write can land on a run that was already cancelled or
+    refunded (``shared/design_quality.py``'s note, and the time streamed
+    designs were delivered on a refunded run). ``succeeded`` is also the only
+    state step 2 could use: the webhook sanitiser strips sequences from
+    mid-run heartbeats, so a cancelled or timed-out run has nothing to fold.
+
+    IT RUNS ONCE PER RUN because of where it is called from, not because it
+    checks: its call site is past the CAS-lost return above, and
+    ``mark_succeeded`` is constrained to a non-terminal row, so a replayed
+    webhook or a concurrent poll leaves ``transitioned`` False and returns
+    before reaching here.
+
+    Best-effort, like ``_drive_campaign_after_terminal``: every error is
+    swallowed, because the design run is finished and billed, and a failure
+    here must not corrupt its terminal write. When it spawns nothing the
+    customer keeps the designs and the campaign page says the scoring has not
+    run, with the Refold button on the run page as the manual route.
+    """
+    try:
+        if job is None or job.status != "succeeded":
+            return
+        from shared.chains import (  # noqa: PLC0415
+            COFOLD_DEST, cofold_affordable, cofold_n_for,
+        )
+
+        n = cofold_n_for(job)
+        if n <= 0:
+            return
+        from shared.refold import extract_top_n_sequences  # noqa: PLC0415
+
+        # How many folds will ACTUALLY spawn, not how many the stamp asked
+        # for: a run can deliver fewer designs than that, or deliver designs
+        # that carry no sequence. ``job_refold`` prices its own gate the same
+        # way, on ``len(seqs)`` rather than the requested ``n``, and pricing
+        # the request instead would withhold the scoring of a short run whose
+        # folds the balance covers. ``spawn_refolds_for_job`` re-extracts the
+        # same set, by the same call.
+        n_folds = len(extract_top_n_sequences(job.result or {}, n, job=job))
+        if n_folds <= 0:
+            return
+        # The money gate, at the spawn and before any Modal submit. Each
+        # fold's own hold admits any positive balance (boltz2's start minimum
+        # is $0 on purpose), so without this a design run that drained the
+        # wallet would buy five folds that stop at $0 with no score.
+        if not cofold_affordable(job.user_id, n_folds):
+            logger.info(
+                "binder campaign: job %s cofold not funded; nothing spawned",
+                job.id,
+            )
+            return
+        from flask import url_for  # noqa: PLC0415
+        from blueprints.jobs import spawn_refolds_for_job  # noqa: PLC0415
+
+        # The spawn builds each fold's webhook and upload URLs with
+        # ``url_for(..., _external=True)``, which needs a request or a
+        # configured SERVER_NAME. ``complete_job`` also runs from the stuck-job
+        # sweeper and the live meter, which have an app context only
+        # (cron/sweep_stuck_jobs.py, cron/tick_campaigns.py). Asking for one
+        # URL first is what keeps that path from creating five boltz2 rows and
+        # then marking every one of them failed on the submit: it returns here
+        # instead, and the Refold button on the run page is the way through.
+        url_for("modal_result", job_id=job.id, job_token="probe",
+                _external=True)
+        spawned = spawn_refolds_for_job(
+            job.user_id, job, COFOLD_DEST, n,
+            campaign_label=f"campaign-of-{job.id[:8]}",
+        )
+        logger.info(
+            "binder campaign: job %s spawned %d cofold(s)", job.id, len(spawned),
+        )
+    except Exception:
+        logger.warning(
+            "binder campaign cofold hook raised for job %s",
+            getattr(job, "id", None), exc_info=True,
+        )
 
 
 def _drive_campaign_after_terminal(job: "ToolJob") -> None:

@@ -1093,7 +1093,7 @@ class TestRefoldToBoltz2Folds:
         monkeypatch.setattr(J, "place_run_hold", lambda *a: {"hold_tx_id": "h-1"})
 
         assert J._spawn_refold_job(
-            SimpleNamespace(user_id="u"), b2.adapter, "boltz2", seq, src, "label",
+            "u", b2.adapter, "boltz2", seq, src, "label",
         ) == "new-job"
 
         real_collect_outputs = rp.collect_outputs

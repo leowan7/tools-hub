@@ -27,7 +27,7 @@ import logging
 from typing import Any, Optional
 
 from shared.credits import get_service_client
-from shared.refold import candidate_seq_from_record
+from shared.refold import design_fasta_header
 
 logger = logging.getLogger(__name__)
 
@@ -45,21 +45,23 @@ _MAX_REFOLDS_READ = 200
 def design_key(cand: Any, idx: int = 0) -> Optional[str]:
     """The join key for one source design row, or None when it has none.
 
-    Calls the SAME function the spawn side calls --
-    :func:`shared.refold.candidate_seq_from_record`, which
+    Builds it with the SAME function the spawn side builds the header with --
+    :func:`shared.refold.design_fasta_header`, which
     ``blueprints/jobs.py::_spawn_refold_job`` reaches through
     ``extract_top_n_sequences`` -- so the two sides of the join cannot drift
     apart, including in the ``idx``-seeded fallbacks for a row that carries no
-    ``rank`` or ``pdb_key``. Returns None for a row with no designed sequence,
-    which is also a row no refold could have been spawned from.
+    ``rank`` or ``pdb_key``.
+
+    NOT GATED ON THE ROW HAVING A SEQUENCE, and it used to be. The header is
+    rank plus the ``pdb_key`` stem and never contained the sequence, but
+    asking for the sequence to build it meant this returned None for exactly
+    the rows ``shared/refold.py::designed_sequence_from_structure`` now
+    refolds -- rfantibody and boltzgen designs -- so their cofolds were
+    spawned and billed and their scores could never be shown. A row that was
+    never refolded simply misses in the score map, which renders the same as
+    it did before.
     """
-    if not isinstance(cand, dict):
-        return None
-    try:
-        seq = candidate_seq_from_record(cand, idx)
-    except (TypeError, ValueError):
-        return None
-    return seq.fasta_header if seq is not None else None
+    return design_fasta_header(cand, idx)
 
 
 def _iptm_of(result: Any) -> Optional[float]:
