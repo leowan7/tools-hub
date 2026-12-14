@@ -155,11 +155,40 @@ def campaign_run(job_id: str):
     if cofold_n_for(job) <= 0:
         return redirect(url_for("jobs.job_detail", job_id=job.id))
 
-    from blueprints.jobs import design_progress, job_runtime  # noqa: PLC0415
+    from blueprints.jobs import (  # noqa: PLC0415
+        _parse_ts, design_progress, job_runtime,
+    )
 
+    now = datetime.now(timezone.utc)
     rows = _campaign_rows(ctx.user_id, job)
     designing = job.status in ("pending", "running")
     folding = [r["fold_job_id"] for r in rows if r["state"] == "running" and r["fold_job_id"]]
+    # Folds COUNTED BY THE ROWS THAT HAVE ONE, not by scored plus running: a
+    # fold that failed, timed out or was cancelled carries a state and no ipTM
+    # (shared/refold_scores.py::_STATE_BY_STATUS, and the ipTM is read only for
+    # a succeeded fold), so counting the two moving groups dropped it out of
+    # both the numerator and the total. Round two found that: five folds with
+    # one failed printed "1 of 4" while the table below said one did not
+    # finish.
+    folds_total = sum(1 for r in rows if r["state"])
+    folds_back = sum(1 for r in rows if r["state"] and r["state"] != "running")
+    scoring_not_started = (
+        job.status == "succeeded"
+        and bool(rows)
+        and not any(r["state"] for r in rows)
+    )
+    # The spawn runs AFTER the terminal write (shared/jobs.py::
+    # _spawn_chain_cofold returns unless the row already reads succeeded), so
+    # between the run finishing and its first fold row there is a window with
+    # nothing moving on this page -- and it is the window whose own panel asks
+    # the reader to reload. Keep refreshing through it, bounded by the clock so
+    # that a campaign whose scoring never started does not refresh for ever.
+    completed = _parse_ts(getattr(job, "completed_at", None))
+    just_finished = (
+        scoring_not_started
+        and completed is not None
+        and (now - completed).total_seconds() < 180
+    )
     return render_template(
         "chains/run.html",
         job=job,
@@ -171,19 +200,15 @@ def campaign_run(job_id: str):
         # a designer that writes no heartbeat, and the template then shows the
         # status and the elapsed time with no bar.
         progress=design_progress(job),
-        runtime=job_runtime(job, datetime.now(timezone.utc)),
-        folds_running=len(folding),
-        folds_scored=sum(1 for r in rows if r["iptm"] is not None),
+        runtime=job_runtime(job, now),
+        folds_total=folds_total,
+        folds_back=folds_back,
         # Reload only while something is still moving, so a finished campaign
         # is a static page (templates/chains/run.html's head_extra block).
-        live=designing or bool(folding),
+        live=designing or bool(folding) or just_finished,
         # Step 2 has not started for a succeeded run with no fold on any row.
         # It is the state decision D2 describes: the designs are delivered and
         # the scoring was not funded, or the spawn could not reach Modal.
-        scoring_not_started=(
-            job.status == "succeeded"
-            and bool(rows)
-            and not any(r["state"] for r in rows)
-        ),
+        scoring_not_started=scoring_not_started,
         folding_ids=folding,
     )

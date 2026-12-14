@@ -61,8 +61,13 @@
           {% else %}
             The design run is running{% if runtime %} and has been going for {{ runtime }}{% endif %}.
           {% endif %}
-        {% else %}
+        {% elif folds_total %}
           The design run has finished{% if runtime %}, after {{ runtime }}{% endif %}, and the scoring folds are running.
+        {% else %}
+          {# The window between the run's terminal write and its first fold
+             row: the folds are being started and none exists yet, so this
+             must not say they are running. #}
+          The design run has finished{% if runtime %}, after {{ runtime }}{% endif %}, and the scoring folds are being started.
         {% endif %}
       </p>
       {% if progress %}
@@ -71,9 +76,12 @@
         <span class="jobs-num">{{ progress.done }}/{{ progress.total }} designs</span>
       </p>
       {% endif %}
-      {% if folds_running or folds_scored %}
+      {% if folds_total %}
       <p style="margin: 0 0 0.5rem 0;">
-        {{ folds_scored }} of {{ folds_scored + folds_running }} scoring folds have finished.
+        {# "Come back", not "finished": a fold that failed or was cancelled is
+           counted here and the table below says it did not finish, so the two
+           would otherwise contradict each other on one page. #}
+        {{ folds_back }} of {{ folds_total }} scoring folds have come back.
       </p>
       {% endif %}
       <p style="margin: 0; color: var(--text-secondary); font-size: 0.9rem;">

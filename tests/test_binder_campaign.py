@@ -954,7 +954,55 @@ def test_the_page_counts_the_folds_while_they_run(all_tools_app, monkeypatch):
         flask_app, monkeypatch, _job(result=_RESULT), scores,
     ).get_data(as_text=True)
 
-    assert "1 of 2 scoring folds have finished." in page
+    assert "1 of 2 scoring folds have come back." in page
+
+
+def test_a_failed_fold_is_still_one_of_the_folds_counted(
+        all_tools_app, monkeypatch):
+    """Round two: the count was scored plus running, so a fold that failed
+    was in neither term and the panel contradicted the table beneath it."""
+    from shared.refold_scores import design_key
+
+    flask_app, _slugs = all_tools_app
+    keys = [design_key(c, i) for i, c in enumerate(_RESULT["designs"])]
+    scores = {
+        keys[0]: {"state": "failed", "iptm": None, "job_id": "f1"},
+        keys[1]: {"state": "running", "iptm": None, "job_id": "f2"},
+    }
+
+    page = _render_run_page(
+        flask_app, monkeypatch, _job(result=_RESULT), scores,
+    ).get_data(as_text=True)
+
+    assert "1 of 2 scoring folds have come back." in page
+
+
+def test_the_page_keeps_refreshing_while_the_folds_are_being_started(
+        all_tools_app, monkeypatch):
+    """Round two: the spawn runs after the terminal write, so a succeeded run
+    with no fold row yet had nothing moving -- and that is the state whose own
+    panel tells the reader to reload."""
+    from datetime import datetime, timedelta, timezone
+
+    flask_app, _slugs = all_tools_app
+    now = datetime.now(timezone.utc)
+    fresh = _job(result=_RESULT)
+    fresh.completed_at = (now - timedelta(seconds=5)).isoformat()
+    stale = _job(result=_RESULT)
+    stale.completed_at = (now - timedelta(hours=2)).isoformat()
+
+    just_done = _render_run_page(
+        flask_app, monkeypatch, fresh, {},
+    ).get_data(as_text=True)
+    long_done = _render_run_page(
+        flask_app, monkeypatch, stale, {},
+    ).get_data(as_text=True)
+
+    assert "http-equiv=\"refresh\"" in just_done
+    assert "scoring folds are being started" in just_done
+    # A campaign whose scoring never started must not refresh for ever.
+    assert "http-equiv=\"refresh\"" not in long_done
+    assert "Top up your wallet" in long_done
 
 
 def test_a_finished_campaign_stops_refreshing_itself(all_tools_app, monkeypatch):
