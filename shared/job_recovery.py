@@ -158,6 +158,36 @@ def _candidate_from_partial(part: dict) -> dict:
     return candidate
 
 
+def run_level_keys(job, candidates) -> dict:  # noqa: ANN001
+    """Result-root keys a rebuilt result needs beside ``candidates``.
+
+    boltz2's "Hotspot contacts" panel reads ``hotspots_requested`` off the
+    result root (templates/tools/boltz2_results.html), which the finished run
+    writes as ``[int(x) for x in job_spec["hotspot_residues"]]``
+    (tools/boltz2/run_pipeline.py::main). The same list is on ``job.inputs``.
+
+    Written only when a rebuilt row carries a contact measurement. The rows
+    ``reconstruct`` lists straight from Storage carry none, and the panel
+    would print "0 / N" for them.
+    """
+    if getattr(job, "tool", None) != "boltz2":
+        return {}
+    if not any(
+        c.get("contacted_residues")
+        or (c.get("scores") or {}).get("n_hotspot_contacts") is not None
+        for c in candidates
+        if isinstance(c, dict)
+    ):
+        return {}
+    try:
+        hotspots = [
+            int(x) for x in ((job.inputs or {}).get("hotspot_residues") or [])
+        ]
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    return {"hotspots_requested": hotspots} if hotspots else {}
+
+
 # storage3's list() defaults to ``{"limit": 100}``
 # (``storage3._sync.file_api.DEFAULT_SEARCH_OPTIONS``), so every call below
 # asks for its page explicitly. _LIST_MAX bounds the walk; a prefix holding
@@ -485,6 +515,7 @@ def recover_stuck_job_result(
             "candidates": candidates,
             "candidate_count": len(candidates),
             "backfilled": True,
+            **run_level_keys(job, candidates),
         }
 
     return None
