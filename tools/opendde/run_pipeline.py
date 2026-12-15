@@ -326,6 +326,24 @@ def collect_structures(out_dir: Path) -> list[Path]:
     return [Path(p) for p in pdb]
 
 
+def seeds_without_output(spec: list, out_dir: Path, structures: list[Path]) -> list[int]:
+    """Requested ``modelSeeds`` that left no structure under ``seed_<n>/``.
+
+    Upstream writes each seed to ``<out_dir>/<name>/seed_<n>/predictions/``
+    (``runner/dumper.py`` ``_get_dump_dir`` and ``dump_predictions`` at tag
+    v2.0.0), staging the directory under a dot-name and renaming it into place
+    once every sample and confidence file is written.
+    """
+    requested = [
+        seed
+        for job in spec
+        if isinstance(job, dict)
+        for seed in (job.get("modelSeeds") or [])
+    ]
+    written = {part for sp in structures for part in sp.relative_to(out_dir).parts}
+    return [s for s in dict.fromkeys(requested) if f"seed_{s}" not in written]
+
+
 # ===========================================================================
 # Raw output capture  (verbatim contract from boltz2)
 # ===========================================================================
@@ -483,6 +501,7 @@ def main() -> None:
         workdir = Path(_td)
         designs_out: list[dict] = []
         n_failures = 0
+        failed_seeds: list[int] = []
         try:
             input_json = workdir / "input.json"
             input_json.write_text(json.dumps(spec, indent=2))
@@ -491,10 +510,20 @@ def main() -> None:
             send_heartbeat(webhook_url, job_id, stage="folding", designs_completed=0, designs_total=designs_total)
 
             rc = run_opendde(input_json, out_dir, preset, sample, step, cycle)
-            if rc != 0:
-                _fail("run", "opendde", f"opendde pred exited with code {rc}")
-
             structures = collect_structures(out_dir)
+            if rc != 0:
+                # Upstream 2.0.0 runs every seed, then raises if any failed
+                # (runner/inference.py run_jobs at tag v2.0.0), so a non-zero
+                # exit can sit beside finished seeds. Deliver those.
+                if not structures:
+                    _fail("run", "opendde", f"opendde pred exited with code {rc}")
+                failed_seeds = seeds_without_output(spec, out_dir, structures)
+                n_failures += len(failed_seeds) * sample
+                logger.warning(
+                    "opendde pred exited with code %d; delivering %d structures, "
+                    "seeds without output: %s",
+                    rc, len(structures), failed_seeds,
+                )
             if not structures:
                 _fail(
                     "output", "structures", "opendde produced no predicted structures",
@@ -580,7 +609,7 @@ def main() -> None:
             "storage",
             "no_designs",
             f"all {len(structures)} predicted structures failed to upload "
-            f"({n_failures} failures) — nothing to deliver.",
+            f"— nothing to deliver.",
             runtime_seconds=runtime_seconds,
         )
     _write_result(
@@ -590,6 +619,8 @@ def main() -> None:
             "designs_total": designs_total,
             "designs_completed": len(designs_out),
             "n_failures": n_failures,
+            "n_failed_seeds": len(failed_seeds),
+            "failed_seeds": failed_seeds,
             "designs": designs_out,
             "sample": sample,
             "step": step,
