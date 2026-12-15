@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
+import xml.etree.ElementTree as ET
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Optional, Tuple
 
@@ -29,8 +30,14 @@ CHANNEL = "wechat_pay"
 
 # European Central Bank daily reference rate, served free without a key.
 _RATE_URL = "https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY"
+# The same reference rate from the bank itself, quoted per euro.
+_ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+# (connect, read) seconds for each of the three attempts in usd_cny_rate.
+_RATE_TIMEOUT = (1, 2)
 _RATE_TTL_SECONDS = 3600
-# A reading outside this band is treated as a broken feed: no quote is made.
+# When every source fails, a rate fetched within this long is still used.
+_RATE_STALE_SECONDS = 24 * 3600
+# A reading outside this band is treated as a broken feed and discarded.
 _RATE_MIN = Decimal("5")
 _RATE_MAX = Decimal("10")
 # A quote shown to the visitor is honoured for this long; after that the visitor picks an amount again.
@@ -40,25 +47,46 @@ QUOTE_TTL_SECONDS = 15 * 60
 _rate_cache: dict = {}
 
 
+def _frankfurter_rate() -> Tuple[Decimal, str]:
+    resp = requests.get(_RATE_URL, timeout=_RATE_TIMEOUT)
+    resp.raise_for_status()
+    body = resp.json()
+    return Decimal(str(body["rates"]["CNY"])), str(body["date"])
+
+
+def _ecb_rate() -> Tuple[Decimal, str]:
+    resp = requests.get(_ECB_URL, timeout=_RATE_TIMEOUT)
+    resp.raise_for_status()
+    day = ET.fromstring(resp.content).find(".//{*}Cube[@time]")
+    per_eur = {cube.get("currency"): cube.get("rate") for cube in day}
+    rate = Decimal(per_eur["CNY"]) / Decimal(per_eur["USD"])
+    # Four decimals, as Frankfurter publishes USD/CNY.
+    return rate.quantize(Decimal("0.0001")), day.attrib["time"]
+
+
 def usd_cny_rate() -> Tuple[Optional[Decimal], Optional[str]]:
-    """Return ``(rate, rate_date)`` for 1 USD in CNY, or ``(None, None)`` if unavailable."""
+    """Return ``(rate, rate_date)`` for 1 USD in CNY, or ``(None, None)`` if unavailable.
+
+    Tries Frankfurter twice, then the ECB file, then the last rate this process fetched.
+    """
     now = time.time()
     if _rate_cache and now - _rate_cache["at"] < _RATE_TTL_SECONDS:
         return _rate_cache["rate"], _rate_cache["date"]
-    try:
-        resp = requests.get(_RATE_URL, timeout=5)
-        resp.raise_for_status()
-        body = resp.json()
-        rate = Decimal(str(body["rates"]["CNY"]))
-        rate_date = str(body.get("date") or "")
-    except (requests.RequestException, ValueError, KeyError, TypeError, InvalidOperation):
-        logger.warning("usd_cny_rate: rate fetch failed", exc_info=True)
-        return None, None
-    if not (_RATE_MIN <= rate <= _RATE_MAX):
-        logger.error("usd_cny_rate: rate %s outside sanity band; refusing", rate)
-        return None, None
-    _rate_cache.update(rate=rate, date=rate_date, at=now)
-    return rate, rate_date
+    for fetch in (_frankfurter_rate, _frankfurter_rate, _ecb_rate):
+        try:
+            rate, rate_date = fetch()
+            in_band = _RATE_MIN <= rate <= _RATE_MAX
+        except Exception:  # any failure moves on to the next source
+            logger.warning("usd_cny_rate: %s failed", fetch.__name__, exc_info=True)
+            continue
+        if in_band:
+            _rate_cache.update(rate=rate, date=rate_date, at=now)
+            return rate, rate_date
+        logger.error("usd_cny_rate: %s gave %s, outside sanity band", fetch.__name__, rate)
+    if _rate_cache and now - _rate_cache["at"] < _RATE_STALE_SECONDS:
+        logger.warning("usd_cny_rate: using the rate dated %s", _rate_cache["date"])
+        return _rate_cache["rate"], _rate_cache["date"]
+    return None, None
 
 
 def make_quote(amount_usd) -> Tuple[Optional[dict], Optional[str]]:

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import requests
 
 from billing import wechat
 
@@ -92,18 +93,92 @@ def test_quote_refuses_when_rate_unavailable(monkeypatch):
     assert quote is None and "unavailable" in err
 
 
-def test_rate_outside_band_is_refused(monkeypatch):
-    monkeypatch.undo()
-    wechat._rate_cache.clear()
+FRANKFURTER, ECB = wechat._RATE_URL, wechat._ECB_URL
+_real_usd_cny_rate = wechat.usd_cny_rate
 
-    class _Resp:
-        def raise_for_status(self):
-            pass
 
-        def json(self):
-            return {"date": "2026-11-25", "rates": {"CNY": 66.757}}
+def _frankfurter(cny=6.6986):
+    return SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {"amount": 1.0, "base": "USD", "date": "2026-12-15", "rates": {"CNY": cny}},
+    )
 
-    monkeypatch.setattr(wechat.requests, "get", lambda *a, **k: _Resp())
+
+def _ecb(cny="7.1896"):
+    # Shape and figures of the live file on 2026-12-15, cut to three currencies and dated a day earlier.
+    return SimpleNamespace(raise_for_status=lambda: None, content=f"""<?xml version="1.0" encoding="UTF-8"?>
+<gesmes:Envelope xmlns:gesmes="http://www.gesmes.org/xml/2002-08-01" xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
+	<gesmes:subject>Reference rates</gesmes:subject>
+	<Cube>
+		<Cube time='2026-12-14'>
+			<Cube currency='USD' rate='1.0733'/>
+			<Cube currency='JPY' rate='173.92'/>
+			<Cube currency='CNY' rate='{cny}'/>
+		</Cube>
+	</Cube>
+</gesmes:Envelope>""".encode())
+
+
+@pytest.fixture
+def feed(monkeypatch):
+    """Real ``usd_cny_rate``, empty cache, and scripted replies in place of the network."""
+    monkeypatch.setattr(wechat, "usd_cny_rate", _real_usd_cny_rate)
+    monkeypatch.setattr(wechat, "_rate_cache", {})
+    state = SimpleNamespace(replies=[], urls=[])
+
+    def _get(url, timeout):
+        state.urls.append(url)
+        reply = state.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(wechat.requests, "get", _get)
+    return state
+
+
+STALL = requests.ReadTimeout("stalled")
+
+
+def test_rate_retries_frankfurter_once(feed):
+    feed.replies = [STALL, _frankfurter()]
+    assert wechat.usd_cny_rate() == (Decimal("6.6986"), "2026-12-15")
+    assert feed.urls == [FRANKFURTER, FRANKFURTER]
+
+
+def test_rate_falls_back_to_ecb_and_caches_it(feed):
+    feed.replies = [STALL, STALL, _ecb()]
+    # 7.1896 / 1.0733 = 6.69859..., the figure Frankfurter publishes as 6.6986
+    assert wechat.usd_cny_rate() == (Decimal("6.6986"), "2026-12-14")
+    assert wechat.usd_cny_rate() == (Decimal("6.6986"), "2026-12-14")
+    assert feed.urls == [FRANKFURTER, FRANKFURTER, ECB]
+
+
+@pytest.mark.parametrize("age,expected", [
+    (23 * 3600, (Decimal("6.7001"), "2026-12-11")),
+    (25 * 3600, (None, None)),
+])
+def test_last_good_rate_is_used_for_a_day_when_every_source_fails(feed, age, expected):
+    wechat._rate_cache.update(rate=Decimal("6.7001"), date="2026-12-11", at=time.time() - age)
+    feed.replies = [STALL, STALL, STALL]
+    assert wechat.usd_cny_rate() == expected
+    assert feed.urls == [FRANKFURTER, FRANKFURTER, ECB]
+
+
+def test_out_of_band_frankfurter_rate_is_refused(feed):
+    feed.replies = [_frankfurter(66.986), _frankfurter(66.986), _ecb()]
+    assert wechat.usd_cny_rate() == (Decimal("6.6986"), "2026-12-14")
+
+
+def test_out_of_band_ecb_rate_is_refused(feed):
+    feed.replies = [STALL, STALL, _ecb(cny="71.896")]
+    assert wechat.usd_cny_rate() == (None, None)
+    assert wechat._rate_cache == {}
+
+
+def test_unreadable_replies_are_refused(feed):
+    page = SimpleNamespace(raise_for_status=lambda: None, content=b"<html>down", json=lambda: {})
+    feed.replies = [page, _frankfurter("NaN"), page]
     assert wechat.usd_cny_rate() == (None, None)
 
 
