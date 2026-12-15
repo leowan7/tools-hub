@@ -392,6 +392,31 @@
           {% for pick in chooser_prep %}{{ pick_card(pick) }}{% endfor %}
         </div>
       {% endif %}
+
+      {# The binder campaign is not a tool in the catalog, so recommend()
+         never lists it. It starts from an Epitope Scout result, which is why
+         this card opens Scout (shared/tool_chooser.py::offers_campaign). #}
+      {% if chooser_campaign %}
+        <div class="chooser-picks">
+          <p class="chooser-note">
+            You can also have one run do the design and the scoring together.
+          </p>
+          <a class="chooser-pick" id="chooser-campaign" href="{{ url_for('scout.index') }}">
+            <span class="chooser-pick-name">Binder campaign</span>
+            <p>
+              A binder campaign designs binders against your target, and when
+              that run finishes it folds its top designs together with your
+              target on Boltz-2, so the designs arrive ordered by that score.
+            </p>
+            <div class="chooser-pick-meta">
+              <span>
+                Start in Epitope Scout, pick the patch you want gripped, and
+                choose Run a binder campaign on the result.
+              </span>
+            </div>
+          </a>
+        </div>
+      {% endif %}
     {% endif %}
   </section>
 
@@ -438,6 +463,10 @@
           {% else %}
             Start with one, clone the run, adjust, re-run.
           {% endif %}
+          To have the designs scored against your target in the same run,
+          start a binder campaign from your
+          <a id="catalog-campaign-link" href="{{ url_for('scout.index') }}">Epitope Scout</a>
+          result.
         </span>
       </div>
       <div class="catalog-loop-step">

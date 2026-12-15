@@ -23,7 +23,7 @@
     </p>
   </div>
 
-  {% if authenticated and not handoff %}
+  {% if not handoff and (authenticated or not handoff_id) %}
   <div class="panel" style="margin-bottom: 1.25rem;">
     <div class="panel-body">
       <p style="margin: 0;">
