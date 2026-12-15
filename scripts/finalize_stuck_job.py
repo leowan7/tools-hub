@@ -39,7 +39,7 @@ except ImportError:
 from shared.jobs import complete_job, get_job
 # The Storage reconstruction lives in shared.job_recovery so the stuck-job
 # sweeper and this manual tool share one proven implementation.
-from shared.job_recovery import reconstruct
+from shared.job_recovery import reconstruct, run_level_keys
 
 
 def main() -> int:
@@ -77,6 +77,7 @@ def main() -> int:
         "candidates": candidates,
         "candidate_count": len(candidates),
         "backfilled": True,
+        **run_level_keys(job, candidates),
     }
     if args.runtime_minutes is not None:
         result["runtime_minutes"] = args.runtime_minutes

@@ -162,9 +162,8 @@
    tools/boltz2/example/result.json carries ``n_hotspot_contacts`` on every
    design (13 on eleven of the twelve, 14 on the other) and no
    ``contacted_residues`` key at all, so /examples/boltz2 drew 168 empty
-   circles. And every recovered or cancelled run: the heartbeat allowlist
-   carries the list (webhooks/modal.py::_sanitize_candidate) but the rebuild
-   does not copy it (shared/job_recovery.py::_candidate_from_partial).
+   circles. And a recovered or cancelled run whose heartbeat streamed no
+   ``contacted_residues``.
 
    So the test below is the CONTRADICTION, not the absence. An all-empty grid
    is the honest answer for a run whose designs genuinely touched nothing:

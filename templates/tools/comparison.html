@@ -224,7 +224,7 @@
       padding: 1.5rem;
       margin: 2.5rem 0;
     }
-    .chooser-q { margin: 0 0 .75rem; font-weight: 600; }
+    .chooser-q { margin: 0 0 .75rem; padding: 0; font-weight: 600; }
     .chooser-opts {
       display: grid;
       gap: .45rem;
@@ -233,7 +233,7 @@
       border: 0;
     }
     .chooser-opts label { display: flex; gap: .55rem; align-items: baseline; cursor: pointer; }
-    .chooser-step { margin-bottom: 1.5rem; }
+    .chooser-step { margin: 0 0 1.5rem; padding: 0; border: 0; min-width: 0; }
     .chooser-picks { display: grid; gap: .9rem; margin-top: 1.25rem; }
     .chooser-pick {
       display: block;
@@ -412,6 +412,12 @@
               <span>
                 Start in Epitope Scout, pick the patch you want gripped, and
                 choose Run a binder campaign on the result.
+                {% if chooser_campaign_pick %}
+                  The campaign screen lists designers that are not in the list
+                  above. For the target you described, pick
+                  {{ chooser_campaign_pick[:-1] | join(', ') }}{% if chooser_campaign_pick | length > 1 %} or {% endif %}{{ chooser_campaign_pick[-1] }}
+                  there.
+                {% endif %}
               </span>
             </div>
           </a>

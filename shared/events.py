@@ -52,19 +52,7 @@ logger = logging.getLogger(__name__)
 _EVENT_INFLIGHT = threading.BoundedSemaphore(4)
 
 
-# Allowed reason codes for signup_rejections (validated client-side
-# only; the table accepts any string so we can extend without a
-# migration).
-SIGNUP_REJECTION_REASONS: frozenset[str] = frozenset({
-    "honeypot",
-    "timing",
-    "disposable",
-    "invalid",
-    "rate_limited",
-})
-
-# Allowed event types. Same kind of soft constraint — the table accepts
-# any string; this set documents what the code path emits today.
+# Event types. The user_events table accepts any string.
 USER_EVENT_TYPES: frozenset[str] = frozenset({
     "page_view",
     "tool_form_open",
