@@ -1053,7 +1053,7 @@ def _yuan_quote_page(session_key: str, template: str):  # noqa: ANN202
     The quote is kept in the signed session under ``session_key`` so the
     confirm step charges exactly what this page showed.
     """
-    from billing.wechat import make_quote  # noqa: PLC0415
+    from billing.wechat import is_phone_browser, make_quote  # noqa: PLC0415
 
     ctx = load_user_context()
     if ctx is None:
@@ -1066,7 +1066,10 @@ def _yuan_quote_page(session_key: str, template: str):  # noqa: ANN202
     if err or not quote:
         return _topup_error_redirect(err or "Could not price the top up.")
     session[session_key] = quote
-    return render_template(template, quote=quote, pi=None)
+    return render_template(
+        template, quote=quote, pi=None,
+        on_phone=is_phone_browser(request.headers.get("User-Agent")),
+    )
 
 
 def _confirmed_yuan_quote(session_key: str):  # noqa: ANN202
@@ -1126,6 +1129,7 @@ def wallet_wechat_create():
 def wallet_wechat_page():
     """Show the WeChat Pay QR for the caller's own pending PaymentIntent."""
     from billing.wechat import (  # noqa: PLC0415
+        is_phone_browser,
         payment_state,
         qr_payload,
         qr_svg_data_uri,
@@ -1146,6 +1150,7 @@ def wallet_wechat_page():
         pi=pi,
         state=state,
         qr_src=qr_svg_data_uri(payload) if payload else None,
+        on_phone=is_phone_browser(request.headers.get("User-Agent")),
     )
 
 

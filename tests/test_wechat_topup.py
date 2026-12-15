@@ -274,6 +274,54 @@ def test_full_flow_renders_quote_then_inline_qr(logged_in, fake_stripe):
     assert "js.stripe.com" not in page
 
 
+IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+WECHAT_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36 MicroMessenger/8.0.47"
+DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+
+
+@pytest.mark.parametrize("ua, phone", [
+    (IPHONE_UA, True), (WECHAT_UA, True),
+    ("Mozilla/5.0 (Windows NT 10.0) MicroMessenger/7.0 WindowsWechat", False),
+    (DESKTOP_UA, False), ("", False), (None, False),
+])
+def test_is_phone_browser(ua, phone):
+    assert wechat.is_phone_browser(ua) is phone
+
+
+def _both_pages(client, ua):
+    headers = {"User-Agent": ua}
+    quote = client.post("/account/wallet/wechat/quote", data={"amount_usd": "5"}, headers=headers)
+    client.post("/account/wallet/wechat", data={"amount_usd": "5.00", "amount_cny": "33.38"})
+    qr = client.get("/account/wallet/wechat", headers=headers)
+    return quote.get_data(as_text=True), qr.get_data(as_text=True)
+
+
+def test_phone_sees_second_screen_note_and_alipay_handoff(logged_in, fake_stripe, monkeypatch):
+    monkeypatch.setenv("ALIPAY_ENABLED", "1")
+    quote_page, qr_page = _both_pages(logged_in, IPHONE_UA)
+    for page in (quote_page, qr_page):
+        assert 'id="wechat-phone-note"' in page
+        assert "long" in page and "second screen" in page
+        assert "weixin://" not in page and "stripe.com" not in page
+    assert 'action="/account/wallet/alipay/quote"' in quote_page
+    assert 'name="amount_usd" value="5.00"' in quote_page
+    assert 'src="data:image/svg+xml' in qr_page  # the QR itself is unchanged
+
+
+def test_phone_note_omits_alipay_when_alipay_is_off(logged_in, fake_stripe, monkeypatch):
+    monkeypatch.delenv("ALIPAY_ENABLED", raising=False)
+    quote_page, _ = _both_pages(logged_in, WECHAT_UA)
+    assert 'id="wechat-phone-note"' in quote_page
+    assert "/account/wallet/alipay/quote" not in quote_page
+
+
+def test_desktop_pages_carry_no_phone_note(logged_in, fake_stripe, monkeypatch):
+    monkeypatch.setenv("ALIPAY_ENABLED", "1")
+    for page in _both_pages(logged_in, DESKTOP_UA):
+        assert "wechat-phone-note" not in page
+        assert "/account/wallet/alipay/quote" not in page
+
+
 def test_create_without_quote_does_not_charge(logged_in, fake_stripe):
     resp = logged_in.post("/account/wallet/wechat")
     assert resp.status_code == 302 and "topup_error" in resp.headers["Location"]
