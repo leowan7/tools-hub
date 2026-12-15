@@ -57,7 +57,7 @@
             <form method="POST" action="/account/wallet/alipay/quote" class="wallet-topup-cta-row">
               {{ csrf_input() }}
               <input type="hidden" name="amount_usd" value="{{ quote.amount_usd }}">
-              <p class="wallet-section-body">Alipay does not need a second screen.</p>
+              <p class="wallet-section-body">You can pay with Alipay instead, which you finish on Alipay's own page.</p>
               <button type="submit" class="btn-secondary">Pay with Alipay instead</button>
             </form>
             {% endif %}

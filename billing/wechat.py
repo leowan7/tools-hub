@@ -212,11 +212,11 @@ def qr_payload(pi: dict) -> Optional[str]:
     return data if isinstance(data, str) and data else None
 
 # ponytail: user-agent sniff; an iPad asking for the desktop site reads as a computer and sees the plain QR page.
-_PHONE_UA = re.compile(r"Mobi|Android|iPhone|iPad|MicroMessenger", re.IGNORECASE)
+_PHONE_UA = re.compile(r"Mobi|Android|iPhone|iPad", re.IGNORECASE)
 
 
 def is_phone_browser(user_agent: Optional[str]) -> bool:
-    """True when the User-Agent looks like a phone, a tablet or WeChat's in-app browser."""
+    """True when the User-Agent looks like a phone or a tablet."""
     return bool(_PHONE_UA.search(user_agent or ""))
 
 

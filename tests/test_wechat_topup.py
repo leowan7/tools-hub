@@ -281,7 +281,7 @@ DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrom
 
 @pytest.mark.parametrize("ua, phone", [
     (IPHONE_UA, True), (WECHAT_UA, True),
-    ("Mozilla/5.0 (Windows NT 10.0) MicroMessenger/7.0 WindowsWechat", True),
+    ("Mozilla/5.0 (Windows NT 10.0) MicroMessenger/7.0 WindowsWechat", False),
     (DESKTOP_UA, False), ("", False), (None, False),
 ])
 def test_is_phone_browser(ua, phone):
