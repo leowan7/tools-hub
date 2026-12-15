@@ -686,6 +686,30 @@ def refuses_without_residues(slug: str) -> bool:
     return needs_hotspots(slug) or slug in _ADAPTER_RESIDUE_REFUSALS
 
 
+def offers_campaign(have: str | None, shape: str | None, picked=()) -> bool:
+    """Whether the binder campaign can serve the chooser's answers.
+
+    A campaign starts from an Epitope Scout result, and Scout reads a
+    structure, so only the "target-structure" bucket is offered one. ``picked``
+    is the slugs :func:`recommend` returned for the same answers: the campaign
+    is offered only when one of its designers for the shape
+    (``shared/chains.py::campaign_shapes``; every shape for "unsure") is among
+    them, so a target-chemistry answer that removed a designer from the list
+    removes it here too.
+    """
+    if have != "target-structure" or not shape:
+        return False
+    from shared.chains import campaign_shapes  # noqa: PLC0415
+
+    designers = {
+        d["slug"]
+        for s in campaign_shapes()
+        if shape in ("unsure", s["shape"])
+        for d in s["designers"]
+    }
+    return bool(designers & set(picked))
+
+
 def recommend(
     have: str,
     shape: str | None = None,
