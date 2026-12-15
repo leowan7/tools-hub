@@ -1601,9 +1601,10 @@ def spawn_refolds_for_job(user_id, src, dest_tool, n, campaign_label=None,
 
 
 def _refold_confirm_page(user_id, dest_adapter, dest_tool, n, seqs, action,
-                         back_url):
+                         back_url, source_running=False):
     """The page a refold POST shows before it spawns anything; its button
-    re-posts the same form with ``confirm=1``."""
+    re-posts the same form with ``confirm=1``. ``source_running`` adds the
+    sentence saying the confirmed POST picks the designs again."""
     from shared.wallet import get_or_create_wallet  # noqa: PLC0415
     wallet = get_or_create_wallet(user_id) or {}
     return render_template(
@@ -1616,6 +1617,7 @@ def _refold_confirm_page(user_id, dest_adapter, dest_tool, n, seqs, action,
         balance_usd=wallet.get("balance_usd") or 0,
         action=action,
         back_url=back_url,
+        source_running=source_running,
     )
 
 

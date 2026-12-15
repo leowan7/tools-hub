@@ -1067,7 +1067,7 @@
              sequence, and ``{}.get(None)`` is None, so such a row lands in
              the first branch -- honest, since a design with no sequence is
              also one no refold could have been spawned from. #}
-          {% set fold = refold_scores.get(design_key(cand, idx)) %}
+          {% set fold = refold_scores.get(design_key(cand, src_idx)) %}
           <td style="font-size:.8rem;">
             {%- if fold is none -%}
               <span style="color:var(--text-secondary);" title="You have not folded this design yet. Use the second-opinion fold below.">not folded yet</span>

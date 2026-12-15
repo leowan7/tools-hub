@@ -1251,8 +1251,8 @@ def test_the_page_never_calls_this_an_order_or_a_purchase(client):
 # It SKIPS where node is absent. WHETHER THAT INCLUDES CI IS NOT ESTABLISHED:
 # .github/workflows installs no node, but a hosted runner image can still put
 # one on PATH, and this file asserted the inference as fact until round 3. The
-# cheap way to settle it is the skip count on a CI run of this branch -- 15 with
-# node present, 23 without, because 8 tests here carry `@_needs_node`. The
+# cheap way to settle it is whether the 8 `@_needs_node` tests here are skipped
+# on a CI run of this branch. The
 # source-order assertions in PART 1 hold wherever node is missing, and each of
 # them says so in its own docstring. A skipping test is worth having anyway:
 # it is the only thing in this repo that can tell a working removal from a

@@ -2045,3 +2045,17 @@ def test_a_non_string_pdb_key_does_not_500_the_page(bytes_too, key):
 def test_a_row_with_no_structure_offers_no_download():
     assert _download_labels(_one_row(_MISSING)) == []
     assert _download_labels(_one_row("")) == []
+
+
+def test_the_fold_cell_joins_on_the_source_index_not_the_display_position():
+    """A row with no ``rank`` or ``pdb_key`` is keyed on its index alone
+    (shared/refold.py::_candidate_seq), and the spawn side counts that index
+    in the job's own result, which ``_source_index`` carries."""
+    from shared.refold_scores import design_key
+
+    rows = [{"_source_index": 1, "sequence": _SEQ_B},
+            {"_source_index": 0, "sequence": _SEQ_B}]
+    table = _rfd4_table(rows, {design_key({}, 1): {
+        "state": "succeeded", "iptm": 0.83, "job_id": "j1"}})
+    assert _cell(table, "ipTM", 0) == "0.83"
+    assert _cell(table, "ipTM", 1) == "not folded yet"
