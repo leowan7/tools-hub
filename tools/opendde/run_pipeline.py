@@ -609,7 +609,7 @@ def main() -> None:
             "storage",
             "no_designs",
             f"all {len(structures)} predicted structures failed to upload "
-            f"({n_failures} failures) — nothing to deliver.",
+            f"— nothing to deliver.",
             runtime_seconds=runtime_seconds,
         )
     _write_result(
