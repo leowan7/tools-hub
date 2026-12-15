@@ -77,7 +77,7 @@ def main() -> int:
         "candidates": candidates,
         "candidate_count": len(candidates),
         "backfilled": True,
-        **run_level_keys(job),
+        **run_level_keys(job, candidates),
     }
     if args.runtime_minutes is not None:
         result["runtime_minutes"] = args.runtime_minutes

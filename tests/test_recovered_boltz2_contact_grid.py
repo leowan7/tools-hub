@@ -16,7 +16,7 @@ import pytest
 from shared import job_recovery
 from tests.test_cancel_keeps_designs import _cancel
 from tests.test_example_pages import _EMPTY_DOT, _FILLED_DOT
-from tests.test_live_charging import DESIGNS, _Jobs, _job_row, _meter
+from tests.test_live_charging import _Jobs, _job_row, _meter
 from tests.test_streamed_scores_survive_the_gates import (  # noqa: F401
     BOLTZ2, _render, flask_app,
 )
@@ -25,6 +25,10 @@ pytestmark = pytest.mark.usefixtures("isolate_supabase")
 
 HOTSPOTS = [50, 51, 52, 60]
 _INPUTS = {"hotspot_residues": HOTSPOTS}
+DESIGNS = [{"rank": 1, "pdb_key": "designs/d1.pdb",
+            "scores": {"n_hotspot_contacts": 2}, "contacted_residues": [50, 51]}]
+# What reconstruct() lists straight from Storage when no partial survived.
+UNMEASURED = [{"rank": 1, "pdb_key": "designs/d1.pdb", "scores": {}}]
 
 
 def _row(**over):
@@ -84,12 +88,30 @@ def test_the_manual_finalize_script_writes_the_hotspots(monkeypatch, capsys):
     assert result["hotspots_requested"] == HOTSPOTS
 
 
-@pytest.mark.parametrize("tool,inputs", [
-    ("rfdiffusion", {"hotspot_residues": [50]}),
-    ("boltz2", {}),
-    ("boltz2", {"hotspot_residues": ["A50"]}),
-    ("boltz2", None),
+@pytest.mark.parametrize("tool,inputs,candidates", [
+    ("rfdiffusion", {"hotspot_residues": [50]}, DESIGNS),
+    ("boltz2", {}, DESIGNS),
+    ("boltz2", {"hotspot_residues": ["A50"]}, DESIGNS),
+    ("boltz2", None, DESIGNS),
+    ("boltz2", _INPUTS, UNMEASURED),
 ])
-def test_no_key_where_the_finished_run_would_not_have_one(tool, inputs):
+def test_no_key_where_it_would_draw_a_wrong_grid(tool, inputs, candidates):
     job = SimpleNamespace(tool=tool, inputs=inputs)
-    assert job_recovery.run_level_keys(job) == {}
+    assert job_recovery.run_level_keys(job, candidates) == {}
+
+
+def test_rows_listed_from_storage_draw_no_grid(flask_app, monkeypatch):  # noqa: F811
+    job = SimpleNamespace(
+        id="job-1", user_id="u-1", tool="boltz2", status="running",
+        inputs={**_INPUTS, "_progress": {"designs_completed": 1, "designs_total": 1}},
+    )
+    monkeypatch.setattr(job_recovery, "_list_prefix_names", lambda *_: ["d1.pdb"])
+    result = job_recovery.recover_stuck_job_result(job, probe_modal=False)
+    assert result["candidates"] == UNMEASURED
+    assert "Hotspot contacts" not in _render(flask_app, "boltz2", result, inputs=job.inputs)
+
+
+def test_a_measured_zero_still_gets_its_key():
+    job = SimpleNamespace(tool="boltz2", inputs=_INPUTS)
+    rows = [{"scores": {"n_hotspot_contacts": 0}}]
+    assert job_recovery.run_level_keys(job, rows) == {"hotspots_requested": HOTSPOTS}
