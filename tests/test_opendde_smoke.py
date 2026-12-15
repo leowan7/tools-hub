@@ -906,3 +906,88 @@ class TestReadScoreJson:
         assert names == [
             f"opendde_job_summary_confidence_sample_{i}.json" for i in range(12)
         ]
+
+
+# ---------------------------------------------------------------------------
+# 13 — a failed seed does not sink the seeds that finished
+# ---------------------------------------------------------------------------
+
+
+def _drive_main(monkeypatch, tmp_path, *, seeds, ok_seeds, rc, sample=2):
+    """Run ``rp.main`` with ``opendde pred`` stubbed.
+
+    The stub writes upstream's layout for ``ok_seeds`` and returns ``rc``.
+    Returns the terminal payloads ``main`` wrote.
+    """
+    written: list[dict] = []
+    monkeypatch.setattr(rp, "_write_result", written.append)
+    monkeypatch.delenv("WEBHOOK_URL", raising=False)
+
+    ckpt_dir = tmp_path / "root" / "checkpoint"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / rp.CHECKPOINTS["general"]).write_bytes(b"weights")
+    monkeypatch.setattr(rp, "OPENDDE_ROOT", str(tmp_path / "root"))
+    monkeypatch.setattr(rp, "parse_payload", lambda: {
+        "job_token": "t",
+        "upload_urls_endpoint": "https://example/upload",
+        "job_spec": {
+            "preset": "general",
+            "spec": [{"name": "opendde_job", "modelSeeds": list(seeds), "sequences": []}],
+            "sample": sample,
+            "n_designs_total": len(seeds) * sample,
+        },
+    })
+
+    def _fake_pred(input_json, out_dir, *a, **k):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for seed in ok_seeds:
+            _seed_tree(out_dir, seed, [_score(0.5 + seed / 100)] * sample)
+        return rc
+
+    monkeypatch.setattr(rp, "run_opendde", _fake_pred)
+    monkeypatch.setattr(rp, "archive_raw_outputs", lambda *a, **k: None)
+    monkeypatch.setattr(rp, "_cif_to_pdb", lambda b: None)
+    monkeypatch.setattr(rp, "request_upload_urls", lambda ep, tok, keys: {k: "https://up" for k in keys})
+    monkeypatch.setattr(rp, "upload_structure", lambda url, data, ctype: None)
+    return written
+
+
+class TestFailedSeedKeepsTheRest:
+    def test_all_seeds_fine(self, monkeypatch, tmp_path):
+        written = _drive_main(monkeypatch, tmp_path, seeds=[1, 2, 3, 4], ok_seeds=[1, 2, 3, 4], rc=0)
+        rp.main()
+
+        (payload,) = written
+        assert payload["status"] == "COMPLETED"
+        assert (payload["designs_completed"], payload["designs_total"]) == (8, 8)
+        assert (payload["n_failures"], payload["n_failed_seeds"], payload["failed_seeds"]) == (0, 0, [])
+
+    def test_one_of_four_seeds_fails(self, monkeypatch, tmp_path):
+        """Upstream 2.0.0 exits 1 after its seed loop when seed 3 raised."""
+        written = _drive_main(monkeypatch, tmp_path, seeds=[1, 2, 3, 4], ok_seeds=[1, 2, 4], rc=1)
+        rp.main()
+
+        (payload,) = written
+        assert payload["status"] == "COMPLETED"
+        assert (payload["designs_completed"], payload["designs_total"]) == (6, 8)
+        assert (payload["n_failures"], payload["n_failed_seeds"], payload["failed_seeds"]) == (2, 1, [3])
+        names = sorted(d["name"] for d in payload["designs"])
+        assert names == [
+            f"opendde_job_seed_{seed}_predictions_opendde_job_sample_{k}"
+            for seed in (1, 2, 4) for k in (0, 1)
+        ]
+        assert not any("seed_3" in d["pdb_key"] for d in payload["designs"])
+
+    def test_all_seeds_fail(self, monkeypatch, tmp_path):
+        from shared.jobs import classify_terminal_state, is_billed_failure_class
+
+        written = _drive_main(monkeypatch, tmp_path, seeds=[1, 2, 3, 4], ok_seeds=[], rc=1)
+        with pytest.raises(SystemExit):
+            rp.main()
+
+        (payload,) = written
+        assert payload["status"] == "FAILED"
+        assert (payload["error"]["bucket"], payload["error"]["check"]) == ("run", "opendde")
+        assert "designs" not in payload
+        got = classify_terminal_state(status="failed", error=payload["error"])
+        assert got == "unclassified" and not is_billed_failure_class(got)
