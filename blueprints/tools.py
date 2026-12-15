@@ -3027,6 +3027,10 @@ def tools_comparison():
             chooser_have, chooser_shape,
             [p["slug"] for p in chooser_picks or ()],
         ),
+        chooser_campaign_pick=tool_chooser.campaign_designers_to_pick(
+            chooser_have, chooser_shape,
+            [p["slug"] for p in chooser_picks or ()],
+        ),
         example_slugs={e["adapter"].slug for e in _example_entries()}
         if example_pages_enabled() else set(),
     )

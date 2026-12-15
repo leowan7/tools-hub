@@ -2019,7 +2019,7 @@ def meter_live_runs(*, modal_client=None, now: Optional[datetime] = None) -> dic
     job is left running for the next tick. The run is then re-read and
     finished as a succeeded, partial run built by ``job_recovery.reconstruct``.
     """
-    from shared.job_recovery import reconstruct  # noqa: PLC0415
+    from shared.job_recovery import reconstruct, run_level_keys  # noqa: PLC0415
     from shared.wallet import debit_live_run, live_due_usd  # noqa: PLC0415
     from shared.wallet_estimates import gpu_class_for_job  # noqa: PLC0415
 
@@ -2110,6 +2110,7 @@ def meter_live_runs(*, modal_client=None, now: Optional[datetime] = None) -> dic
                     "candidate_count": len(candidates),
                     "partial": True,
                     "stop_reason": WALLET_STOP_REASON,
+                    **run_level_keys(job),
                 },
                 gpu_seconds_used=elapsed,
             )
@@ -2298,7 +2299,7 @@ def _keep_streamed_designs(
     reads out of ``job.result``
     (tests/test_cancel_keeps_designs.py::test_keeping_designs_does_not_change_the_settle).
     """
-    from shared.job_recovery import reconstruct  # noqa: PLC0415
+    from shared.job_recovery import reconstruct, run_level_keys  # noqa: PLC0415
 
     try:
         candidates = reconstruct(job)
@@ -2314,6 +2315,7 @@ def _keep_streamed_designs(
         "candidates": candidates,
         "candidate_count": len(candidates),
         "partial": True,
+        **run_level_keys(job),
     })
     if not _cas_update(job.id, {"result": result}, allowed_current=(status,)):
         return job

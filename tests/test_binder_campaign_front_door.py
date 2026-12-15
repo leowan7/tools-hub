@@ -210,3 +210,30 @@ def test_the_digest_counts_campaign_starts(monkeypatch):
         html = daily_digest.render_digest_html(p)
     row = html[html.index("Binder campaigns started"):]
     assert re.search(r"<td[^>]*>\s*3\s*</td>", row[:300])
+
+
+# The campaign screen lists rfd4 + rfdiffusion (mini-protein) and rfantibody +
+# boltzgen (nanobody) whatever the chooser was told about the target, so where
+# the chooser withheld some of those the card names the ones it kept.
+@pytest.mark.parametrize("query,named", [
+    ("shape=nanobody&chemistry=glycan", "pick BoltzGen there."),
+    ("shape=unsure&chemistry=glycan", "pick BoltzGen there."),
+    ("shape=mini-protein&chemistry=multi-chain", "pick RFdiffusion there."),
+    ("shape=unsure&chemistry=multi-chain", "pick RFdiffusion or BoltzGen there."),
+])
+def test_the_card_names_the_designers_the_chooser_kept(site, query, named):
+    page = site[1].get("/tools?have=target-structure&" + query).get_data(as_text=True)
+    card = page[page.index('id="chooser-campaign"'):]
+    card = " ".join(card[:card.index("</a>")].split())
+    assert "designers that are not in the list" in card
+    assert named in card, card
+
+
+@pytest.mark.parametrize("query", [
+    "shape=nanobody", "shape=mini-protein", "shape=unsure",
+    "shape=nanobody&chemistry=plain", "shape=unsure&chemistry=plain",
+])
+def test_the_card_names_no_designer_when_none_was_withheld(site, query):
+    page = site[1].get("/tools?have=target-structure&" + query).get_data(as_text=True)
+    assert 'id="chooser-campaign"' in page
+    assert "designers that are not in the list" not in page

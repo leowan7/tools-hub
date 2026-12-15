@@ -686,6 +686,17 @@ def refuses_without_residues(slug: str) -> bool:
     return needs_hotspots(slug) or slug in _ADAPTER_RESIDUE_REFUSALS
 
 
+def _campaign_designers(shape: str) -> list[dict]:
+    from shared.chains import campaign_shapes  # noqa: PLC0415
+
+    return [
+        d
+        for s in campaign_shapes()
+        if shape in ("unsure", s["shape"])
+        for d in s["designers"]
+    ]
+
+
 def offers_campaign(have: str | None, shape: str | None, picked=()) -> bool:
     """Whether the binder campaign can serve the chooser's answers.
 
@@ -699,15 +710,24 @@ def offers_campaign(have: str | None, shape: str | None, picked=()) -> bool:
     """
     if have != "target-structure" or not shape:
         return False
-    from shared.chains import campaign_shapes  # noqa: PLC0415
+    return any(d["slug"] in set(picked) for d in _campaign_designers(shape))
 
-    designers = {
-        d["slug"]
-        for s in campaign_shapes()
-        if shape in ("unsure", s["shape"])
-        for d in s["designers"]
-    }
-    return bool(designers & set(picked))
+
+def campaign_designers_to_pick(
+    have: str | None, shape: str | None, picked=(),
+) -> list[str]:
+    """Labels of the campaign designers to name on the chooser's campaign card.
+
+    The campaign screen does not know the chooser's answers, so it lists every
+    designer for the shape. When ``picked`` holds some of them and not all,
+    these are the ones it holds, in the campaign screen's order. Empty when
+    there is no offer, or nothing was withheld.
+    """
+    if not offers_campaign(have, shape, picked):
+        return []
+    designers = _campaign_designers(shape)
+    kept = [d["label"] for d in designers if d["slug"] in set(picked)]
+    return kept if len(kept) < len(designers) else []
 
 
 def recommend(
