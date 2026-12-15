@@ -105,7 +105,7 @@ def _frankfurter(cny=6.6986):
 
 
 def _ecb(cny="7.1896"):
-    # Shape and figures of the live file on 2026-12-15, cut to three currencies.
+    # Shape and figures of the live file on 2026-12-15, cut to three currencies and dated a day earlier.
     return SimpleNamespace(raise_for_status=lambda: None, content=f"""<?xml version="1.0" encoding="UTF-8"?>
 <gesmes:Envelope xmlns:gesmes="http://www.gesmes.org/xml/2002-08-01" xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
 	<gesmes:subject>Reference rates</gesmes:subject>

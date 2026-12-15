@@ -37,7 +37,7 @@ _RATE_TIMEOUT = (1, 2)
 _RATE_TTL_SECONDS = 3600
 # When every source fails, a rate fetched within this long is still used.
 _RATE_STALE_SECONDS = 24 * 3600
-# A reading outside this band is treated as a broken feed: no quote is made.
+# A reading outside this band is treated as a broken feed and discarded.
 _RATE_MIN = Decimal("5")
 _RATE_MAX = Decimal("10")
 # A quote shown to the visitor is honoured for this long; after that the visitor picks an amount again.
