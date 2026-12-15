@@ -315,6 +315,22 @@ def test_only_a_campaign_tool_can_ask_for_a_cofold(all_tools_app):
         assert cofold_request({"chain_cofold": "1"}, "pxdesign") == 0
 
 
+def test_no_campaign_is_offered_while_the_cofold_tool_is_switched_off(
+        all_tools_app, monkeypatch):
+    """With Boltz-2 flagged off step 2 spawns nothing
+    (blueprints/jobs.py::spawn_refolds_for_job), so step 1 must not be
+    offered or stamped as a campaign."""
+    from shared.chains import campaign_shapes, cofold_request
+    from shared.feature_flags import flag_name
+
+    flask_app, _slugs = all_tools_app
+    with flask_app.app_context():
+        assert cofold_request({"chain_cofold": "1"}, "rfd4") > 0
+        monkeypatch.delenv(flag_name("boltz2"))
+        assert cofold_request({"chain_cofold": "1"}, "rfd4") == 0
+        assert not any(shape["designers"] for shape in campaign_shapes())
+
+
 # --- the money gate at the spawn ----------------------------------------
 
 

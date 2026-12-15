@@ -15,6 +15,13 @@
       <ul style="margin: 0 0 1rem 1.2rem;">
         {% for name in design_names %}<li>{{ name }}</li>{% endfor %}
       </ul>
+      {% if source_running %}
+      <p style="margin: 0 0 1rem 0;">
+        This run is still producing designs. The top designs are picked again
+        at the moment you confirm, so the list above and the number of runs
+        can change if more designs arrive before then.
+      </p>
+      {% endif %}
       <p style="margin: 0 0 0.5rem 0;">
         Your balance is <strong>${{ display_balance_usd(balance_usd) }}</strong>.
       </p>

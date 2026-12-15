@@ -1196,6 +1196,7 @@ def compute_campaign_refold(campaign_id):
             [cs for cs, _ in spawnable],
             url_for("campaigns.compute_campaign_refold", campaign_id=campaign_id),
             detail,
+            source_running=campaign.status not in cc.CAMPAIGN_TERMINAL_STATUSES,
         )
 
     campaign_label = f"validation-of-campaign-{campaign_id[:8]}"

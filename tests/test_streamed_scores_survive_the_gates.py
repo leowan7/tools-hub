@@ -188,12 +188,9 @@ def test_a_kept_boltz2_design_shows_its_contact_count_and_no_empty_grid(flask_ap
     (test_the_rebuild_puts_n_hotspots_where_the_page_reads_it). What changed is
     that the only surface which ever rendered it -- the "Hotspot contacts"
     panel -- is now drawn only where the rows it lists carry
-    ``contacted_residues``, and gate 2 never carries that key:
-    ``_candidate_from_partial`` does not copy it even when the heartbeat
-    streamed it, which is why the panel used to draw a row of entirely empty
-    circles beside "3 / 5" for every recovered design.
+    ``contacted_residues``, and this heartbeat streamed none.
 
-    So on a recovered page the denominator now has NO surface. The contact
+    So on this recovered page the denominator has NO surface. The contact
     count itself is not lost: it is a column of the candidate table, because
     ``recovered_columns`` lists it from the rebuilt row's scores.
     """
@@ -210,12 +207,12 @@ def test_a_kept_boltz2_design_shows_its_contact_count_and_no_empty_grid(flask_ap
 
 
 def test_a_kept_boltz2_design_that_did_carry_its_contacts_still_gets_the_grid(flask_app):
-    """The other direction, so hiding the panel cannot hide it from a row that
-    can fill it: give the rebuilt row the contacts and "3 / 5" comes back."""
-    _, cand = _through_gates(BOLTZ2)
-    cand["contacted_residues"] = ["A:50", "A:51", "A:52"]
+    """The other direction: a heartbeat that streamed its contacts carries
+    them through both gates, and "3 / 5" comes back."""
+    _, cand = _through_gates({**BOLTZ2, "contacted_residues": [50, 51, 52]})
+    assert cand["contacted_residues"] == [50, 51, 52]
     html = _render(flask_app, "boltz2", {
         "candidates": [cand], "candidate_count": 1, "backfilled": True,
-        "hotspots_requested": ["A:50", "A:51"]})
+        "hotspots_requested": [50, 51]})
     assert "Hotspot contacts" in html
     assert "3 / 5" in html, "the against-bar denominator is not the run's n_hotspots"
