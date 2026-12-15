@@ -47,7 +47,6 @@ import socket
 import threading
 import time
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -97,34 +96,6 @@ _session.mount(
     "http://",
     requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=_MAX_INFLIGHT),
 )
-
-
-@dataclass(frozen=True)
-class WebhookPayload:
-    """Stable shape posted to ``webhook_url``.
-
-    Keep this dict stable across versions — agents will parse it. New
-    optional fields are fine; renames or removals are breaking.
-    """
-
-    delivery_id: str
-    event_type: str
-    experiment_id: str
-    prev_status: Optional[str]
-    new_status: str
-    results_status: str
-    timestamp: str
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "delivery_id": self.delivery_id,
-            "event_type": self.event_type,
-            "experiment_id": self.experiment_id,
-            "prev_status": self.prev_status,
-            "new_status": self.new_status,
-            "results_status": self.results_status,
-            "timestamp": self.timestamp,
-        }
 
 
 # ---------------------------------------------------------------------------

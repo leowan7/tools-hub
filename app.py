@@ -60,7 +60,6 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from gpu.modal_client import ModalClient
 from shared.credits import (
     load_user_context,
-    recent_ledger,
 )
 from shared.wallet import (
     MIN_TOPUP_USD,
