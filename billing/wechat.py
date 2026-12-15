@@ -14,6 +14,7 @@ PaymentIntent metadata; ``webhooks/stripe.py`` credits the stored ``amount_usd``
 from __future__ import annotations
 
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
@@ -209,6 +210,14 @@ def qr_payload(pi: dict) -> Optional[str]:
     action = pi.get("next_action") or {}
     data = (action.get("wechat_pay_display_qr_code") or {}).get("data")
     return data if isinstance(data, str) and data else None
+
+# ponytail: user-agent sniff; an iPad asking for the desktop site reads as a computer and sees the plain QR page.
+_PHONE_UA = re.compile(r"Mobi|Android|iPhone|iPad|MicroMessenger", re.IGNORECASE)
+
+
+def is_phone_browser(user_agent: Optional[str]) -> bool:
+    """True when the User-Agent looks like a phone, a tablet or WeChat's in-app browser."""
+    return bool(_PHONE_UA.search(user_agent or ""))
 
 
 def qr_svg_data_uri(payload: str) -> str:

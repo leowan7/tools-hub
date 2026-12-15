@@ -45,6 +45,24 @@
           <button type="submit" class="btn-primary submit-cta">Show WeChat Pay QR code</button>
           <a href="/account/wallet/topup" class="btn-secondary">Cancel</a>
         </form>
+        {% if on_phone %}
+          <div id="wechat-phone-note" style="margin-top: 1.25rem;">
+            <p class="wallet-section-body">
+              You appear to be on a phone or tablet. WeChat only pays this kind of code
+              when you scan it with Scan in WeChat. It does not pay from a long
+              press on the code or from a picture saved to your album. If WeChat
+              is on this device, you need a second screen to show the code on.
+            </p>
+            {% if alipay_enabled() %}
+            <form method="POST" action="/account/wallet/alipay/quote" class="wallet-topup-cta-row">
+              {{ csrf_input() }}
+              <input type="hidden" name="amount_usd" value="{{ quote.amount_usd }}">
+              <p class="wallet-section-body">Alipay does not need a second screen.</p>
+              <button type="submit" class="btn-secondary">Pay with Alipay instead</button>
+            </form>
+            {% endif %}
+          </div>
+        {% endif %}
       {% else %}
         <div id="wechat-pending" class="wallet-wechat-qr" {% if state != 'pending' %}hidden{% endif %}>
           {% if qr_src %}
@@ -54,6 +72,14 @@
             Open WeChat, tap Scan, and scan this code. Keep this page open;
             it updates when the payment goes through. The code works for two hours.
           </p>
+          {% if on_phone %}
+          <p class="wallet-section-body" id="wechat-phone-note">
+            If WeChat is on this device, show the code on a second screen.
+            Take a screenshot, send it to a computer, a tablet or another
+            phone, and scan it from that screen with Scan in WeChat. WeChat
+            does not pay this code from a long press or from your photo album.
+          </p>
+          {% endif %}
         </div>
         <div id="wechat-succeeded" {% if state != 'succeeded' %}hidden{% endif %} style="margin-top: 1.25rem;">
           <p class="wallet-section-body">
