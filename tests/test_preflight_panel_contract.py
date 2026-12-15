@@ -26,7 +26,7 @@ nothing. The subject here is the SEAM: that the key the browser appends is the
 key the server parses, that the field the browser looks for is the field the
 form renders, and that a contig typed after the upload re-runs the panel.
 
-HOW THE JS HALF IS SEARCHED. This repo carries no JS test runner and
+HOW THE JS HALF IS SEARCHED. Nothing here executes the JS, and
 .github/workflows installs no node -- though a hosted runner image may still put
 one on PATH, so "CI has none" is not established -- so the file is read as
 source — under the

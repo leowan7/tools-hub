@@ -174,3 +174,45 @@ def test_the_refold_button_asks_before_it_spawns(monkeypatch):
     resp = client.post("/jobs/src-12345678/refold",
                        data={"dest_tool": "esmfold", "n": "5", "confirm": "1"})
     assert resp.status_code == 402
+
+
+def test_a_still_running_campaign_is_told_the_list_can_change(monkeypatch):
+    """The confirmed POST picks the top designs again
+    (blueprints/campaigns.py::compute_campaign_refold), so the page says so
+    only while more designs can still arrive."""
+    import blueprints.campaigns as C
+    import shared.compute_campaigns as cc
+    from app import create_app
+
+    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+    flask_app = create_app()
+    flask_app.config["TESTING"] = True
+    client = flask_app.test_client()
+    with client.session_transaction() as sess:
+        sess["user_id"] = "u-1"
+        sess["user_email"] = "u@example.com"
+
+    campaign = SimpleNamespace(id="camp-1234", tool="rfdiffusion",
+                               status="running", target_storage_path=None)
+    monkeypatch.setattr(C, "load_user_context",
+                        lambda: SimpleNamespace(user_id="u-1"))
+    monkeypatch.setattr(cc, "get_campaign", lambda *a, **k: campaign)
+    monkeypatch.setattr(cc, "aggregate_campaign_candidates", lambda *a, **k: {
+        "candidates": [{"rank": 1, "pdb_key": "designs/d1.pdb",
+                        "sequence": "ACDEFGHIK", "_source_job_id": "j-1"}]})
+    monkeypatch.setattr("shared.jobs.get_job",
+                        lambda *a, **k: SimpleNamespace(id="j-1"))
+    monkeypatch.setattr("shared.feature_flags.tool_enabled", lambda *a: True)
+    monkeypatch.setattr("shared.wallet_guard.refold_gate", lambda *a: None)
+    monkeypatch.setattr("shared.wallet.get_or_create_wallet",
+                        lambda _u: {"balance_usd": "4.50"})
+
+    sentence = "This run is still producing designs."
+    post = lambda: client.post(  # noqa: E731
+        "/campaigns/camp-1234/refold", data={"dest_tool": "esmfold", "n": "5"},
+    ).get_data(as_text=True)
+    assert sentence in post()
+    campaign.status = "completed"
+    body = post()
+    assert "Re-fold 1 design with" in body
+    assert sentence not in body

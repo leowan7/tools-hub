@@ -193,7 +193,8 @@ def chain_capable(slug: str) -> bool:
     Every clause is read off the code that enforces it, so a tool cannot be
     offered here and then refused one hop later:
 
-    * it is enabled in this environment (``shared.feature_flags``);
+    * it and the cofold tool are both enabled in this environment
+      (``shared.feature_flags``);
     * Epitope Scout can hand a target to it (``scout.handoff.VALID_HANDOFF_TOOLS``);
     * its designs can be re-folded on Boltz-2 (``shared.refold.can_refold``);
     * a row of it yields one identifiable designed chain
@@ -206,7 +207,7 @@ def chain_capable(slug: str) -> bool:
     from shared.refold import can_refold  # noqa: PLC0415
     from tools import base as tool_base  # noqa: PLC0415
 
-    if not tool_enabled(slug):
+    if not tool_enabled(slug) or not tool_enabled(COFOLD_DEST):
         return False
     if slug not in VALID_HANDOFF_TOOLS:
         return False
