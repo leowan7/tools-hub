@@ -58,7 +58,6 @@ API_STATUSES = (
     "Done",
     "Cancelled",
 )
-API_TERMINAL_STATUSES = frozenset({"Done", "Cancelled"})
 
 # Statuses at or beyond 'QuoteSent' on the forward FSM mean the customer has
 # committed (or is about to commit) money, so they require a posted quote price
@@ -74,11 +73,6 @@ PRICE_REQUIRED_STATUSES = frozenset(
 )
 
 RESULTS_STATUSES = ("none", "partial", "all")
-# Every value the lab_campaigns_submission_source_enum CHECK accepts, in the
-# order the migrations added them: 0037 added 'campaign', 0040 added 'target'.
-# Nothing reads this constant today; it is kept in step with the CHECK so it
-# cannot become a second, wrong statement of the same enum.
-SUBMISSION_SOURCES = ("web", "api", "campaign", "target")
 
 
 @dataclass(frozen=True)

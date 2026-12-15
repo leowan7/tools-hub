@@ -192,18 +192,6 @@ def copy_input(
     )
 
 
-def delete_input(object_path: str) -> bool:
-    """Remove a previously uploaded ``tool-inputs`` object.
-
-    Thin, backwards-compatible wrapper over the bucket-generic
-    :func:`delete_objects`. Kept so callers that only need to drop a
-    single input (e.g. cleanup on a failed submit) have a named entry
-    point; the retention sweeper and per-user erasure use
-    :func:`delete_objects` directly across all three buckets.
-    """
-    return delete_objects(BUCKET, [object_path]) > 0
-
-
 CAMPAIGN_BUCKET = "lab-campaigns"
 
 

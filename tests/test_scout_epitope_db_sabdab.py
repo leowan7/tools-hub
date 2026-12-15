@@ -1419,8 +1419,7 @@ class TestAccessionFieldWidth:
         The caller uploads the file, so the IndexError was reachable. It did
         not escape — the catch-all in ``scout/routes.py`` caught it and
         answered 500, losing the whole analysis over a line whose correct
-        reading is just "no accession". ``scout/interfaces.py`` guards the
-        same read for the same reason.
+        reading is just "no accession".
         """
         # Exactly 12 characters, so line[12] is the first index out of
         # range. An off-by-one in the guard (``>=`` for ``>``) still

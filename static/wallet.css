@@ -507,32 +507,6 @@
   gap: 1rem;
 }
 
-.wallet-cost-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.88rem;
-}
-.wallet-cost-table th,
-.wallet-cost-table td {
-  padding: 0.55rem 0.75rem;
-  text-align: left;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.wallet-cost-table th {
-  font-size: 0.7rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
-  color: var(--text-tertiary);
-}
-.wallet-cost-table-time { color: var(--text-secondary); }
-.wallet-cost-table-cost {
-  text-align: right;
-  color: var(--accent-text);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
 /* --------------------------------------------------------------------------
    Moment 1 — Estimate panel on tool forms
    -------------------------------------------------------------------------- */
@@ -568,21 +542,9 @@
   color: var(--warm-white);
   font-weight: 500;
 }
-.wallet-estimate-value-neg { color: var(--warning); }
 .wallet-estimate-helper {
   font-size: 0.78rem;
   color: var(--text-tertiary);
-}
-
-.wallet-estimate-warning {
-  margin-top: 0.5rem;
-  padding: 0.65rem 0.85rem;
-  border-left: 3px solid var(--warning);
-  background: rgba(196, 154, 58, 0.08);
-  color: var(--warm-cream);
-  font-size: 0.85rem;
-  line-height: 1.5;
-  border-radius: var(--radius-sm);
 }
 
 .wallet-estimate-block {
@@ -698,67 +660,6 @@
   margin-top: 1.5rem;
 }
 
-.pricing-cost-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.9rem;
-}
-.pricing-cost-table th,
-.pricing-cost-table td {
-  padding: 0.7rem 0.85rem;
-  text-align: left;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.pricing-cost-table th {
-  font-size: 0.7rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
-  color: var(--text-tertiary);
-  background: var(--bg-elevated);
-}
-.pricing-cost-table-cost {
-  text-align: right;
-  color: var(--accent-text);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.pricing-amounts-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 1rem;
-}
-.pricing-amount-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  padding: 1.5rem 1.25rem;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  transition: border-color 0.15s, transform 0.15s;
-}
-.pricing-amount-card:hover {
-  border-color: var(--accent-dim);
-  transform: translateY(-2px);
-}
-.pricing-amount-value {
-  font-family: var(--font-display);
-  font-size: 2.25rem;
-  font-weight: 500;
-  color: var(--warm-white);
-  line-height: 1;
-  letter-spacing: -0.02em;
-}
-.pricing-amount-covers {
-  color: var(--text-secondary);
-  font-size: 0.88rem;
-  line-height: 1.55;
-}
-
 .pricing-pilot-cta {
   background: linear-gradient(180deg, var(--bg-surface) 0%, rgba(43, 158, 126, 0.05) 100%);
   border-color: rgba(43, 158, 126, 0.3);
@@ -784,11 +685,6 @@
   }
   .wallet-estimate-label {
     min-width: 0;
-  }
-  .pricing-cost-table th,
-  .pricing-cost-table td {
-    padding: 0.55rem 0.55rem;
-    font-size: 0.82rem;
   }
 }
 

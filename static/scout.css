@@ -611,23 +611,6 @@
 }
 
 /* --------------------------------------------------------------------------
-   Section headers inside panels
-   -------------------------------------------------------------------------- */
-
-.section-header {
-  display: flex;
-  align-items: baseline;
-  gap: 0.6rem;
-  margin-bottom: 0.75rem;
-}
-
-.section-count {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  color: var(--text-tertiary);
-}
-
-/* --------------------------------------------------------------------------
    Binder / overlap badges
    -------------------------------------------------------------------------- */
 
@@ -885,14 +868,6 @@
   font-size: 0.66rem;
   color: var(--text-tertiary);
   font-style: italic;
-}
-
-.field-description {
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-  line-height: 1.5;
-  margin: 0 0 0.4rem;
-  max-width: 38rem;
 }
 
 /* --------------------------------------------------------------------------
