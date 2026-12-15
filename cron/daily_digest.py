@@ -161,6 +161,9 @@ class DigestPayload:
     active_users: int = 0
     # Distinct people: user_id when signed in, else session_id.
     pricing_viewers: int = 0
+    # binder_campaign_started events in the window, one per campaign design
+    # run submitted (blueprints/tools.py::tool_submit). Events, not people.
+    campaign_starts: int = 0
     commercial_signups: int = 0
     # Users whose abandoned-cart stamp (cron/abandoned_cart.py) is in the window;
     # a refused address keeps its stamp, so this can exceed emails delivered.
@@ -483,6 +486,8 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
             path = e.get("path") or ""
             if path:
                 paths_by_user[uid].add(path)
+        if etype == "binder_campaign_started":
+            payload.campaign_starts += 1
         if etype == "pricing_view":
             sid = e.get("session_id")
             viewer = uid or session_user.get(sid) or (f"session:{sid}" if sid else None)

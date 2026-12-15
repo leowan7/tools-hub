@@ -90,6 +90,9 @@ USER_EVENT_TYPES: frozenset[str] = frozenset({
     # download event beside it: the pages stopped offering the structure
     # files (Leo, 2026-11-27), so nothing emits one.
     "example_view",
+    # Server-fired in blueprints/tools.py::tool_submit when the design run
+    # of a binder campaign has been submitted to Modal.
+    "binder_campaign_started",
 })
 
 

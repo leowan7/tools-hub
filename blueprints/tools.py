@@ -2901,6 +2901,19 @@ def tool_submit(tool: str):
     )
 
     if chain_cofold_n:
+        from shared.events import log_event  # noqa: PLC0415
+        log_event(
+            event_type="binder_campaign_started",
+            user_id=ctx.user_id,
+            session_id=session.get("anon_session_id"),
+            path=request.path,
+            props={
+                "tool": adapter.slug,
+                "preset": preset.slug,
+                "cofold_n": chain_cofold_n,
+                "job_id": job.id,
+            },
+        )
         # Step 1 of a binder campaign lands on the campaign page, which shows
         # the designs and, once the cofolds finish, their scores.
         return redirect(url_for("chains.campaign_run", job_id=job.id))
@@ -3010,6 +3023,10 @@ def tools_comparison():
         chooser_shape_unanswered=chooser_shape_unanswered,
         chooser_picks=chooser_picks,
         chooser_prep=chooser_prep,
+        chooser_campaign=tool_chooser.offers_campaign(
+            chooser_have, chooser_shape,
+            [p["slug"] for p in chooser_picks or ()],
+        ),
         example_slugs={e["adapter"].slug for e in _example_entries()}
         if example_pages_enabled() else set(),
     )
