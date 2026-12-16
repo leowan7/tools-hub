@@ -1275,8 +1275,8 @@ def proteinmpnn_slug_redirect():
     A static rule outranks the ``/tools/<tool>`` converter rule in
     Werkzeug's map, so this is reached rather than tool_form. The query
     string is carried across because tool_form pre-fills from it; grep
-    ``request.args`` inside tool_form below for the five parameters it
-    reads (pilot, clone_from, from_job, handoff, resample_from). Nothing
+    ``request.args`` inside tool_form below for the six parameters it
+    reads (pilot, clone_from, scale_to, from_job, handoff, resample_from). Nothing
     links here with those today, so this costs one line and keeps a future
     link that does from being silently truncated.
     """

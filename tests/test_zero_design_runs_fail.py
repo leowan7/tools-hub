@@ -522,9 +522,7 @@ def test_zero_design_run_refunds_the_wallet(
 ):
     """Guard payload -> modal_client -> real complete_job.
 
-    Only the database row and the wallet RPCs are faked; ``mark_failed``,
-    ``classify_terminal_state`` and ``_settle_wallet_hold_for_completed_job``
-    all run for real.
+    ``mark_failed`` and ``_settle_wallet_hold_for_completed_job`` run for real.
     """
     from gpu.modal_client import _interpret_pipeline_return
     from shared import jobs as jobs_mod
