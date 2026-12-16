@@ -1073,28 +1073,6 @@ def create_app() -> Flask:
         if summary["errors"]:
             raise SystemExit(1)
 
-    @flask_app.cli.command("credit:expire")
-    def cli_credit_expire():
-        """Send signup-credit expiry reminders and expire due signup credit.
-
-        Usage::
-
-            flask credit:expire
-        """
-        from cron.signup_credit import run  # noqa: PLC0415
-
-        with flask_app.app_context():
-            summary = run()
-        print(
-            f"credit:expire reminded={summary['reminded']} "
-            f"expired={summary['expired']} skipped={summary['skipped']} "
-            f"invalid_recipients={summary['invalid_recipients']} "
-            f"errors={summary['errors']}",
-            flush=True,
-        )
-        if summary["errors"]:
-            raise SystemExit(1)
-
     @flask_app.cli.command("jobs:sweep-stuck")
     def cli_sweep_stuck():
         """Terminalise stuck pending/running jobs and release their holds.

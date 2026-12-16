@@ -2273,46 +2273,6 @@ def send_welcome_email(
     )
 
 
-def send_signup_credit_expiring_email(
-    *,
-    user_id: str,
-    remaining_usd,
-    expires_at,
-    **_extra: Any,
-) -> bool:
-    """One-time reminder that unspent signup credit is about to expire.
-
-    Trigger: ``cron.signup_credit.run``, which claims the send first.
-    Raises ``RecipientRejected`` when Resend refuses the address.
-    """
-    email = _resolve_user_email(user_id)
-    if not email:
-        logger.info(
-            "send_signup_credit_expiring_email: no email for user %s", user_id
-        )
-        return False
-    unsub = unsubscribe_url(user_id)
-    if not unsub:
-        return False
-    credit_usd = _money(remaining_usd, "down")
-    expires_on = f"{expires_at:%B} {expires_at.day}, {expires_at.year}"
-    html = _render_template(
-        "send_signup_credit_expiring.html",
-        base_url=_base_url(),
-        credit_usd=credit_usd,
-        expires_on=expires_on,
-        unsubscribe_url=unsub,
-    )
-    return _post_resend(
-        to_email=email,
-        subject=f"Your ${credit_usd} free credit expires on {expires_on}",
-        html_body=html,
-        log_tag=f"signup_credit_expiring user={user_id}",
-        unsubscribe_link=unsub,
-        raise_on_rejected_recipient=True,
-    )
-
-
 def send_topup_confirmation_email(
     *,
     user_id: str,
