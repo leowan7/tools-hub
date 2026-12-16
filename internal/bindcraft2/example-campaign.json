@@ -1,0 +1,9 @@
+{
+  "description": "Smallest real campaign: upstream's shipped hPDL1 target, so no target file has to be staged. max_trajectories is REQUIRED by modal_app.py and is set low here on purpose - this run exists to show what the output tree actually looks like, not to find a good binder. docs/BINDCRAFT2-SCOPE-2026-09-30.md rung 3. This key is 'description' and not a comment key because upstream refuses any setting it does not recognise (bindcraft/settings.py::reject_unrecognized_settings); 'description' is the one key it pops and ignores (settings.py:759).",
+  "modality": "binder",
+  "target": "hPDL1",
+  "campaign_name": "bc2-first-run",
+  "binder_lengths": [60, 60],
+  "number_of_final_designs": 1,
+  "max_trajectories": 5
+}

@@ -1,0 +1,94 @@
+# BindCraft2 image for INTERNAL use. Not a customer tool and not in the deploy
+# matrix; internal/bindcraft2/README.md carries the licence basis and the
+# reasons this lives outside tools/.
+#
+# Adapted from upstream containers/Dockerfile at v1.0.4. Five changes:
+#   * the base image is pinned by DIGEST (upstream: a bare `FROM ubuntu:24.04`),
+#     the house rule in tests/test_dockerfile_digest_pins.py
+#   * `python` is symlinked to python3. Ubuntu 24.04 ships no `python` alias,
+#     and modal_app.py builds this image with `add_python=None`, which means
+#     Modal installs its client into the image's own `python` — so without the
+#     link the container dies at startup, before any function body runs. The
+#     house convention, stated at tools/iggm/Dockerfile.modal:60-61 and done
+#     the same way by the four sibling images on a non-Python base
+#     (af2:51, colabfold:34, esmfold:39, mpnn:35). Upstream does not need it
+#     because its ENTRYPOINT runs `bindcraft`, which this file drops.
+#   * a pinned `git fetch` replaces upstream's `COPY . /opt/bindcraft`, because
+#     we build from the tools-hub context, not from inside a BindCraft2 checkout
+#   * the AlphaFold parameters stay out of the image and live on the
+#     bindcraft2-weights Volume, so upstream's ALPHAFOLD_PARAMETERS=bake
+#     branch is dropped rather than carried unused
+#   * no ENTRYPOINT: this image is driven by the functions in
+#     internal/bindcraft2/modal_app.py, each of which names the command it
+#     runs, so an image entrypoint would describe nothing that happens here
+#
+# Everything else below — the apt set, the editable install, the ld.so.conf
+# dance, the two NVIDIA_* variables and the build-time verification — is
+# upstream's, kept verbatim because each line is load-bearing and upstream
+# explains why in containers/Dockerfile's own comments.
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+
+# Upstream's apt set, unchanged. Its own reason for keeping a compiler in the
+# image is biotraj, which biotite pulls in to read trajectories and which
+# publishes no aarch64 wheel. We build for Modal, so that reason may not apply
+# here — it is kept anyway, because `pip install -e` resolves the same
+# dependency set upstream pins and a compiler is what turns a future
+# wheel-less transitive dep into a source build rather than a build failure.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-pip python3-dev build-essential ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3 /usr/bin/python
+ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1
+# UV_BREAK_SYSTEM_PACKAGES is ours, not upstream's, and it is insurance rather
+# than a fix for a known failure. Ubuntu 24.04's apt python is PEP 668
+# externally managed, and uv does NOT read PIP_BREAK_SYSTEM_PACKAGES. On an
+# image builder of 2024.10 or earlier Modal appends
+# `uv pip install --system ... -r /modal_requirements.txt` to this Dockerfile
+# (modal/image.py:1879-1890, with the command built at :186-194), which would
+# hit that. Past 2024.10 it appends nothing — client dependencies are mounted
+# at runtime — and this variable then does nothing. Which applies here is
+# UNVERIFIED: the builder version is not pinned in ~/.modal.toml, so the
+# workspace default decides it and nothing in this repo can read that.
+# If the build ever fails in an appended pip/uv step, the fix is a venv created
+# here and put on PATH, not another variable.
+ENV UV_BREAK_SYSTEM_PACKAGES=1
+
+# v1.0.4, 2026-10-19. Pinned to a COMMIT, not `--depth 1` off a branch: the
+# branch form is exactly what left production BindCraft 1 unreproducible, and
+# which FreeBindCraft commit is inside that image is still UNKNOWN
+# (docs/BINDCRAFT2-SCOPE-2026-09-30.md section 2.1, UNKNOWN 8). The `test` line
+# is what makes this pin a checked fact rather than an assertion in a comment.
+# Bumping it is a build change and belongs in its own commit.
+ARG BINDCRAFT2_COMMIT=d502f19a187a1bc8c05e833ca9cbab7bc1934fe7
+RUN git init -q /opt/bindcraft \
+ && git -C /opt/bindcraft remote add origin https://github.com/PacesaLab/BindCraft2.git \
+ && git -C /opt/bindcraft fetch -q --depth 1 origin "$BINDCRAFT2_COMMIT" \
+ && git -C /opt/bindcraft checkout -q FETCH_HEAD \
+ && test "$(git -C /opt/bindcraft rev-parse HEAD)" = "$BINDCRAFT2_COMMIT"
+
+# Editable, and it must STAY editable: settings/ and scaffolds/ are read from
+# the repository root rather than from site-packages, so a plain install copies
+# the package and orphans them (upstream containers/Dockerfile).
+RUN python3 -m pip install -e "/opt/bindcraft[cuda13]"
+
+# Two things have to line up for a campaign to reach the cards, and jax says
+# neither out loud — it warns once and runs on the CPU a hundred times slower.
+# The cuda13 wheels keep their libraries under nvidia/*/lib inside
+# site-packages, where the loader does not look; and the NVIDIA container hook
+# injects the host driver only into an image that asks for it by these two
+# variables, which a CUDA base image would have set and plain Ubuntu does not.
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+RUN python3 -c "import nvidia, pathlib; print('\n'.join(sorted(str(path) for root in nvidia.__path__ for path in pathlib.Path(root).glob('*/lib'))))" > /etc/ld.so.conf.d/bindcraft-cuda.conf \
+ && ldconfig && ldconfig -p | grep -q libcupti
+
+# Fails the build rather than someone's first campaign if the wheels do not
+# line up or the package was built without its shipped checkpoints. Run from /
+# so what is tested is the installed package, not the checkout beside it.
+# `--shipped-only` is required here: the AlphaFold parameters are deliberately
+# absent from this image, so the full selfcheck would fail by design.
+WORKDIR /
+RUN python3 -c "import jax, bindcraft.proteinmpnn; print('jax', jax.__version__)" \
+ && bindcraft --help > /dev/null \
+ && python3 -m bindcraft.selfcheck cuda13 --shipped-only
+
+WORKDIR /work
