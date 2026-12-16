@@ -107,9 +107,7 @@ LOW_BALANCE_EMAIL_THRESHOLD = Decimal("5.00")
 # into the Binder Pilot funnel rather than running unattended.
 SELF_SERVE_CEILING_USD = Decimal("1000.00")
 
-# Modal GPU rate card in USD per second. Copied verbatim from
-# :mod:`shared.workspaces` so this module is self-contained and the
-# Workspace module can be retired without breaking wallet pricing.
+# Modal GPU rate card in USD per second.
 # Public Modal rate card as of 2026-05; sourced from modal.com/pricing.
 # These are conservative upper bounds (slightly above sticker price)
 # so the per-charge margin never under-bills the customer.

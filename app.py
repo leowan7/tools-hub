@@ -733,22 +733,15 @@ def create_app() -> Flask:
 
         return {"status_banner": banner_message()}
 
-    # Inject Workspace context into every template so the shared header
-    # can render the "Active Workspaces (N)" badge. Replaces the legacy
-    # ranomics_tier / ranomics_credits injection from the subscription
-    # model. ``now`` is also injected so workspace templates can render
-    # "N days remaining" without each view recomputing it.
     @flask_app.context_processor
     def inject_workspace_context():
         from datetime import datetime, timezone  # noqa: PLC0415
         from shared.auth import STAFF_EMAILS  # noqa: PLC0415
         from shared.credits import get_service_client  # noqa: PLC0415
-        from shared.workspaces import active_workspaces_count  # noqa: PLC0415
 
         email = session.get("user_email") or ""
         base = {
             "now": datetime.now(timezone.utc),
-            "active_workspaces_count": 0,
             "ranomics_user_id": None,
             "is_staff": email in STAFF_EMAILS,
             "nav_wallet_usd": None,
@@ -775,7 +768,6 @@ def create_app() -> Flask:
         ctx = load_user_context()
         if ctx is None:
             return base
-        base["active_workspaces_count"] = active_workspaces_count(ctx.user_id)
         base["ranomics_user_id"] = ctx.user_id
 
         # Wallet balance for the navbar chip. Best-effort: a Supabase

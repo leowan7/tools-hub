@@ -787,12 +787,12 @@ def compute_campaign_detail(campaign_id):
     # `app.py::inject_workspace_context`. Under a total read outage this request
     # as written issues three Supabase reads and then redirects -- `get_tier`
     # inside the `load_user_context` above, `cc.get_campaign`, and the wet-lab
-    # `get_campaign` below. A rendered 503 instead issues five: that same
+    # `get_campaign` below. A rendered 503 instead issues four: that same
     # `get_tier`, the campaign read, and then the context processor's own
-    # `load_user_context` -> `get_tier`, `active_workspaces_count`, and the
-    # navbar wallet chip. (Its fifth read, the onboarding ribbon, is guarded on
-    # a wallet balance the failed chip read leaves None, so it does not fire.)
-    # Every one of those five FAILS OPEN, which is why the page renders at all
+    # `load_user_context` -> `get_tier` and the navbar wallet chip. (Its
+    # remaining read, the onboarding ribbon, is guarded on a wallet balance
+    # the failed chip read leaves None, so it does not fire.)
+    # Every one of those four FAILS OPEN, which is why the page renders at all
     # -- but in the hang-shaped outage this exit exists for, failing open still
     # costs the full client read timeout each, serially, against
     # `gunicorn.conf.py`'s `timeout = 120` and its default `workers = 2`. The

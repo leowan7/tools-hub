@@ -352,8 +352,7 @@ def billing_checkout():
 # Retired Workspace sales routes. The per-target Workspace SKU
 # product ($499/$2,499) was retired with the USD-wallet pivot; the
 # wallet is the sole money path. These routes are kept as redirects
-# so legacy/bookmarked links do not 404. The workspace *compute*
-# lifecycle (shared/workspaces.py) is unaffected.
+# so legacy/bookmarked links do not 404.
 # ------------------------------------------------------------------
 
 @wallet_bp.route("/workspaces", methods=["GET"])

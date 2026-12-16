@@ -29,12 +29,9 @@ Every guard here passes ``runtime_seconds`` so the job records the GPU time
 it burned. ``_interpret_pipeline_return`` (``gpu/modal_client.py``) reads that
 key off the FAILED arm as the job's ``gpu_seconds_used`` — ``result`` is
 ``None`` on that arm, so the payload-scan fallback in
-``shared/jobs.py::complete_job`` cannot recover it. A refunded run never
-debits the Workspace cap (Leo, 2026-11-10):
-``_charge_workspace_for_completed_job`` (``shared/jobs.py``) returns before
-charging for a class in ``_REFUNDED_FAILURE_CLASSES``.
-``test_zero_design_run_refunds_the_wallet_and_leaves_the_cap`` drives each
-guard's payload through both halves.
+``shared/jobs.py::complete_job`` cannot recover it.
+``test_zero_design_run_refunds_the_wallet`` drives each guard's payload
+through the real ``complete_job``.
 
 ``_assert_failed`` reads the bucket back off each guard's own payload rather
 than restating it, so a guard that moved to another bucket fails here.
@@ -520,20 +517,18 @@ def test_poll_route_still_falls_back_to_pipeline_without_a_bucket(monkeypatch):
 
 
 @pytest.mark.parametrize(("case", "failure_class"), _CASES)
-def test_zero_design_run_refunds_the_wallet_and_leaves_the_cap(
+def test_zero_design_run_refunds_the_wallet(
     case, failure_class, monkeypatch, tmp_path
 ):
-    """Guard payload -> modal_client -> real complete_job: both money halves.
+    """Guard payload -> modal_client -> real complete_job.
 
-    Only the database row, the workspace store and the wallet RPCs are faked;
-    ``mark_failed``, ``classify_terminal_state``,
-    ``_charge_workspace_for_completed_job`` and
-    ``_settle_wallet_hold_for_completed_job`` all run for real.
+    Only the database row and the wallet RPCs are faked; ``mark_failed``,
+    ``classify_terminal_state`` and ``_settle_wallet_hold_for_completed_job``
+    all run for real.
     """
     from gpu.modal_client import _interpret_pipeline_return
     from shared import jobs as jobs_mod
     from shared import wallet as wallet_mod
-    from shared import workspaces as ws_mod
 
     smoke = json.loads(json.dumps(_zero_design_payload(case, monkeypatch, tmp_path)))
     poll = _interpret_pipeline_return({"exit_code": 1, "smoke_result": smoke})
@@ -546,10 +541,7 @@ def test_zero_design_run_refunds_the_wallet_and_leaves_the_cap(
         "preset": "standard",
         "status": "running",
         "job_token": "t" * 64,
-        "inputs": {
-            "_workspace": {"target_pdb_id": "1ABC"},
-            "_wallet": {"hold_tx_id": "tx-hold"},
-        },
+        "inputs": {"_wallet": {"hold_tx_id": "tx-hold"}},
     }
 
     def _cas(job_id, payload, *, allowed_current):
@@ -563,16 +555,6 @@ def test_zero_design_run_refunds_the_wallet_and_leaves_the_cap(
         jobs_mod, "get_job", lambda jid, **kw: jobs_mod.ToolJob.from_row(row)
     )
     monkeypatch.setattr(jobs_mod, "_send_completion_email", lambda job: None)
-
-    ws = SimpleNamespace(id="ws-1", modal_spent_usd=0, modal_cap_usd=100)
-    charges: list[dict] = []
-    monkeypatch.setattr(ws_mod, "get_active_workspace", lambda uid, pdb: ws)
-    monkeypatch.setattr(
-        ws_mod,
-        "charge_for_job",
-        lambda uid, pdb, **kw: charges.append(kw) or ws,
-    )
-    monkeypatch.setattr(ws_mod, "crossed_warn_threshold", lambda *a: False)
 
     released: list[str] = []
     settled: list[str] = []
@@ -596,7 +578,3 @@ def test_zero_design_run_refunds_the_wallet_and_leaves_the_cap(
         "must release the hold in full and never settle it"
     )
     assert row["gpu_seconds_used"] == smoke["runtime_seconds"], row
-    assert charges == [], (
-        f"Workspace cap charges {charges}; a refunded run must not debit "
-        "the cap (Leo, 2026-11-10)"
-    )
