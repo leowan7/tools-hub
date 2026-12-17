@@ -61,16 +61,25 @@ for a change that touches no GPU code.
 
 ## Architecture
 
-The hub is the orchestrator. Atomic and composite GPU pipelines run on
-Modal, but the Modal app code (image build, Function definitions, weight
-provisioning) lives in the sibling `llm-proteinDesigner` repo under
-`infrastructure/modal/`. That repo's CI deploys the Modal apps under the
-`ranomics-*-prod` namespace (for example `ranomics-mpnn-prod`,
-`ranomics-bindcraft-prod`, `ranomics-pxdesign-prod`).
+The hub is the orchestrator. GPU pipelines run on Modal, and the Modal
+app code (image build, Function definitions, weight provisioning) lives
+in this repo in two places:
 
-tools-hub never invokes `modal deploy`. It calls already-deployed Modal
-Functions over the RPC contract defined in `contracts/` and consumed via
-`shared/modal_client.py`. Outputs land in the `tool-outputs` Supabase
+- Apps defined in `tools/<tool>/modal_app.py`, deployed by
+  `.github/workflows/deploy-modal.yml`.
+- The five composite pipelines (BindCraft, BoltzGen, PXDesign,
+  RFantibody, RFdiffusion): `infrastructure/modal/<tool>_app.py`, with
+  the image Dockerfile and pipeline script under `docker/<tool>/`,
+  deployed by `.github/workflows/deploy-modal-pipelines.yml`. These
+  files were copied without edits from the `llm-proteinDesigner` repo at
+  its commit `313b732`.
+
+Both workflows deploy under the `ranomics-*-prod` namespace (for example
+`ranomics-mpnn-prod`, `ranomics-bindcraft-prod`, `ranomics-pxdesign-prod`).
+
+The web app calls already-deployed Modal Functions over the RPC contract
+defined in `contracts/` and consumed via `gpu/modal_client.py`. Outputs
+land in the `tool-outputs` Supabase
 storage bucket and are served back through `app.py` resolver endpoints.
 
 See `docs/ATOMIC-TOOLS.md` for the current tool catalog and
@@ -79,21 +88,21 @@ See `docs/ATOMIC-TOOLS.md` for the current tool catalog and
 ## Contracts (shared boundary)
 
 `contracts/` holds the pydantic v2 models that define the request and
-response payloads exchanged with Modal. It is vendored byte-identical
-into the sibling `llm-proteinDesigner` repo, which mounts the directory
-into each composite Modal image at `/opt/contracts` via
-`modal.Image.add_local_dir(...)`.
+response payloads exchanged with Modal. Each composite Modal app mounts
+the directory into its image at `/opt/contracts` via
+`modal.Image.add_local_dir(...)` (`infrastructure/modal/*_app.py`), and
+`contracts/**` is a trigger path of
+`.github/workflows/deploy-modal-pipelines.yml`, so a merged edit here
+redeploys the five composite apps.
 
 Two rules:
 
-1. Any edit to `rpc.py` or `upload_urls.py` must land in BOTH repos in
-   the same release. Bump `CONTRACT_VERSION` in `contracts/__init__.py`
-   and log the change in `docs/ORCH-LOG.md`.
-2. Refresh `contracts/CONTRACTS_SHA256.lock` in BOTH repos. The CI guard
-   at `.github/workflows/contracts-drift.yml` runs `sha256sum -c` against
-   that lockfile on every PR touching `contracts/` and fails if the
-   hashes drift. `__init__.py` is excluded from the lockfile because
-   each repo carries a per-repo sync-source comment in that file.
+1. Any edit to `rpc.py` or `upload_urls.py` bumps `CONTRACT_VERSION` in
+   `contracts/__init__.py` and is logged in `docs/ORCH-LOG.md`.
+2. The same commit refreshes `contracts/CONTRACTS_SHA256.lock`. The CI
+   guard at `.github/workflows/contracts-drift.yml` runs `sha256sum -c`
+   against that lockfile on every PR touching `contracts/` and fails if
+   the hashes drift. `__init__.py` is not in the lockfile.
 
 ## Wallet (USD wallet is the sole money path)
 
@@ -192,8 +201,9 @@ the port scanner can verify the app without credentials.
 Python version pinned in `runtime.txt` (currently 3.13.0) matches Epitope
 Scout for consistency.
 
-Modal apps are deployed by the sibling `llm-proteinDesigner` repo's CI,
-not by this repo.
+Modal apps are deployed by GitHub Actions in this repo
+(`.github/workflows/deploy-modal.yml` and
+`.github/workflows/deploy-modal-pipelines.yml`).
 
 ## Adding a tool
 
@@ -217,16 +227,20 @@ not by this repo.
    `index()` any more — the catalog, `/tools`, and the `/help` guide grid
    are all derived from the registry.
 
-If the tool runs on Modal, define the Modal app in the sibling
-`llm-proteinDesigner` repo and call it through `shared/modal_client.py`
-using the `contracts/` payload models.
+If the tool runs on Modal, define the Modal app in
+`tools/<name>/modal_app.py`, add it to the matrix in
+`.github/workflows/deploy-modal.yml`, and call it through
+`gpu/modal_client.py` using the `contracts/` payload models.
 
 ## Project layout
 
 ```
 tools-hub/
   app.py                 Flask application
-  contracts/             Vendored RPC contract (shared with llm-proteinDesigner)
+  contracts/             RPC contract, mounted into the composite Modal images
+  infrastructure/modal/  Modal apps for the five composite pipelines
+  docker/                Their image Dockerfiles and pipeline scripts
+  backend/               Two more files those images are built from
   billing/               Stripe checkout + webhooks
   shared/                Auth, wallet, jobs, storage, Modal client
   tools/                 Per-tool packages
