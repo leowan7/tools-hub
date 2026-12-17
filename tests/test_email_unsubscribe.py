@@ -3,7 +3,7 @@ opt-out route, the crons honouring it, and paged auth user listing."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -81,19 +81,23 @@ def test_token_round_trips_and_rejects_tampering():
 def test_no_secret_means_no_link_and_no_marketing_send(monkeypatch, posted):
     monkeypatch.delenv("SESSION_SECRET_KEY")
     assert email.unsubscribe_url(UID) is None
-    monkeypatch.setattr(email, "_resolve_user_email", lambda _uid: "a@example.com")
-    assert not email.send_signup_credit_expiring_email(
-        user_id=UID, remaining_usd=5, expires_at=datetime(2026, 10, 28))
+    assert not email.send_reengagement_email(
+        user_email="a@example.com", candidate=_candidate(), base_url="https://x")
     assert posted == []
 
 
 # --- transport + footer -----------------------------------------------------
 
 
-def test_marketing_email_carries_header_footer_and_text_link(monkeypatch, posted):
-    monkeypatch.setattr(email, "_resolve_user_email", lambda _uid: "a@example.com")
-    assert email.send_signup_credit_expiring_email(
-        user_id=UID, remaining_usd=5, expires_at=datetime(2026, 10, 28))
+def _candidate():
+    return SimpleNamespace(user_id=UID, balance_usd=5, last_job_at="",
+                           suggestions=[{"slug": "mpnn", "label": "MPNN",
+                                         "blurb": "b", "url": "https://x/tools/mpnn"}])
+
+
+def test_marketing_email_carries_header_footer_and_text_link(posted):
+    assert email.send_reengagement_email(
+        user_email="a@example.com", candidate=_candidate(), base_url="https://x")
     (payload,) = posted
     link = email.unsubscribe_url(UID)
     assert payload["headers"] == {
@@ -102,19 +106,6 @@ def test_marketing_email_carries_header_footer_and_text_link(monkeypatch, posted
     }
     assert f'href="{link}"' in payload["html"]
     assert payload["text"].endswith(f"Unsubscribe: {link}")
-
-
-def test_reengagement_email_carries_header_and_footer(posted):
-    cand = SimpleNamespace(user_id=UID, balance_usd=5, last_job_at="",
-                           suggestions=[{"slug": "mpnn", "label": "MPNN",
-                                         "blurb": "b", "url": "https://x/tools/mpnn"}])
-    assert email.send_reengagement_email(user_email="a@example.com", candidate=cand,
-                                         base_url="https://x")
-    (payload,) = posted
-    link = email.unsubscribe_url(UID)
-    assert payload["headers"]["List-Unsubscribe"] == f"<{link}>"
-    assert f'href="{link}"' in payload["html"]
-    assert f"Unsubscribe: {link}" in payload["text"]
 
 
 def test_transactional_email_has_no_unsubscribe(monkeypatch, posted):
@@ -195,28 +186,6 @@ def test_reengagement_skips_opted_out(monkeypatch):
     monkeypatch.setattr("shared.credits.get_service_client", lambda: c)
     got = {x.user_id for x in reengagement.find_candidates(now=now)}
     assert got == {"in"}
-
-
-def test_signup_credit_reminder_skips_opted_out(monkeypatch):
-    from cron import signup_credit
-    from shared import wallet
-
-    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    w = {"user_id": UID, "signup_credit_expires_at": (now + timedelta(days=3)).isoformat(),
-         "signup_credit_expired_at": None, "signup_credit_reminder_sent_at": None}
-    c = _client_with([_user(UID, _OUT)])
-    monkeypatch.setattr("shared.credits.get_service_client", lambda: c)
-    monkeypatch.setattr("shared.jobs.get_service_client", lambda: c)
-    monkeypatch.setattr(signup_credit, "_due_wallets", lambda *_: [w])
-    monkeypatch.setattr(wallet, "signup_credit_status",
-                        lambda *_a, **_k: {"remaining_usd": 5, "expires_at": now})
-    claims, sends = [], []
-    monkeypatch.setattr(signup_credit, "_claim_reminder", lambda *a: claims.append(a) or True)
-    monkeypatch.setattr("shared.email.send_signup_credit_expiring_email",
-                        lambda **kw: sends.append(kw) or True)
-    summary = signup_credit.run(now=now)
-    assert summary["skipped"] == 1 and summary["reminded"] == 0
-    assert claims == [] and sends == []
 
 
 # --- paging -----------------------------------------------------------------

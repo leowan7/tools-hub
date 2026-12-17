@@ -1275,11 +1275,10 @@ def proteinmpnn_slug_redirect():
     A static rule outranks the ``/tools/<tool>`` converter rule in
     Werkzeug's map, so this is reached rather than tool_form. The query
     string is carried across because tool_form pre-fills from it; grep
-    ``request.args`` inside tool_form below for the seven parameters it
-    reads (pilot, workspace_id, target_pdb_id, clone_from, from_job,
-    handoff, resample_from). Nothing links here with those today, so
-    this costs one line and keeps a future link that does from being
-    silently truncated.
+    ``request.args`` inside tool_form below for the six parameters it
+    reads (pilot, clone_from, scale_to, from_job, handoff, resample_from). Nothing
+    links here with those today, so this costs one line and keeps a future
+    link that does from being silently truncated.
     """
     target = url_for("tools.tool_form", tool="mpnn")
     # QUERY_STRING arrives as raw bytes and decoding it strictly raises
@@ -1382,11 +1381,6 @@ def tool_form(tool: str):
         validate BoltzGen output with PXDesign, etc.
       * ``handoff=<handoff_id>`` — target PDB + chain + hotspots from
         Epitope Scout via ``public.scout_handoffs``.
-      * ``workspace_id=<ws_id>&target_pdb_id=<storage_path>`` —
-        Workspace-funded run. The detail page at
-        /workspaces/<id> emits these together so the POST gate
-        (``workspace_preflight``) can verify the run is funded by
-        an active Workspace and bill the actual Modal cost back.
     """
     adapter, err = _require_tool(tool)
     if err:
@@ -1426,7 +1420,6 @@ def tool_form(tool: str):
             error=None,
             pre_fill=pilot_pre_fill,
             pdb_source=None,
-            workspace_ctx=None,
             wallet=None,
             single_container_ceiling=None,
             authenticated=False,
@@ -1459,18 +1452,6 @@ def tool_form(tool: str):
     from shared import compute_campaigns as _cc  # noqa: PLC0415
     if tool in _cc.CAMPAIGN_ONLY_TOOLS:
         return redirect(url_for("campaigns.compute_campaign_new"))
-
-    # Workspace context (Wave-2 launch). Forwarded as hidden form
-    # inputs by templates/tools/_prefill.html::workspace_hidden_inputs
-    # so the POST handler can re-read and gate.
-    workspace_ctx: dict | None = None
-    ws_id_q = (request.args.get("workspace_id") or "").strip()
-    ws_target_q = (request.args.get("target_pdb_id") or "").strip()
-    if ws_id_q and ws_target_q:
-        workspace_ctx = {
-            "workspace_id": ws_id_q,
-            "target_pdb_id": ws_target_q,
-        }
 
     pre_fill: dict = {}
     pdb_source = None  # dict describing a reusable PDB, or None
@@ -1657,7 +1638,6 @@ def tool_form(tool: str):
         pre_fill=pre_fill,
         pdb_source=pdb_source,
         clone_missing=clone_missing,
-        workspace_ctx=workspace_ctx,
         wallet=wallet_for_form,
         single_container_ceiling=campaign_ceiling,
         authenticated=True,
@@ -2054,24 +2034,6 @@ def tool_submit(tool: str):
     if tool in _cc.CAMPAIGN_ONLY_TOOLS:
         return redirect(url_for("campaigns.compute_campaign_new"))
 
-    # Workspace context (Wave-2). The /workspaces/<id> detail page
-    # links to /tools/<slug>?workspace_id=...&target_pdb_id=... and
-    # the form template forwards both as hidden inputs (see
-    # ``workspace_hidden_inputs`` macro in
-    # ``templates/tools/_prefill.html``). When present, the
-    # workspace_preflight gate below rejects expired or
-    # cap-exhausted workspaces BEFORE we create the job row, and the
-    # IDs flow through to ``create_job`` so the completion-side
-    # ``charge_for_job`` wiring (item #6) can bill the right cap.
-    ws_id_form = (request.form.get("workspace_id") or "").strip()
-    ws_target_form = (request.form.get("target_pdb_id") or "").strip()
-    workspace_ctx: dict | None = None
-    if ws_id_form and ws_target_form:
-        workspace_ctx = {
-            "workspace_id": ws_id_form,
-            "target_pdb_id": ws_target_form,
-        }
-
     inputs, error_msg = _run_validate(adapter)
     if inputs is None:
         return render_template(
@@ -2080,7 +2042,6 @@ def tool_submit(tool: str):
             error=error_msg,
             pre_fill=dict(request.form.items()),
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
         )
 
     preset = adapter.preset_for(inputs["preset"])
@@ -2091,7 +2052,6 @@ def tool_submit(tool: str):
             error="Unknown preset.",
             pre_fill=inputs,
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
         )
 
     # D1 backstop: a count above one container's worth for a
@@ -2108,37 +2068,8 @@ def tool_submit(tool: str):
             error=f"{refusal[0]} Your wallet was not charged.",
             pre_fill=inputs,
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
             single_container_ceiling=refusal[1],
         )
-
-    # Workspace gate (when context present). Rejects expired,
-    # refunded, or cap-exhausted workspaces BEFORE the job row is
-    # written, BEFORE PDB upload, BEFORE the Modal call. Submissions
-    # without workspace context are gated by the wallet alone — the
-    # requires_wallet decorator placed a hold before this handler ran.
-    if workspace_ctx is not None:
-        from shared.workspaces import workspace_preflight  # noqa: PLC0415
-        preflight = workspace_preflight(
-            ctx.user_id, workspace_ctx["target_pdb_id"]
-        )
-        if not preflight.allow:
-            if preflight.reason == "no_workspace":
-                return redirect(url_for("wallet.workspaces_new"))
-            # cap_exceeded / expired: send the user to the workspace
-            # detail so the cap meter + upgrade CTA explain why.
-            return redirect(
-                url_for(
-                    "wallet.workspace_detail",
-                    workspace_id=workspace_ctx["workspace_id"],
-                )
-            )
-        # Sanity-check: the user's active workspace for this target
-        # may differ from the one the form claims (e.g. if they
-        # bought a second workspace mid-session). Trust the form ID
-        # for charge attribution; preflight already confirmed an
-        # active workspace exists for this user+target.
-        workspace_ctx["workspace_id"] = preflight.workspace.id
 
     needs_pdb = _needs_pdb(adapter, preset, inputs)
     uploaded = request.files.get("target_pdb")
@@ -2157,7 +2088,6 @@ def tool_submit(tool: str):
             error="Upload a target PDB file.",
             pre_fill=inputs,
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
         )
 
     # Resolve a ``target:`` reuse token HERE, before create_job. Two reasons:
@@ -2199,7 +2129,6 @@ def tool_submit(tool: str):
                 ),
                 pre_fill=inputs,
                 pdb_source=None,
-                workspace_ctx=workspace_ctx,
             )
         # An attached file OVERRIDES the token — that is the documented
         # behaviour for every reuse token (templates/tools/_prefill.html says
@@ -2235,7 +2164,6 @@ def tool_submit(tool: str):
                 error=inspection.error,
                 pre_fill=inputs,
                 pdb_source=None,
-                workspace_ctx=workspace_ctx,
             )
         target_chain = (inputs.get("target_chain") or "").strip()
         if target_chain:
@@ -2244,7 +2172,6 @@ def tool_submit(tool: str):
                 return render_template(
                     adapter.form_template, adapter=adapter,
                     error=chain_err, pre_fill=inputs, pdb_source=None,
-                    workspace_ctx=workspace_ctx,
                 )
             hotspots = inputs.get("hotspot_residues") or []
             # boltz2 hotspots are 1-indexed SEQUENCE positions, not
@@ -2263,7 +2190,6 @@ def tool_submit(tool: str):
                             inspection, target_chain, out_of_range,
                         ),
                         pre_fill=inputs, pdb_source=None,
-                        workspace_ctx=workspace_ctx,
                     )
 
         # ---- CIF -> PDB conversion (fleet-wide fix for
@@ -2285,7 +2211,6 @@ def tool_submit(tool: str):
                 return render_template(
                     adapter.form_template, adapter=adapter,
                     error=str(exc), pre_fill=inputs, pdb_source=None,
-                    workspace_ctx=workspace_ctx,
                 )
             converted_filename = (
                 uploaded.filename.rsplit(".", 1)[0] + ".pdb"
@@ -2330,7 +2255,6 @@ def tool_submit(tool: str):
                 ),
                 pre_fill=inputs,
                 pdb_source=None,
-                workspace_ctx=workspace_ctx,
             )
         pdb_bytes = af_bytes
         converted_filename = f"AF-{af_accession_for_reuse}.pdb"
@@ -2427,7 +2351,6 @@ def tool_submit(tool: str):
                     error=plain,
                     pre_fill=inputs,
                     pdb_source=None,
-                    workspace_ctx=workspace_ctx,
                 )
             return render_template(
                 adapter.form_template,
@@ -2438,7 +2361,6 @@ def tool_submit(tool: str):
                 ),
                 pre_fill=inputs,
                 pdb_source=None,
-                workspace_ctx=workspace_ctx,
             )
         # Verdict is OK — stash the JSON shape on inputs._preflight so
         # the /jobs/<id> page can replay the same panel ("we cleaned X,
@@ -2497,11 +2419,7 @@ def tool_submit(tool: str):
 
     # Create the tool_jobs row so we have job_id + job_token for the
     # Modal payload and a persistent handle even if Modal submit
-    # raises. Workspace IDs (when present) are stashed in inputs._workspace
-    # so the completion-side ``charge_for_job`` (item #6) bills the
-    # right cap.
-    ws_target = workspace_ctx["target_pdb_id"] if workspace_ctx else None
-    ws_id = workspace_ctx["workspace_id"] if workspace_ctx else None
+    # raises.
     # Stash the wallet hold id (from the requires_wallet decorator)
     # on the job's inputs so the settle path in shared.jobs can
     # close it out on completion. None when the estimate was zero
@@ -2530,8 +2448,6 @@ def tool_submit(tool: str):
         tool=adapter.slug,
         preset=preset.slug,
         inputs=inputs,
-        target_pdb_id=ws_target,
-        workspace_id=ws_id,
         campaign_label=form_campaign_label or None,
         target_id=(reuse_target.id if reuse_target is not None else None),
     )
@@ -2557,7 +2473,6 @@ def tool_submit(tool: str):
             ),
             pre_fill=inputs,
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
         )
 
     # create_job succeeded and the hold_tx_id is now stashed on
@@ -2738,7 +2653,6 @@ def tool_submit(tool: str):
                 error=f"Upload failed: {exc}",
                 pre_fill=inputs,
                 pdb_source=None,
-                workspace_ctx=workspace_ctx,
             )
 
     # ---- Reuse-token inspection + hard-gate (gap 2) ----
@@ -2808,7 +2722,6 @@ def tool_submit(tool: str):
                     error=reuse_err,
                     pre_fill=inputs,
                     pdb_source=None,
-                    workspace_ctx=workspace_ctx,
                 )
 
     job_spec = adapter.build_payload(inputs, presigned_url)
@@ -2870,7 +2783,6 @@ def tool_submit(tool: str):
             ),
             pre_fill=inputs,
             pdb_source=None,
-            workspace_ctx=workspace_ctx,
         )
 
     set_modal_call(job.id, submit_result["function_call_id"])

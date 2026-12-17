@@ -1,27 +1,16 @@
-"""Internal margin-accounting ledger for the Ranomics tools hub.
+"""Service-role Supabase client and session user resolution.
 
-This module used to be the customer-facing credits middleware. After
-the wallet pivot, the USD wallet (``shared.wallet``) is the sole money
-path: every GPU job places a wallet hold and the wallet settles it on
-completion. The credits ledger no longer gates anything user-visible.
+This module used to be the customer-facing credits middleware. The USD
+wallet (``shared.wallet``) is the money path now, and nothing here
+writes the ``credits_ledger`` table.
 
-What remains here is the **internal accounting ledger** consumed by
-``shared.workspaces``: workspace activations write a ``grant`` row sized
-to the Modal compute cap purchased, and per-job workspace charges write
-a ``spend`` row, so the ledger continues to reflect total compute
-purchased vs. consumed for margin reporting. Customers do not see any
-of this — the wallet is what they top up and spend against.
-
-Public surface still in use
----------------------------
-* ``get_service_client`` — service-role Supabase client. Shared with
-  ``shared.email``, ``shared.jobs``, ``shared.workspaces`` for any
-  ledger / table read that needs to bypass RLS.
+Public surface
+--------------
+* ``get_service_client`` — service-role Supabase client, for table
+  reads that need to bypass RLS.
 * ``UserContext`` + ``load_user_context`` — session-bound user resolution
   (id, email, tier). The customer-facing balance now lives in the wallet
   and is read separately.
-* ``record_grant`` / ``record_spend`` — workspace internal-margin writes.
-* ``recent_ledger`` — admin user-detail view.
 * ``get_tier`` — tier-label read used by admin views and
   ``load_user_context``.
 """
@@ -197,133 +186,3 @@ def load_user_context() -> Optional[UserContext]:
         email=email,
         tier=get_tier(user_id),
     )
-
-
-# ---------------------------------------------------------------------------
-# Internal margin-accounting ledger writers (used by shared.workspaces)
-# ---------------------------------------------------------------------------
-
-
-def record_spend(
-    user_id: str,
-    amount: int,
-    *,
-    tool: str,
-    reason: str,
-    job_id: Optional[str] = None,
-    metadata: Optional[dict] = None,
-) -> bool:
-    """Record a ``spend`` entry on the internal credits_ledger.
-
-    ``amount`` is the positive credit count; stored as ``-amount`` to match
-    the ``kind='spend' AND delta<0`` CHECK constraint. Used by
-    ``shared.workspaces`` to track per-job compute consumed against a
-    workspace's purchased Modal cap, for margin reporting.
-    """
-    if amount <= 0:
-        raise ValueError("Spend amount must be positive.")
-    client = get_service_client()
-    if client is None:
-        logger.error("Cannot record spend: Supabase service client missing.")
-        return False
-    row = {
-        "user_id": user_id,
-        "kind": "spend",
-        "delta": -amount,
-        "reason": reason,
-        "tool": tool,
-        "job_id": job_id,
-        "metadata": metadata or {},
-    }
-    try:
-        client.table("credits_ledger").insert(row).execute()
-        _metric_credits_spent(tool, amount)
-        return True
-    except Exception:
-        logger.error(
-            "Failed to record spend for user %s", user_id, exc_info=True
-        )
-        return False
-
-
-def record_grant(
-    user_id: str,
-    amount: int,
-    *,
-    reason: str,
-    stripe_event_id: Optional[str] = None,
-    metadata: Optional[dict] = None,
-) -> bool:
-    """Record a ``grant`` entry on the internal credits_ledger.
-
-    Used by ``shared.workspaces`` on workspace activation to log the
-    Modal compute cap purchased (1 credit per USD), for margin reporting.
-    """
-    if amount <= 0:
-        raise ValueError("Grant amount must be positive.")
-    client = get_service_client()
-    if client is None:
-        return False
-    row = {
-        "user_id": user_id,
-        "kind": "grant",
-        "delta": amount,
-        "reason": reason,
-        "stripe_event_id": stripe_event_id,
-        "metadata": metadata or {},
-    }
-    try:
-        client.table("credits_ledger").insert(row).execute()
-        _metric_credits_granted(get_tier(user_id), reason, amount)
-        return True
-    except Exception:
-        logger.error(
-            "Failed to record grant for user %s", user_id, exc_info=True
-        )
-        return False
-
-
-def recent_ledger(user_id: str, limit: int = 20) -> list[dict]:
-    """Return the most recent ledger entries for a user. Admin view only."""
-    client = get_service_client()
-    if client is None:
-        return []
-    try:
-        response = (
-            client.table("credits_ledger")
-            .select("created_at,kind,delta,reason,tool,job_id")
-            .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
-        return list(getattr(response, "data", None) or [])
-    except Exception:
-        logger.warning(
-            "Could not load recent ledger for user %s",
-            user_id,
-            exc_info=True,
-        )
-        return []
-
-
-# ---------------------------------------------------------------------------
-# Metrics helpers — lazy-imported to avoid a shared.metrics → shared.credits
-# circular import at module load. Safe to call from any ledger writer.
-# ---------------------------------------------------------------------------
-
-
-def _metric_credits_spent(tool: str, amount: int) -> None:
-    try:
-        from shared.metrics import observe_credits_spent  # noqa: PLC0415
-        observe_credits_spent(tool, amount)
-    except Exception:  # pragma: no cover — metrics must never break a write
-        pass
-
-
-def _metric_credits_granted(tier: str, event: str, amount: int) -> None:
-    try:
-        from shared.metrics import observe_credits_granted  # noqa: PLC0415
-        observe_credits_granted(tier, event, amount)
-    except Exception:  # pragma: no cover
-        pass

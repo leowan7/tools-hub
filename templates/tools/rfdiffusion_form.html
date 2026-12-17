@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "components/about_panel.html" import about_panel %}
-{% from "tools/_prefill.html" import pre_value, pre_checked, pdb_source_banner, prefill_script, workspace_hidden_inputs %}
+{% from "tools/_prefill.html" import pre_value, pre_checked, pdb_source_banner, prefill_script %}
 {% from "wallet/_partials.html" import wallet_estimate_panel, wallet_topup_gate, wallet_partials_script %}
 {% from "components/field_group.html" import field_campaign %}
 {% from "components/preflight_panel.html" import preflight_panel, preflight_styles %}
@@ -172,7 +172,6 @@
       <div class="panel-body">
         <form method="POST" action="{{ url_for('tools.tool_submit', tool=adapter.slug) }}" enctype="multipart/form-data" data-tool-slug="{{ adapter.slug }}">
           {{ csrf_input() }}
-          {{ workspace_hidden_inputs(workspace_ctx) }}
           <input type="hidden" name="preset" value="pilot">
 
           <div id="pilot-fields">

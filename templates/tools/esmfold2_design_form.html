@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "tools/_prefill.html" import pre_value, pre_checked, prefill_script, workspace_hidden_inputs %}
+{% from "tools/_prefill.html" import pre_value, pre_checked, prefill_script %}
 {% from "components/about_panel.html" import about_panel %}
 {% from "wallet/_partials.html" import wallet_estimate_panel, wallet_topup_gate, wallet_partials_script %}
 {% from "components/field_group.html" import field_campaign %}
@@ -103,7 +103,6 @@
       <div class="panel-body">
         <form method="POST" action="{{ url_for('tools.tool_submit', tool=adapter.slug) }}" enctype="multipart/form-data" data-tool-slug="{{ adapter.slug }}">
           {{ csrf_input() }}
-          {{ workspace_hidden_inputs(workspace_ctx) }}
 
           {# ----- Preset (binder mode) ----- #}
           <label class="label" style="display:block; margin-bottom: 0.4rem;">Binder mode</label>
