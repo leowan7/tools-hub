@@ -305,12 +305,12 @@ def scenario_signup_expiry() -> None:
     SVC.table("user_wallets").update({"signup_credit_expires_at": "2000-01-01T00:00:00Z"}).eq("user_id", uid).execute()
     anchor = wallet.open_live_run(uid, "esmfold")
     debit(anchor, uid, "1.00")
-    check("Python expiry sees the live run as open", wallet.expire_signup_credit(uid) == "hold_open")
     last = ledger(uid)[-1]["id"]
     out = SVC.rpc("expire_signup_credit", {"p_user_id": uid, "p_amount_usd": "1", "p_seen_last_tx_id": last}).execute().data
     check("SQL expiry returns hold_open while the run has only debits", out == "hold_open", out)
     settle(anchor, "1.00")
-    check("after settle the expiry runs", wallet.expire_signup_credit(uid) == "expired")
+    out = SVC.rpc("expire_signup_credit", {"p_user_id": uid, "p_amount_usd": "4", "p_seen_last_tx_id": ledger(uid)[-1]["id"]}).execute().data
+    check("after settle the SQL expiry runs", out == "expired", out)
     rows = ledger(uid)
     expiry = [D(str(r["amount_usd"])) for r in rows if r["kind"] == "signup_credit_expiry"]
     check("it expires the 4.00 the run did not spend", expiry == [D("-4")] and balance(uid) == 0, expiry)

@@ -728,7 +728,6 @@ def _meter(store, elapsed, *, wallet=None, debit=None, cancel=None, candidates=(
     modal.cancel.side_effect = cancel or (lambda _fc: {"ok": True, "error": None})
     rec = MagicMock(side_effect=reconstruct_exc, return_value=list(candidates))
     with patch.object(jobs_mod, "get_service_client", store.client), \
-         patch.object(jobs_mod, "_charge_workspace_for_completed_job"), \
          patch.object(jobs_mod, "_send_completion_email") as email, \
          patch("shared.job_recovery.reconstruct", rec), \
          patch("shared.wallet.debit_live_run", debit or wallet.debit), \
@@ -1161,7 +1160,7 @@ def test_campaign_cancel_mid_chunk_bills_the_metered_seconds_and_keeps_designs()
     store = _Jobs(_child_row(gpu_seconds_used=240))
     modal = MagicMock()
     modal.cancel.return_value = {"ok": True, "error": None}
-    with patch.object(jobs_mod, "get_service_client", store.client),          patch.object(jobs_mod, "_charge_workspace_for_completed_job"),          patch.object(jobs_mod, "_drive_campaign_after_terminal"),          patch("shared.job_recovery.reconstruct", return_value=list(DESIGNS)),          patch("shared.wallet.settle_live_run") as settle,          patch("shared.wallet.settle_hold") as settle_hold,          patch("shared.wallet.release_hold") as release:
+    with patch.object(jobs_mod, "get_service_client", store.client),          patch.object(jobs_mod, "_drive_campaign_after_terminal"),          patch("shared.job_recovery.reconstruct", return_value=list(DESIGNS)),          patch("shared.wallet.settle_live_run") as settle,          patch("shared.wallet.settle_hold") as settle_hold,          patch("shared.wallet.release_hold") as release:
         job, err = jobs_mod.cancel_job("job-1", user_id="u-1", modal_client=modal,
                                        leave_running_if_cancel_fails=False,
                                        now=NOW + timedelta(seconds=240))
@@ -1179,7 +1178,7 @@ def test_campaign_cancel_mid_chunk_bills_the_metered_seconds_and_keeps_designs()
 def _cancel(store, seconds):
     modal = MagicMock()
     modal.cancel.return_value = {"ok": True, "error": None}
-    with patch.object(jobs_mod, "get_service_client", store.client),          patch.object(jobs_mod, "_charge_workspace_for_completed_job"),          patch("shared.job_recovery.reconstruct", return_value=[]),          patch("shared.wallet.settle_live_run") as settle:
+    with patch.object(jobs_mod, "get_service_client", store.client),          patch("shared.job_recovery.reconstruct", return_value=[]),          patch("shared.wallet.settle_live_run") as settle:
         _job, err = jobs_mod.cancel_job("job-1", user_id="u-1", modal_client=modal,
                                         now=NOW + timedelta(seconds=seconds))
     assert err is None

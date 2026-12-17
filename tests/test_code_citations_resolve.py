@@ -512,16 +512,44 @@ def _rot_message(citing: str, line: int, path: str, symbol: str) -> str | None:
     )
 
 
+# The Workspace cap charge was removed from shared/jobs.py in a pull request
+# that may not touch ``tools/**`` (an edit there redeploys the GPU apps). Six
+# comments under ``tools/`` still cite it. Delete this set, and fix those
+# comments, in the next pull request that redeploys the GPU apps anyway.
+# test_the_retired_citation_exemption_is_still_needed fails once they are gone.
+_RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS = frozenset(
+    {("shared/jobs.py", "_charge_workspace_for_completed_job")}
+)
+
+
+def _is_retired_tools_citation(citing: str, path: str, symbol: str) -> bool:
+    return (
+        citing.startswith("tools/")
+        and (path, symbol) in _RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS
+    )
+
+
 def test_every_code_citation_resolves_to_a_real_symbol():
     """The guard. One message listing every rotted citation, not the first."""
     rotted = []
     for citing, line, path, symbol in _CITATIONS:
         if path in _OUTSIDE_THIS_REPO:
             continue
+        if _is_retired_tools_citation(citing, path, symbol):
+            continue
         message = _rot_message(citing, line, path, symbol)
         if message:
             rotted.append(message)
     assert not rotted, "\n".join(["rotted code citations:", *rotted])
+
+
+def test_the_retired_citation_exemption_is_still_needed():
+    exempted = {
+        (path, symbol)
+        for citing, _line, path, symbol in _CITATIONS
+        if _is_retired_tools_citation(citing, path, symbol)
+    }
+    assert exempted == _RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS
 
 
 def test_the_scan_still_reaches_the_citations():

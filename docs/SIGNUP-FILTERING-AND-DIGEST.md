@@ -73,40 +73,27 @@ In the Railway project dashboard:
    `STAFF_NOTIFY_EMAIL`. Use Railway's "Shared Variables" if you have
    it enabled.
 
-### 3b. Signup-credit expiry and balance reminders
+### 3b. Balance reminders
 
-Two more services, set up the same way as `tools-hub-digest` (same
+One more service, set up the same way as `tools-hub-digest` (same
 source and env vars):
 
 | Service name                | Start command              | Cron schedule |
 |-----------------------------|----------------------------|---------------|
-| `tools-hub-credit-expire`   | `flask credit:expire`      | `0 15 * * *`  |
 | `tools-hub-reengagement`    | `flask reengagement:send`  | `0 17 * * *`  |
 
-- `credit:expire` (`cron/signup_credit.py`) sends the one-time "your
-  free credit expires on <date>" email 5 days before expiry, and on
-  the expiry date removes whatever is left of the signup credit with a
-  `signup_credit_expiry` ledger row. Money the user added is never
-  removed. Wallets with a job still holding funds are skipped and
-  retried on the next run. An address Resend refuses is counted under
-  `invalid_recipients`, not as an error, and is not emailed again, unless
-  two or more reminders were refused and none sent: that is one error and
-  those addresses are retried. Prints
-  `credit:expire reminded=N expired=N skipped=N invalid_recipients=N errors=N`.
 - `reengagement:send` (`cron/reengagement.py`) emails users with a
   balance who have not run anything for 14 days, at most once per 30
   days.
-- Migration `0043_signup_credit_expiry.sql` must be applied before the
-  deploy that ships `credit:expire`. Accounts that exist when it is
-  applied get 30 days from that moment.
+The `tools-hub-credit-expire` service (`flask credit:expire`) was retired
+with the signup credit. The command no longer exists, so delete that
+Railway service.
 
-`credit:expire` can be run twice, even at the same time, without a
-second debit or a second reminder (`tests/test_signup_credit_expiry.py`).
-`reengagement:send` skips anyone emailed in the last 30 days. Run one
+`reengagement:send` skips anyone emailed in the last 30 days. Run it
 by hand with:
 
 ```bash
-venv\Scripts\python -m flask --app app credit:expire
+venv\Scripts\python -m flask --app app reengagement:send
 ```
 
 If your Railway plan doesn't include cron, alternatives:

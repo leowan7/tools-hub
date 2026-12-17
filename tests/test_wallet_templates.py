@@ -143,24 +143,7 @@ class TestWalletOverviewTemplate:
             )
         assert "Wallet frozen" in html
 
-    def test_overview_shows_unspent_signup_credit_and_expiry(self, app):
-        with app.test_request_context("/account/wallet"):
-            html = render_template(
-                "wallet/overview.html",
-                wallet=_wallet_fixture(),
-                recent_transactions=[],
-                user_email="u@example.com",
-                signup_credit_status={
-                    "remaining_usd": Decimal("12.3456"),
-                    "grant_usd": Decimal("15"),
-                    "expires_at": datetime(2026, 10, 28, 9, 0, tzinfo=timezone.utc),
-                },
-            )
-        assert "$12.34" in html
-        assert "of $15.00 unspent" in html
-        assert "expires October 28, 2026" in html
-
-    def test_overview_without_signup_credit_status(self, app):
+    def test_overview_shows_no_signup_credit_line(self, app):
         with app.test_request_context("/account/wallet"):
             html = render_template(
                 "wallet/overview.html",
@@ -876,3 +859,44 @@ class TestPricingTemplate:
         assert "Your wallet is your budget" in html
         from shared.wallet import MIN_TOPUP_USD
         assert f"Start with as little as ${MIN_TOPUP_USD:.0f}" in html
+
+
+# ---------------------------------------------------------------------------
+# Signup credit: the grant and its expiry are retired, old rows still render
+# ---------------------------------------------------------------------------
+
+
+def test_old_signup_credit_rows_keep_their_labels(app):
+    with app.test_request_context("/account/wallet/transactions"):
+        html = render_template(
+            "wallet/transactions.html",
+            wallet=_wallet_fixture(),
+            transactions=[
+                _transaction_fixture("signup_credit", 5.00, 5.00),
+                _transaction_fixture("signup_credit_expiry", -4.00, 1.00),
+            ],
+            filter_kind=None,
+            page=1,
+            page_size=50,
+            has_next=False,
+            has_prev=False,
+            total_count=2,
+        )
+    assert html.count('wallet-tx-kind-signup_credit">signup credit</span>') == 2
+    assert html.count(
+        'wallet-tx-kind-signup_credit_expiry">signup credit expiry</span>'
+    ) == 2
+    assert '<option value="signup_credit_expiry"' in html
+    assert "usable for 30 days" in html
+
+
+def test_the_expiry_code_is_gone(app):
+    import importlib.util
+
+    from shared import email, wallet
+
+    assert importlib.util.find_spec("cron.signup_credit") is None
+    assert "credit:expire" not in app.cli.commands
+    for name in ("unspent_signup_credit", "signup_credit_status", "expire_signup_credit"):
+        assert not hasattr(wallet, name)
+    assert not hasattr(email, "send_signup_credit_expiring_email")

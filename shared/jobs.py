@@ -1411,8 +1411,6 @@ def create_job(
     tool: str,
     preset: str,
     inputs: dict,
-    target_pdb_id: Optional[str] = None,
-    workspace_id: Optional[str] = None,
     campaign_label: Optional[str] = None,
     campaign_id: Optional[str] = None,
     chunk_index: Optional[int] = None,
@@ -1420,13 +1418,6 @@ def create_job(
     target_id: Optional[str] = None,
 ) -> Optional[ToolJob]:
     """Insert a new tool_jobs row in pending status. Returns None on failure.
-
-    ``target_pdb_id`` and ``workspace_id`` are optional Workspace-binding
-    hints. When set, they are stashed in ``inputs._workspace`` so the
-    completion path (``complete_job`` -> ``_charge_workspace_for_completed_job``)
-    can deduct the actual Modal cost from the right Workspace cap. Stored
-    inside the jsonb column rather than as dedicated columns to avoid a
-    schema migration — same pattern as ``inputs._progress`` from heartbeats.
 
     ``campaign_label`` is the C4 free-form user-typed string that groups
     related submissions on /jobs (e.g. "HER2-binder-v3"). NULL when the
@@ -1444,15 +1435,6 @@ def create_job(
     if client is None:
         logger.error("Cannot create job: Supabase service client unavailable.")
         return None
-    if target_pdb_id or workspace_id:
-        # Copy so we don't mutate the caller's dict.
-        inputs = dict(inputs)
-        ws_ctx = dict(inputs.get("_workspace") or {})
-        if target_pdb_id:
-            ws_ctx["target_pdb_id"] = target_pdb_id
-        if workspace_id:
-            ws_ctx["workspace_id"] = workspace_id
-        inputs["_workspace"] = ws_ctx
     # Normalize campaign_label: trim whitespace, cap length, drop empties.
     label: Optional[str] = None
     if isinstance(campaign_label, str):
@@ -2438,8 +2420,7 @@ def complete_job(
     gpu_seconds_used: Optional[int] = None,
 ) -> Optional["ToolJob"]:
     """Move a job to its terminal state and run the post-completion side
-    effects: the workspace cap charge, the wallet hold settle, and the
-    job-complete email.
+    effects: the wallet hold settle and the job-complete email.
 
     Idempotent — calling this on a job that's already terminal is a
     no-op (returns the existing row). Webhook + AJAX-poll callers can
@@ -2512,7 +2493,6 @@ def complete_job(
         )
         return fresh
 
-    _charge_workspace_for_completed_job(fresh)
     if fresh.status == "timeout":
         # Keep what the run streamed BEFORE the settle, for the reason
         # ``timeout_stuck_job`` gives at its own call: the keep picks the
@@ -2635,118 +2615,6 @@ def _drive_campaign_after_terminal(job: "ToolJob") -> None:
     except Exception:
         logger.warning(
             "campaign drive hook raised for job %s", job.id, exc_info=True
-        )
-
-
-def _charge_workspace_for_completed_job(job: "ToolJob") -> None:
-    """Deduct actual Modal compute cost from the active Workspace.
-
-    Runs after a job reaches a terminal state with measured GPU time.
-    Workspace context (``target_pdb_id``, optional ``gpu_sku``) is read
-    from ``inputs._workspace`` — stashed at submission time by
-    ``create_job``. Legacy/orphan jobs without that context are skipped;
-    the wallet hold settle in ``_settle_wallet_hold_for_completed_job``
-    runs independently for both cases.
-
-    On crossing the 80% cap warning threshold, dispatches the
-    ``send_workspace_cap_warning`` email best-effort. Email and charge
-    are wrapped in try/except so a flaky transactional-email provider
-    never aborts terminal-state finalisation.
-    """
-    if job.status not in ("succeeded", "failed"):
-        return
-    # Leo 2026-11-10: a refunded run never counts toward the Workspace cap.
-    # Same classes _settle_wallet_hold_for_completed_job releases in full
-    # (tests/test_workspace_completion.py::TestChargeGating::test_skipped_when_failure_class_refunded).
-    if job.failure_class in _REFUNDED_FAILURE_CLASSES:
-        return
-    if not job.gpu_seconds_used or job.gpu_seconds_used <= 0:
-        return
-
-    ws_ctx = (job.inputs or {}).get("_workspace") or {}
-    if not isinstance(ws_ctx, dict):
-        return
-    target_pdb_id = ws_ctx.get("target_pdb_id")
-    if not target_pdb_id:
-        return  # Pre-Workspace job — never went through workspace_preflight.
-
-    # Resolve GPU SKU: prefer the pipeline's own report (in the result
-    # payload), then the value stashed at submission time, else None
-    # (charge_for_job falls back to a conservative DEFAULT_USD_PER_SECOND).
-    gpu_sku: Optional[str] = None
-    if isinstance(job.result, dict):
-        candidate = job.result.get("gpu_sku")
-        if isinstance(candidate, str) and candidate:
-            gpu_sku = candidate
-    if not gpu_sku:
-        candidate = ws_ctx.get("gpu_sku")
-        if isinstance(candidate, str) and candidate:
-            gpu_sku = candidate
-    # Both sources above are always None in production (no wrapper returns a
-    # SKU, nothing stamps one into _workspace), so charge_for_job priced every
-    # tool at DEFAULT_USD_PER_SECOND -- the same dead lookup the wallet settle
-    # path had. The workspace cap over-delivered H100 compute 2.35x and
-    # under-delivered on A10G/A100-40GB. Same fallback, same reason.
-    from shared.wallet_estimates import gpu_class_for_job  # noqa: PLC0415
-
-    gpu_sku = gpu_class_for_job(job.tool, gpu_sku)
-
-    try:
-        from shared.workspaces import (  # noqa: PLC0415
-            charge_for_job,
-            crossed_warn_threshold,
-            get_active_workspace,
-        )
-    except Exception:
-        logger.warning(
-            "Workspace charge skipped for job %s: workspaces module import failed.",
-            job.id, exc_info=True,
-        )
-        return
-
-    # Snapshot the before-state so we can detect a 80% threshold crossing
-    # without changing charge_for_job's signature (locked by tests).
-    ws_before = get_active_workspace(job.user_id, target_pdb_id)
-    if ws_before is None:
-        # Workspace expired / refunded / never existed for this target.
-        # charge_for_job would no-op too — short-circuit.
-        return
-
-    try:
-        ws_after = charge_for_job(
-            job.user_id,
-            target_pdb_id,
-            gpu_seconds=job.gpu_seconds_used,
-            gpu_sku=gpu_sku,
-            tool=job.tool,
-            job_id=job.id,
-        )
-    except Exception:
-        logger.warning(
-            "charge_for_job raised for job %s; spend not recorded.",
-            job.id, exc_info=True,
-        )
-        return
-    if ws_after is None:
-        return
-
-    if not crossed_warn_threshold(
-        ws_before.modal_spent_usd,
-        ws_after.modal_spent_usd,
-        ws_after.modal_cap_usd,
-    ):
-        return
-
-    user_email = _resolve_email_for_user(job.user_id)
-    if not user_email:
-        return
-    try:
-        from shared.email import send_workspace_cap_warning  # noqa: PLC0415
-        send_workspace_cap_warning(user_email=user_email, workspace=ws_after)
-    except Exception:
-        logger.warning(
-            "Workspace cap-warning email failed for ws=%s job=%s",
-            ws_after.id, job.id, exc_info=True,
         )
 
 

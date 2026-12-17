@@ -65,9 +65,8 @@ def apply_min_charge(usd: Decimal) -> Decimal:
     """Raise a positive amount to ``MIN_CHARGE_USD``; leave 0 at 0."""
     return max(usd, MIN_CHARGE_USD) if usd > 0 else usd
 
-# Modal GPU rate card (USD per second). Copied verbatim from
-# :mod:`shared.workspaces` so this module does not depend on the legacy
-# Workspace code. See the comment in :data:`shared.wallet.GPU_USD_PER_SECOND`.
+# Modal GPU rate card (USD per second). See the comment in
+# :data:`shared.wallet.GPU_USD_PER_SECOND`.
 GPU_USD_PER_SECOND: Mapping[str, float] = {
     "A10G":      0.000208,
     "A100-40GB": 0.000714,

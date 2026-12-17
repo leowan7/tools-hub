@@ -33,7 +33,6 @@ from shared.wallet import (
     SELF_SERVE_CEILING_USD,
     _round_up_topup_amount,
     get_or_create_wallet,
-    signup_credit_status,
 )
 from shared.wallet_estimates import (
     compute_hard_cap,
@@ -352,8 +351,7 @@ def billing_checkout():
 # Retired Workspace sales routes. The per-target Workspace SKU
 # product ($499/$2,499) was retired with the USD-wallet pivot; the
 # wallet is the sole money path. These routes are kept as redirects
-# so legacy/bookmarked links do not 404. The workspace *compute*
-# lifecycle (shared/workspaces.py) is unaffected.
+# so legacy/bookmarked links do not 404.
 # ------------------------------------------------------------------
 
 @wallet_bp.route("/workspaces", methods=["GET"])
@@ -897,7 +895,6 @@ def wallet_overview():
         wallet=wallet,
         recent_transactions=recent_transactions,
         user_email=session.get("user_email", ""),
-        signup_credit_status=signup_credit_status(ctx.user_id, wallet=wallet),
     )
 
 @wallet_bp.route("/account/wallet/topup", methods=["GET"])

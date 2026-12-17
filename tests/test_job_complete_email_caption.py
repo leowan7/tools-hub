@@ -461,7 +461,6 @@ def test_the_stuck_job_sweeper_mails_the_caveat_for_a_recovered_result():
             patch("shared.job_recovery.recover_stuck_job_result",
                   return_value=recovered), \
             patch("shared.jobs.mark_succeeded", return_value=True), \
-            patch("shared.jobs._charge_workspace_for_completed_job"), \
             patch("shared.jobs._settle_wallet_hold_for_completed_job"), \
             patch("shared.jobs.resolve_user_email_and_meta",
                   return_value=("u@example.com", {})):

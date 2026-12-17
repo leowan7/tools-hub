@@ -1260,97 +1260,6 @@ def send_campaign_status_email(*, campaign, user_email: str, prev_status: str) -
         logger.warning("send_campaign_status_email failed", exc_info=True)
 
 
-def send_workspace_cap_warning(
-    *,
-    user_email: str,
-    workspace,
-) -> bool:
-    """Notify a customer that their Workspace has crossed 80% of cap.
-
-    Triggered when ``shared.workspaces.charge_for_job`` reports a
-    crossed warning threshold. Pre-emptive: warns before the hard 100%
-    block so the user can wrap up in-flight design. Legacy Workspace
-    holders only (the Workspace product is retired); the forward path is
-    now a self-serve campaign funded from the wallet, not an XL upsell.
-
-    Best-effort: returns False on missing config or send failure.
-    """
-    api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    base_url = os.environ.get("PUBLIC_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
-    from_addr = os.environ.get("EMAIL_FROM", DEFAULT_FROM)
-
-    workspace_url = f"{base_url}/workspaces/{workspace.id}"
-    target_label = workspace.target_label or workspace.target_pdb_id
-    pct_used = workspace.pct_used
-    remaining_usd = workspace.remaining_usd
-    cap_usd = workspace.modal_cap_usd
-
-    subject = f"Your Workspace is at {pct_used:.0f}% — {target_label}"
-
-    sku_label = (
-        "Target Workspace XL"
-        if workspace.sku == "workspace_xl"
-        else "Target Workspace"
-    )
-    campaigns_url = f"{base_url}/campaigns/new"
-    wallet_cta = f"""
-      <p style="margin:18px 0 0 0; font-size:14px;">
-        Want to keep designing beyond this target? Run any tool self-serve,
-        funded from your wallet, with unlimited design count. A large ask
-        becomes a full-size run on any target.
-      </p>
-      <p style="margin:10px 0 0 0;">
-        <a href="{campaigns_url}" style="color:#2B9E7E;">Start a full-size run →</a>
-      </p>
-    """
-
-    html_body = f"""
-    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-                color:#1a1a1a;max-width:560px;margin:0 auto;padding:24px;">
-      <h2 style="margin-top:0;">Workspace at {pct_used:.0f}%</h2>
-      <p>Your <strong>{sku_label}</strong> for <strong>{target_label}</strong>
-         has used {pct_used:.0f}% of its compute budget. About
-         <strong>${remaining_usd:.2f}</strong> of Modal compute remains
-         (cap ${cap_usd:.2f}).</p>
-      <p>Designs will stop dispatching once the cap is reached — but you
-         can keep using anything already finished, and the Workspace stays
-         readable until it expires.</p>
-      <p style="margin:18px 0;">
-        <a href="{workspace_url}"
-           style="display:inline-block;padding:12px 22px;background:#2B9E7E;
-                  color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">
-          Open Workspace
-        </a>
-      </p>
-      {wallet_cta}
-      <hr style="border:none;border-top:1px solid #e5e5e5;margin:24px 0;">
-      <p style="font-size:12px;color:#999;">
-        Ranomics Tools — <a href="https://tools.ranomics.com" style="color:#999;">
-        tools.ranomics.com</a>
-      </p>
-    </div>
-    """.strip()
-
-    text_body = (
-        f"Your {sku_label} for {target_label} is at {pct_used:.0f}% of "
-        f"compute budget (${remaining_usd:.2f} remaining of ${cap_usd:.2f}).\n\n"
-        f"Open the Workspace: {workspace_url}\n\n"
-        f"Keep designing self-serve, funded from your wallet. "
-        f"Start a full-size run: {base_url}/campaigns/new\n\n"
-        "Ranomics Tools — tools.ranomics.com"
-    )
-
-    return _send_simple(
-        api_key=api_key,
-        from_addr=from_addr,
-        to_email=user_email,
-        subject=subject,
-        html_body=html_body,
-        text_body=text_body,
-        log_tag=f"workspace_warn ws={workspace.id}",
-    )
-
-
 def send_daily_digest(
     *,
     to_email: str,
@@ -1497,7 +1406,7 @@ def _send_simple(
     text_body: str,
     log_tag: str,
 ) -> bool:
-    """Shared Resend POST helper for workspace emails."""
+    """Resend POST helper for the daily digest."""
     if not api_key:
         logger.info("EMAIL (no RESEND_API_KEY): %s to=%s subject=%r",
                     log_tag, to_email, subject)
@@ -1713,9 +1622,7 @@ def _result_summary(job, *, tone: str) -> str:  # noqa: ANN001
         # Failed jobs that consumed no GPU time, or whose failure class is
         # refunded, get their wallet hold released
         # (shared/jobs.py::_settle_wallet_hold_for_completed_job), billing the
-        # user nothing. A refunded run can still carry GPU seconds; they
-        # debit neither the wallet nor the Workspace cap
-        # (shared/jobs.py::_charge_workspace_for_completed_job). Surface that reassurance in
+        # user nothing. Surface that reassurance in
         # the email body for jobs that actually carried a hold; free smoke
         # runs skip the message since no charge was ever possible.
         # ``failure_notice`` makes the decision. It also covers 'timeout'
@@ -2363,46 +2270,6 @@ def send_welcome_email(
         subject="Welcome to Ranomics tools",
         html_body=html,
         log_tag=f"welcome user={user_id}",
-    )
-
-
-def send_signup_credit_expiring_email(
-    *,
-    user_id: str,
-    remaining_usd,
-    expires_at,
-    **_extra: Any,
-) -> bool:
-    """One-time reminder that unspent signup credit is about to expire.
-
-    Trigger: ``cron.signup_credit.run``, which claims the send first.
-    Raises ``RecipientRejected`` when Resend refuses the address.
-    """
-    email = _resolve_user_email(user_id)
-    if not email:
-        logger.info(
-            "send_signup_credit_expiring_email: no email for user %s", user_id
-        )
-        return False
-    unsub = unsubscribe_url(user_id)
-    if not unsub:
-        return False
-    credit_usd = _money(remaining_usd, "down")
-    expires_on = f"{expires_at:%B} {expires_at.day}, {expires_at.year}"
-    html = _render_template(
-        "send_signup_credit_expiring.html",
-        base_url=_base_url(),
-        credit_usd=credit_usd,
-        expires_on=expires_on,
-        unsubscribe_url=unsub,
-    )
-    return _post_resend(
-        to_email=email,
-        subject=f"Your ${credit_usd} free credit expires on {expires_on}",
-        html_body=html,
-        log_tag=f"signup_credit_expiring user={user_id}",
-        unsubscribe_link=unsub,
-        raise_on_rejected_recipient=True,
     )
 
 
