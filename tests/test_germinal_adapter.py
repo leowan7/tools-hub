@@ -307,3 +307,31 @@ def test_the_form_count_field_is_a_name_the_shared_size_parser_reads():
         "the run-size field must be named so the shared parser reads it; "
         f"the template's inputs are {names} and the parser reads {readable}"
     )
+
+def test_the_results_page_columns_match_the_registry():
+    """The single-run page hardcodes its own column list; it must not drift.
+
+    Two lists describe germinal's columns: ``shared/result_columns.py`` (read by
+    the campaign and target-detail pages) and the ``{% set columns %}`` line in
+    the per-job template. Dropping ``against_bar`` from the registry alone left
+    the single-run page still drawing it -- four columns on one page and three
+    on another for the same designs, the extra one an em dash on every row
+    because shared/score_legends.py declares no germinal bar.
+
+    The general version of this check, over every tool, is register item 8/10
+    and is still open (tests/test_result_columns_sync.py docstring); this is the
+    germinal-sized piece of it.
+    """
+    from pathlib import Path
+
+    from shared.result_columns import columns_for
+
+    html = (Path(__file__).resolve().parents[1] / "templates" / "tools"
+            / "germinal_results.html").read_text(encoding="utf-8")
+    m = re.search(r"\{%\s*set columns\s*=\s*\[(.*?)\]\s*%\}", html, re.S)
+    assert m, "the page's `{% set columns %}` line moved or changed shape"
+    in_page = [c.strip().strip("'\"") for c in m.group(1).split(",") if c.strip()]
+    assert in_page == list(columns_for("germinal")), (
+        f"the page draws {in_page} but the registry says "
+        f"{list(columns_for('germinal'))}"
+    )
