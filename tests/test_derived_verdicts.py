@@ -211,7 +211,7 @@ DOCUMENTED_DIVERGENCES = {
     ("pxdesign", "ipTM"),
     ("boltz2", "pLDDT"),
 }
-_CONTAINER_REPO = REPO.parent / "llm-proteinDesigner"
+_CONTAINER_REPO = REPO  # the pipelines moved into this repo (docker/<tool>/)
 
 
 def _pipeline_bar(where, tool, const, scale):
@@ -304,14 +304,8 @@ def test_the_documented_divergences_are_the_actual_divergences():
     divergences could not see a fifth, which is the defect it existed for, and
     a mutation moving rfantibody's ipAE bar left the whole suite green.
 
-    Skips when the sibling container repo is not checked out beside this one.
-    There is no honest way to verify a cross-repo claim without the other
-    repo, and asserting it from memory is what put a wrong number in that
-    comment. The local half above runs regardless.
+    Reads the pipelines under docker/<tool>/ in this repo.
     """
-    if not _CONTAINER_REPO.is_dir():
-        pytest.skip(f"container repo not present at {_CONTAINER_REPO}")
-
     actual, unread = _divergences("container")
     assert not unread, f"could not read a pipeline constant for: {unread}"
     container_documented = {
