@@ -94,9 +94,23 @@ REASON_ESTIMATE_FAILED = "estimate_failed"
 # ::test_rfd4_uploads_and_beats_once_per_design pins both. Its one preset
 # (``binder_design``) is the only tier the adapter admits
 # (tools/rfd4/__init__.py::validate), so the set membership covers it.
+# germinal uploads and beats once per ACCEPTED design inside its own sweep, the
+# same shape as iggm's and rfd4's and in this repo:
+# tools/germinal/run_pipeline.py::sweep_designs calls ``upload_file`` and
+# ``send_heartbeat`` in its per-design loop. Its one preset (``vhh``) is the
+# only tier the adapter admits (tools/germinal/__init__.py:97-98), so the set
+# membership covers it.
+#
+# germinal's start minimum is its $8.00 base cap, set in ``live_start_usd``
+# below; the reasoning is there. It is NOT measured. An earlier revision of this
+# comment said germinal deliberately had no start minimum: that was wrong and
+# the consequence was concrete -- on a live-charging tool the start gate IS the
+# admission check, so $0 would have let any non-zero balance start a run that
+# settles in dollars.
 _LIVE_ALL_PRESETS = frozenset(
     {
         "bindcraft",
+        "germinal",
         "boltz2",
         "esmfold2-design",
         "iggm",
@@ -272,7 +286,20 @@ def live_start_usd(tool_slug: str, params: dict) -> Decimal:
       $0.31. Batching them into one job would be cheaper and is not what
       this chain does.
     """
-    if tool_slug in ("bindcraft", "iggm"):
+    # germinal joins bindcraft and iggm rather than taking a flat figure: at
+    # every run size up to its ten-trajectory baseline ``compute_hard_cap``
+    # returns the $8.00 base cap, so the base cap IS the hold, and a start
+    # minimum below it would admit a run the wallet then refuses at the hold --
+    # or worse, admit one that settles for dollars against a balance of cents.
+    #
+    # NOT MEASURED, and that is the honest status. Every flat figure below was
+    # derived from a timed first-design moment; no Germinal run has executed on
+    # this account, so there is nothing to time. The base cap is the
+    # conservative stand-in bindcraft already uses for the same shape of run,
+    # and it keeps germinal in tests/test_signup_credit_covers_smallest_run.py's
+    # NEEDS_TOPUP set, which is where the $8.00 hold already puts it. Revisit
+    # once rung 3 of the scope document's ladder times a real run.
+    if tool_slug in ("bindcraft", "germinal", "iggm"):
         return TOOL_SPECS[tool_slug].base_hard_cap_usd
     if tool_slug == "esmfold2-design":
         return TOOL_SPECS[tool_slug].base_hard_cap_usd * _esmfold2_seeds(params)

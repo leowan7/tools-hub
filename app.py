@@ -151,6 +151,7 @@ import tools.boltzgen    # noqa: F401 — import to register adapter
 import tools.colabfold   # noqa: F401 — import to register adapter (D3 atomic)
 import tools.esmfold     # noqa: F401 — import to register adapter (D4 atomic)
 import tools.esmfold2_design  # noqa: F401 — import to register adapter (ESMFold2-design)
+import tools.germinal     # noqa: F401 — import to register adapter (Germinal antibody design)
 import tools.iggm        # noqa: F401 — import to register adapter (IgGM antibody design)
 import tools.mpnn        # noqa: F401 — import to register adapter (D1 atomic)
 import tools.opendde     # noqa: F401 — import to register adapter (OpenDDE co-folding)

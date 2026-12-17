@@ -42,6 +42,7 @@ from shared.pipeline_normalize import (
     PipelineNormalizationReport,
     normalize_for_bindcraft,
     normalize_for_boltzgen,
+    normalize_for_germinal,
     normalize_for_proteina,
     normalize_for_pxdesign,
     normalize_for_rfantibody,
@@ -249,6 +250,7 @@ _PREVIEW_FN = {
     "pxdesign":     normalize_for_pxdesign,
     "proteina":     normalize_for_proteina,
     "rfd4":         normalize_for_rfd4,
+    "germinal":     normalize_for_germinal,
 }
 
 

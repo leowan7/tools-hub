@@ -151,6 +151,13 @@ _EXPECTED_PATHS = [
     "static/example/BPTI.fasta",
     "static/example/ubiquitin.fasta",
     "static/example/1HEW.pdb",
+    # shared/pipeline_normalize.py is a positive for the same reason, from the
+    # other direction: germinal's modal_app.py mounts it beside its
+    # run_pipeline.py (the wrapper renumbers the customer's target with the same
+    # function the preflight panel previews to them), and nothing under
+    # `tools/**` matches a `shared/` path. Drop it and an edit to that module
+    # changes germinal's image while triggering no deploy at all.
+    "shared/pipeline_normalize.py",
     ".github/workflows/deploy-modal.yml",
 ]
 
@@ -168,11 +175,12 @@ def _deploy_matrix_apps() -> list[str]:
 _APPS = _deploy_matrix_apps()
 
 
-def test_deploy_matrix_is_the_ten_known_apps():
+def test_deploy_matrix_is_the_eleven_known_apps():
     """Non-vacuity floor: every check below is parametrized over this list.
 
     Renamed from ``test_deploy_matrix_is_the_nine_known_apps`` when rfd4 joined
-    the matrix; spelled out here so a grep for the old name still lands on the
+    the matrix, and again from ``..._the_ten_known_apps`` when germinal did;
+    the old names are spelled out here so a grep for either still lands on the
     test that replaced it.
     """
     assert sorted(_APPS) == [
@@ -181,6 +189,7 @@ def test_deploy_matrix_is_the_ten_known_apps():
         "colabfold",
         "esmfold",
         "esmfold2_design",
+        "germinal",
         "iggm",
         "mpnn",
         "opendde",
@@ -1146,6 +1155,26 @@ def test_scan_flags_every_forbidden_call_and_kwarg():
 # below checks both halves for every entry.
 _EXTRA_LOCAL_FILES: dict[str, set[str]] = {
     "rfd4": {"tools/rfd4/numbering.py"},
+    # germinal ships its hosted Hydra config group as three Modal layers rather
+    # than Dockerfile COPYs, so that changing a filter threshold redeploys
+    # without rebuilding an image that installs torch, jax and chai and
+    # downloads the AlphaFold-2 parameters. All three sit under
+    # tools/germinal/ and none is a negated path, so an edit to any of them
+    # still triggers a deploy -- which is the property this allowlist exists to
+    # preserve, and what test_every_extra_local_file_is_trigger_safe re-checks.
+    # shared/pipeline_normalize.py is the one entry in this dict that is NOT the
+    # app's own file. germinal mounts it beside run_pipeline.py so the wrapper
+    # crops, cleans and renumbers the target with the SAME function
+    # shared/pdb_preflight.py previews to the customer before they pay; a
+    # vendored copy under tools/germinal/ would be a second answer to "which
+    # residue is your 241". It is trigger-safe because deploy-modal.yml lists it
+    # explicitly in `paths`, which is what the check below verifies.
+    "germinal": {
+        "tools/germinal/germinal_configs/run/vhh_hosted.yaml",
+        "tools/germinal/germinal_configs/filter/initial/vhh_hosted.yaml",
+        "tools/germinal/germinal_configs/filter/final/vhh_hosted.yaml",
+        "shared/pipeline_normalize.py",
+    },
 }
 
 
@@ -1158,19 +1187,25 @@ def test_every_extra_local_file_is_trigger_safe():
     which never triggers a deploy — silent staleness in a live image.
     """
     assert _EXTRA_LOCAL_FILES, "nothing named; this test asserts nothing"
-    negated = [p.lstrip("!") for p in _EXPECTED_PATHS if p.startswith("!")]
     for app, extras in _EXTRA_LOCAL_FILES.items():
         assert app in _APPS, f"{app} is not in the deploy matrix: {_APPS}"
         for rel in extras:
-            assert rel.startswith(f"tools/{app}/"), (
-                f"{rel} is not under tools/{app}/, so it is not this app's own "
-                "file and nothing here says an edit to it redeploys this app"
-            )
             assert (_REPO / rel).is_file(), f"{rel} does not exist"
-            hit = [pat for pat in negated if FilePatternMatcher(pat)(pathlib.Path(rel))]
-            assert not hit, (
-                f"{rel} matches the deploy trigger negation(s) {hit}, so "
-                f"editing it would change {app}'s image and trigger no deploy"
+            # The property that matters is "an edit to this file redeploys the
+            # app", which is `_trigger_matches` and nothing narrower. It used to
+            # be checked as `rel.startswith("tools/<app>/")` plus a negation
+            # scan, which is a PROXY for it: that proxy refuses a file outside
+            # tools/ even when `paths` names it outright, and germinal mounts
+            # shared/pipeline_normalize.py for the reason recorded above.
+            # `_trigger_matches` applies GitHub's later-wins rule over the whole
+            # `paths` list, so it still rejects every negated path the old scan
+            # rejected.
+            assert _trigger_matches(rel), (
+                f"{rel} fires no deploy trigger entry in deploy-modal.yml, so "
+                f"editing it would change {app}'s image and trigger no deploy. "
+                f"Either move it under tools/{app}/ (outside the negated paths "
+                f"{[x for x in _EXPECTED_PATHS if x.startswith('!')]}) or add it "
+                f"to `paths` and to _EXPECTED_PATHS in the same commit."
             )
 
 

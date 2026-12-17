@@ -1,0 +1,102 @@
+{# Germinal results partial — included by job_detail.html on status=succeeded
+   or a cancelled run that kept designs.
+
+   COLUMNS. Germinal's filter cascade DOES run here, but not all of it:
+   PyRosetta cannot be hosted, so the interface scoring is FreeBindCraft's
+   instead (scope document section 3A). Three measured interface gates survive
+   -- shape complementarity, surface hydrophobicity and interface
+   hydrophobicity -- plus the confidence metrics and the two epitope-contact
+   checks. The paper's interface ENERGIES do not: no SASA-based scorer
+   reproduces them. The copy below says what ran rather than implying the
+   published cascade did.
+
+   The keys named here must exist in webhooks/modal.py::_sanitize_candidate's
+   allowlist; iptm, plddt and i_pae already do, which is why this needs no
+   schema change -- and it is why run_pipeline.py renames germinal's own
+   ``external_iptm``/``external_plddt``/``external_i_pae`` onto them
+   (_METRIC_RENAMES) rather than sending germinal's spellings, which that
+   allowlist would drop. The columns are also declared in
+   shared/result_columns.py so the campaign table matches this one. Columns are added as the hub-side scorers land, not ahead
+   of them -- an empty column reads as a missing number, not as a pending
+   feature. #}
+{% from "components/results_shell.html" import results_panel %}
+
+{% set output     = job.result or {} %}
+{% set candidates = output.get('candidates', []) %}
+{% set columns    = ['ipTM', 'pLDDT', 'i_pae', 'against_bar'] %}
+{% set clone_url  = url_for('tools.tool_form', tool='germinal', clone_from=job.id) %}
+{% set stopped_at = output.get('failure_counts') or {} %}
+
+{# WHERE THE ATTEMPTS STOPPED. The only form in which the rejected attempts
+   reach a customer: tools/germinal/run_pipeline.py::read_failure_counts parses
+   germinal's own failure_counts.csv into {filter name: count} and ships it on
+   the final result. The attempts themselves stay in the raw work-tree archive
+   on the ranomics-germinal-raw Volume, which no customer-facing route reads --
+   so tools/germinal/meta.py's output_summary promises these counts and not
+   per-design near-miss rows.
+
+   Rendered ABOVE the candidate table and for every run, not only an empty one:
+   a run that accepted two of forty is the run whose other thirty-eight most
+   need explaining, and on a zero-accept run -- which upstream's own ~1 passing
+   design per GPU hour makes a normal outcome -- this IS the result.
+
+   The keys are germinal's filter names, printed as they come. No translation
+   table: inventing friendly names for filters whose thresholds this fork has
+   not yet re-calibrated (scope document section 3A) would be a second claim to
+   keep true. #}
+{% if stopped_at %}
+<div class="panel" style="margin-top:1rem;">
+  <div class="panel-header">
+    <span class="panel-title">Where the attempts stopped</span>
+  </div>
+  <div class="panel-body">
+    <p class="subtitle">
+      Each attempt is checked against a set of filters and dropped at the
+      first one it fails. This is how many attempts each filter stopped.
+    </p>
+    {# Inline styles, like templates/tools/af2_results.html:141. Not
+       class="data-table": that class is defined in static/scout.css only, and
+       templates/base.html -- which both includers of this partial extend,
+       job_detail.html and components/worked_example.html -- loads style.css
+       and wallet.css and nothing else, so the class would render an unstyled
+       table on both pages. #}
+    <table style="width:100%; border-collapse:collapse; font-size:0.85rem;">
+      <thead>
+        <tr style="text-align:left; color:var(--text-tertiary); font-size:0.72rem; text-transform:uppercase; letter-spacing:0.08em;">
+          <th style="padding:0.4rem 0.5rem; border-bottom:1px solid var(--border-subtle);">Filter</th>
+          <th style="padding:0.4rem 0.5rem; border-bottom:1px solid var(--border-subtle); text-align:right;">Attempts stopped</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for name, count in stopped_at | dictsort %}
+        <tr>
+          <td style="padding:0.4rem 0.5rem; border-bottom:1px solid var(--border-subtle);"><code>{{ name }}</code></td>
+          <td style="padding:0.4rem 0.5rem; border-bottom:1px solid var(--border-subtle); text-align:right;">{{ count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% call results_panel(
+    candidates=candidates,
+    columns=columns,
+    tool_slug='germinal',
+    job_id=job.id,
+    clone_url=clone_url,
+    tier=output.get('tier'),
+    gpu_seconds=output.get('gpu_seconds'),
+    send_target_tools=send_target_tools,
+    ranked=(not output.get('backfilled'))) %}
+  <p class="subtitle">
+    No candidates passed. Germinal designs one attempt at a time and most
+    attempts are discarded, so a run finishing with nothing is a normal
+    outcome rather than an error — the published method reports roughly one
+    passing design per GPU hour. The GPU time the attempts used is still
+    charged. If several runs on the same epitope come back empty, the patch
+    may not be reachable for a nanobody; the epitope scout can rank
+    alternatives on the same structure before you buy more trajectories.
+  </p>
+{% endcall %}

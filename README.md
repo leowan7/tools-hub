@@ -25,6 +25,7 @@ grid and `/tools`.
 | Proteina-Complexa | `proteina` | Make new binders for my target | `/tools/proteina` |
 | ESMFold2 design | `esmfold2-design` | Make new binders for my target | `/tools/esmfold2-design` |
 | RFD4-Proteina | `rfd4` | Make new binders for my target | `/tools/rfd4` |
+| Germinal | `germinal` | Make new binders for my target | `/tools/germinal` |
 | ProteinMPNN | `mpnn` | Choose sequences for a structure I already have | `/tools/mpnn` |
 | AlphaFold2 | `af2` | Predict or check a 3D structure | `/tools/af2` |
 | ColabFold | `colabfold` | Predict or check a 3D structure | `/tools/colabfold` |

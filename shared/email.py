@@ -590,6 +590,7 @@ def _tool_label(slug: str) -> str:
         # has a slug. This is the map a worker reads with no registry
         # imported, which is exactly the path that emailed raw slugs before.
         "rfd4": "RFD4-Proteina",
+        "germinal": "Germinal",
         "rfantibody": "RFantibody",
         "rfdiffusion": "RFdiffusion",
     }

@@ -58,6 +58,23 @@ _TOOL_RESULT_COLUMNS: dict[str, list[str]] = {
         "rf3_score", "binder_scrmsd",
     ],
     "iggm": ["epitope_contacts"],
+    # germinal delivers the cofold's own confidence, under the canonical names
+    # tools/germinal/run_pipeline.py::_METRIC_RENAMES maps germinal's
+    # ``external_*`` keys onto. Those four are the ONLY metrics that survive
+    # webhooks/modal.py::_sanitize_candidate's allowlist, so they are the only
+    # ones a streamed row can fill -- the same reason the rfd4 note below gives
+    # for having no key at all.
+    #
+    # DELIBERATELY ABSENT, by the cluster_id rule above (a column header is a
+    # claim the number exists):
+    #   pdockq2, ipsae -- germinal computes neither on the chai cofold backend
+    #     this image pins. run_structure_prediction leaves ipsae None and
+    #     chai's branch never sets it, so both are None on EVERY row.
+    #   interface_shape_comp, cdr3_hotspot_contacts, sc_rmsd -- real, measured,
+    #     and in the final candidates list, but not allowlisted by the webhook,
+    #     so a streaming row would show an em dash and then fill in at the end.
+    #     Add them WITH the allowlist entry, not before it.
+    "germinal": ["ipTM", "pLDDT", "i_pae", "against_bar"],
     # NO ``rfd4`` KEY, for the ``cluster_id`` reason above: a column header is a
     # claim the number exists. tools/rfd4/run_pipeline.py::_upload_design writes
     # ``{"rank", "name", "pdb_key"}`` plus, when the binder chain is
@@ -95,6 +112,11 @@ _TOOL_PRIMARY_METRIC: dict[str, tuple[str, str]] = {
     "rfantibody": ("ipAE", "asc"),
     "proteina": ("total_reward", "desc"),
     "iggm": ("epitope_contacts", "desc"),
+    # ipTM descending, as for every other binder tool here. NOT the paper's own
+    # ranking: germinal accepts designs as its filters pass them and never
+    # ranks them against one another, so the hub picks the ordering and this is
+    # the one its other binder pages already use.
+    "germinal": ("ipTM", "desc"),
 }
 
 

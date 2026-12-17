@@ -342,10 +342,23 @@ class ToolRules:
 # job as a fixed stage plus a per-design stage, which nothing purely
 # multiplicative can express, so SizeEnvelope grew an optional
 # runtime_fixed_min, which rfdiffusion was the first envelope to set.
-# See the _RFDIFFUSION envelope below for the arithmetic. No other
-# envelope moved with it: runtime_fixed_min defaults to 0.0, every other
-# tool left it there, and the estimator adds the term in a position where
-# 0.0 is an exact identity.
+# See the _RFDIFFUSION envelope below for the arithmetic. Most envelopes
+# did not move with it: runtime_fixed_min defaults to 0.0, most tools left
+# it there, and the estimator adds the term in a position where 0.0 is an
+# exact identity. Three envelopes now set it -- rfdiffusion, rfd4 and
+# germinal -- and the set is pinned by
+# tests/test_pdb_preflight.py::test_zero_fixed_term_leaves_every_other_
+# envelope_bit_identical, so a fourth reds that test and sends whoever adds
+# it back to this paragraph.
+#
+# GERMINAL IS THE THIRD, AND IT IS NEITHER MEASURED NOR A REPAIR. Its fixed
+# term is the container cold start plus the first trajectory's JAX compile,
+# which ColabDesign pays once because the AF2 model is cached on the design
+# function across trajectories. That makes the two-term shape structurally
+# right for this tool even though its 4.0 min is an estimate rather than a
+# fit -- the envelope is marked cap_basis="untested" for exactly that
+# reason, and rung 3 of
+# docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 5.3 is what replaces it.
 #
 # RFD4 IS THE SECOND, AND IT ARRIVED THERE BY MEASUREMENT, NOT BY REPAIR.
 # Scope section 4.3's fit over its one completed run is ``65 + 12.3 x N``
@@ -1129,6 +1142,129 @@ _RFD4 = ToolRules(
 )
 
 
+_GERMINAL = ToolRules(
+    slug="germinal",
+    gpu="A100-80GB",                 # matches tools/germinal/modal_app.py (_GPU)
+    # Upstream supports multi-chain targets and says so three times in its
+    # README, each time calling the feature experimental ("this feature should
+    # be considered experimental as is still under development"), and it comes
+    # with a chain-ORDER contract -- the binder must be the last chain, so a
+    # two-chain target means target "A,B" and binder "C" -- that a customer's
+    # file does not satisfy by accident. So the MODEL can, which is what the
+    # first flag records.
+    multi_chain_supported=True,
+    # Our container cannot, because release 1 does not build the multi-chain
+    # complex PDB: tools/germinal/__init__.py::validate refuses a second chain
+    # at submit with a sentence, before this gate is reached. Both flags must
+    # be True for preflight to pass a multi-chain target
+    # (pdb_preflight.preflight_for_tool), so this is the one that bills.
+    multi_chain_container_ready=False,
+    # REQUIRED. Epitope targeting is the product: upstream conditions the
+    # hallucination on ``target_hotspots`` and the post-hallucination filter
+    # set includes ``binder_near_hotspot``, so a run without them is both a
+    # different tool and one whose own filters have nothing to check.
+    hotspots_required=True,
+    min_target_aa=30,
+    size=SizeEnvelope(
+        # THE ONLY SIZE UPSTREAM EVIDENCES IS 130 aa. Its README's system
+        # requirements say "40GB+ VRAM", footnoted: "These runs tested a 130
+        # amino acid target with a 131 amino acid nanobody. For larger runs, we
+        # recommend 60GB+ VRAM." That is one point and a recommendation, not a
+        # curve, and this tool has no in-house run at all yet.
+        #
+        # 200 is therefore a POLICY number: above the one evidenced size, with
+        # the quadratic attention term in mind (an AF2 complex's memory does
+        # not scale linearly in length, so 2x the VRAM does not buy 2x the
+        # residues, and claiming it would be the invented part). rfd4's entry
+        # above set 400 on no curve at all and said "Tighten on measurement,
+        # loosen later"; this starts tighter because the evidenced point is
+        # smaller. Rung 3 of the ladder in
+        # docs/scoping/GERMINAL-SCOPE-2026-12-16.md replaces it.
+        hard_cap_target_aa=200,
+        soft_warn_target_aa=130,     # the evidenced size itself, not 60% of the
+                                     # cap: past here we are extrapolating
+        hard_cap_combined_aa=330,    # 200 target + 130 aa VHH, the nanobody
+                                     # length upstream's own footnote names
+        # BOOTSTRAP, from upstream's prose and nothing else. Its README: "a 130
+        # residue target takes anywhere from 2-8 minutes for a nanobody design
+        # iteration on an H100 80GB GPU, depending on which stage the designed
+        # sequence reaches."
+        #
+        # 45 min is the MIDPOINT of that range at the baseline count below
+        # (10 x 5 min = 50 min at ~130 aa, divided by (130/120)^1.2 = 1.10 to
+        # move it to this file's 120 aa anchor). The midpoint and not the 8-min
+        # end because the range's spread is which STAGE a trajectory reaches --
+        # most are dropped by the post-hallucination filters and cost less than
+        # a full one -- so the slow end describes a trajectory that survives to
+        # the cofold, not an average run. Taking it as the average and then
+        # multiplying by the design count compounds into a refusal of runs that
+        # would have completed.
+        #
+        # What this does NOT account for: upstream's figure is an H100 80GB and
+        # we run an A100-80GB. The README establishes that the hardware moves
+        # this materially ("For 40GB GPUs or scFvs, this number is around 50%
+        # larger") without giving an A100 figure. So the direction of the error
+        # is known and its size is not. Historical p90 supersedes this at >=20
+        # runs, as for every other bootstrap in this file.
+        runtime_base_min=45.0,
+        # The form default, tools/germinal/__init__.py::_DEFAULT_TRAJECTORIES.
+        # That path is kept on ONE line on purpose: wrapping it mid-token left
+        # the bare filename alone on its own line, which
+        # test_every_code_citation_resolves_to_a_real_symbol resolved against
+        # shared/__init__.py and correctly reported as under-qualified.
+        runtime_baseline_designs=10,
+        # 1.2, the value bindcraft and rfantibody carry, because the mechanism
+        # is the same one the field's docstring names: AF2 re-folds the complex
+        # inside the optimisation loop. Germinal runs more structure passes per
+        # trajectory than either (hallucination, then a cofold), which argues
+        # for a higher exponent, but no measurement here separates a higher
+        # alpha from a higher base and inventing the split would be the part
+        # that is wrong.
+        runtime_alpha=1.2,
+        # The per-run cost that does not scale with trajectory count: reading
+        # ~5.3 GB of AF2 parameters, which is what upstream documents for
+        # alphafold_params_2022-12-06.tar and is NOT measured here; the
+        # provenance and its caveat are in tools/germinal/modal_app.py's module
+        # docstring. The 4 min below is a bootstrap either way -- it is
+        # dominated by the JAX compile of the hallucination graph, not by the
+        # read. 4 min is a bootstrap of the same kind as everything above it.
+        runtime_fixed_min=4.0,
+        # THE WALL-CLOCK THE CONTAINER ACTUALLY DIES AT. Read from this repo,
+        # as rfd4's is and unlike the five whose pipelines live in the sibling
+        # repo: the ``subprocess.run(..., timeout=max(60, _MAX_SESSION_S -
+        # 30))`` in tools/germinal/modal_app.py, which fires 30 s before
+        # Modal's own function timeout on the same decorator -- the same 30 s
+        # margin tools/rfd4/modal_app.py reserves. This read 21480 while that
+        # call said 30, i.e. a figure matching no code in the repo.
+        runtime_ceiling_s=21570,
+        # Nothing has been run on our hardware at any size. The refusal copy
+        # must not predict an OOM off this cap --
+        # pdb_preflight.py::_check_size_envelope reserves that wording for a
+        # literature-backed one.
+        cap_basis="untested",
+    ),
+    # Inherited from rfantibody, which has the same mechanism: the target is
+    # handed to AF2 as a template and the epitope is named by author numbering,
+    # so a gap inside the epitope silently changes what is being targeted while
+    # a gap elsewhere usually does not. Provisional for the same reason as
+    # everything else in this entry.
+    gap=GapThresholds(
+        warn_length=5,
+        needs_fix_length=3,
+        needs_fix_hotspot_distance=10,
+    ),
+    # LEFT AT THE DEFAULT, True, and it is now the CORRECT value rather than
+    # the cautious one: a hotspot on a residue modelled to backbone only (no O)
+    # must be refused here, because the container drops exactly that residue.
+    # tools/germinal/run_pipeline.py::clean_target runs normalize_for_germinal
+    # with ``drop_zero_backbone=True``, so such a residue is absent from the
+    # renumber map and ``hotspot_string`` refuses the job -- after the GPU has
+    # started. proteina and rfd4 set False because their containers resolve
+    # such a residue by CA; this one does not. Do NOT flip it without changing
+    # that call first.
+)
+
+
 TOOL_RULES: dict[str, ToolRules] = {
     _RFANTIBODY.slug: _RFANTIBODY,
     _RFDIFFUSION.slug: _RFDIFFUSION,
@@ -1137,6 +1273,7 @@ TOOL_RULES: dict[str, ToolRules] = {
     _PXDESIGN.slug: _PXDESIGN,
     _PROTEINA.slug: _PROTEINA,
     _RFD4.slug: _RFD4,
+    _GERMINAL.slug: _GERMINAL,
 }
 
 
@@ -1207,7 +1344,7 @@ def runtime_estimate_min(
         # input describing no job is not a shorter job, so neither term is
         # meaningful and a fixed stage attributed to zero designs would
         # only look more authoritative. On a two-term envelope -- today
-        # rfdiffusion and rfd4 -- the bare anchor is the wrong shape
+        # rfdiffusion, rfd4 and germinal -- the bare anchor is the wrong shape
         # whatever it returns.
         # Advisory copy on an input that is already nonsense; a second
         # branch would not make it less so.

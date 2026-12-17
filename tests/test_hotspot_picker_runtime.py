@@ -89,7 +89,14 @@ CHAIN_PREFIXED_FORMS = ("rfdiffusion", "pxdesign", "boltzgen", "proteina", "prep
 # being off does not keep it out: ``_form_page`` patches
 # ``blueprints.tools.tool_enabled`` to True, which is the flag arm, while the
 # registry arm of ``_require_tool`` is the one registration opened.
-BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4")
+# germinal joins the bare-int list for rfantibody's reason, with one extra:
+# tools/germinal/__init__.py::validate accepts a chain-prefixed spelling and
+# strips the prefix, so a chainPrefixed picker would emit a form the adapter
+# then has to undo. Bare ints match what the field's placeholder shows and
+# what the container is handed. germinal is also the first form to build its
+# picker from the shared templates/tools/_hotspot_picker.html macro rather
+# than an inline copy, so the scan below reaches it through the include.
+BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4", "germinal")
 # Templates that construct a picker but whose slug no route renders, because
 # the adapter is not in the registry. EMPTY today -- rfd4 was its only ever
 # entry. Everything below drives a form through its real URL (``_form_page``),

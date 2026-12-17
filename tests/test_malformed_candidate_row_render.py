@@ -176,9 +176,11 @@ def test_the_sweep_covers_every_candidate_bearing_adapter(all_tools_app):
     """The tool list is derived, so a new adapter cannot escape the sweep."""
     _flask_app, slugs = all_tools_app
     assert _NOT_CANDIDATE_BEARING <= set(slugs)
-    # 14 since step 7A registered rfd4, which bears candidates like the
-    # other thirteen.
-    assert len(_candidate_bearing(slugs)) == 14
+    # 15 since germinal registered, which bears candidates like the other
+    # fourteen (templates/tools/germinal_results.html reads
+    # ``output.candidates`` through the shared results_panel, so a malformed
+    # row reaches the same render path).
+    assert len(_candidate_bearing(slugs)) == 15
 
 
 @pytest.mark.parametrize("bad", BAD_ROWS)

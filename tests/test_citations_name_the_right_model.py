@@ -66,6 +66,13 @@ FIRST_AUTHOR: dict[str, str] = {
     # 10.64898/2026.06.03.729735; Biohub is the affiliation, not a
     # substitute for the author.
     "esmfold2_design": "Candido",
+    # Hyphenated surname, and the hyphen is part of it -- the preprint's author
+    # list begins "Mille-Fragoso, Luis S." on
+    # 10.1101/2025.09.19.677421. NOT "Mille" and NOT "Santiago": the GitHub
+    # account that hosts the code is SantiagoMille, which is a username rather
+    # than a citation, and matching on "Mille" alone would also pass a
+    # citation that named only half the surname.
+    "germinal": "Mille-Fragoso",
     "iggm": "Wang",
     "mpnn": "Dauparas",
     # Checked, because this is the one live use of the organisation clause
@@ -146,6 +153,12 @@ PAPER_YEAR: dict[str, tuple[str, ...]] = {
     "colabfold": ("2022",),
     "esmfold": ("2023",),
     "esmfold2_design": ("2026",),
+    # Preprint only, and the DOI carries its own year: bioRxiv
+    # 10.1101/2025.09.19.677421, posted 2025-09-19. Still unpublished, so
+    # there is no issue year that could disagree -- if it reaches a journal
+    # the citation gains a year and this entry takes a second element, the way
+    # af2 carries both.
+    "germinal": ("2025",),
     "iggm": ("2025",),
     "mpnn": ("2022",),
     "opendde": ("2026",),
@@ -213,6 +226,12 @@ REQUIRED_URL_TOKENS: dict[str, tuple[str, str | None]] = {
     "boltz2": ("2025.06.14.659707v1", "jwohlwend/boltz"),
     "boltzgen": ("2025.11.20.689494", "HannesStark/boltzgen"),
     "colabfold": ("s41592-022-01488-1", "sokrypton/ColabFold"),
+    # Bare DOI suffix, no version token: unlike boltz2 above, the field points
+    # at the bioRxiv abstract path, which resolves for whichever version is
+    # current. The repo is SantiagoMille/germinal -- the GitHub account is the
+    # second author's handle, not the first author's surname, so this token
+    # and FIRST_AUTHOR deliberately disagree.
+    "germinal": ("2025.09.19.677421", "SantiagoMille/germinal"),
     "esmfold": ("science.ade2574", "facebookresearch/esm"),
     # The DOI, not the publisher's "biohub.ai/papers/esm_protein.pdf"
     # path: that 301s to this DOI today, but the token "biohub.ai"

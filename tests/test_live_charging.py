@@ -30,8 +30,8 @@ pytestmark = pytest.mark.usefixtures("isolate_supabase")
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
 LIVE = {"af2", "colabfold", "esmfold", "boltz2"}
-LIVE_ALL_PRESETS = {"bindcraft", "boltz2", "esmfold2-design", "iggm", "proteina",
-                    "pxdesign", "rfantibody", "rfd4", "rfdiffusion"}
+LIVE_ALL_PRESETS = {"bindcraft", "boltz2", "esmfold2-design", "germinal", "iggm",
+                    "proteina", "pxdesign", "rfantibody", "rfd4", "rfdiffusion"}
 # 936.78 s, _RFDIFFUSION's one-design run at the 120-aa pivot, at the A100-40GB rate.
 RFD_START = Decimal("1.1371")
 # A flat $2.00 to start an rfantibody run, the figure Leo picked 2026-10-20.
@@ -52,10 +52,17 @@ PXDESIGN_START = Decimal("2.00")
 # by Leo on 2026-11-04. See shared/wallet_guard.py::live_start_usd.
 RFD4_START = Decimal("1.00")
 # The live tools that refuse a balance below a start minimum.
+# germinal's start minimum is its $8.00 base_hard_cap_usd, the same mechanism
+# bindcraft and iggm use (shared/wallet_guard.py::live_start_usd). Unlike every
+# other figure here it is NOT derived from a measured first-design time -- no
+# Germinal run has executed on this account -- so it is a conservative stand-in
+# until rung 3 of docs/scoping/GERMINAL-SCOPE-2026-12-16.md times one.
+GERMINAL_START = Decimal("8.00")
 STARTS = {"rfdiffusion": RFD_START, "rfantibody": RFA_START,
           "bindcraft": BC_START, "iggm": IGGM_START,
           "proteina": PROTEINA_START, "esmfold2-design": ESMFOLD2_START,
-          "pxdesign": PXDESIGN_START, "rfd4": RFD4_START}
+          "pxdesign": PXDESIGN_START, "rfd4": RFD4_START,
+          "germinal": GERMINAL_START}
 
 
 # ---------------------------------------------------------------------------

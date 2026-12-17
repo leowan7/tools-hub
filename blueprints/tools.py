@@ -106,7 +106,7 @@ tools_bp = Blueprint("tools", __name__)
 # is step 7's, not step 3's: this declares which tools must have it.
 _PREFLIGHT_PANEL_FORMS: frozenset = frozenset(
     {"rfantibody", "rfdiffusion", "bindcraft", "boltzgen", "pxdesign", "boltz2",
-     "proteina", "rfd4"}
+     "proteina", "rfd4", "germinal"}
 )
 
 
@@ -534,6 +534,27 @@ _PREVIEW_SEO_PHRASES: dict[str, tuple[str, str]] = {
         "design arrives complete instead of as a backbone still waiting "
         "for a sequence step"
     ),
+    # The differentiator is WHERE the epitope enters: Germinal conditions the
+    # design on it rather than filtering for it afterwards, which is the
+    # preprint's own framing (section 1 of
+    # docs/scoping/GERMINAL-SCOPE-2026-12-16.md).
+    #
+    # NOT a scoring promise, and the restraint here is load-bearing rather
+    # than stylistic: our image cannot run Germinal's published filter
+    # cascade, because that cascade is PyRosetta-bound and PyRosetta cannot
+    # be hosted (section 3 of the same document). Any lede implying the
+    # paper's interface metrics are what a customer gets back would be
+    # false. Sells the targeting, stops there.
+    #
+    # NOT a comparative claim against rfantibody either, under the same Leo
+    # decision of 2026-11-05 that bounds the rfd4 entry above: no run here
+    # has produced a Germinal nanobody for anyone.
+    "germinal": (
+        "no-install online epitope-targeted nanobody design tool",
+        "The patch you name steers the design itself instead of filtering "
+        "the results afterwards, so every candidate was built against your "
+        "epitope rather than sorted for it"
+    ),
 }
 
 def _preview_seo_phrases(slug: str) -> tuple[str, str]:
@@ -598,6 +619,8 @@ _PREVIEW_TITLE_PHRASES: dict[str, str] = {
     # registration did not start enforcing it either. Says the mechanism, not a rank: "Best Binder
     # Generator" is the line Leo refused on 2026-11-05.
     "rfd4": "One-Model Binder Design",
+    # Says the mechanism, not a rank, under the same rule as rfd4 above.
+    "germinal": "Epitope-Targeted Nanobody Design",
 }
 
 def _preview_title_phrase(slug: str) -> str:

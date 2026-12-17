@@ -79,9 +79,16 @@ def test_binder_design_tools_locked():
     # read out of THIS repo -- tools/rfd4/modal_app.py:229. Membership here is
     # also what puts it in PREFLIGHT_TOOLS and therefore what obliged it to
     # have a _PREVIEW_FN entry; see the next test.
+    # germinal is the eighth, and belongs here for rfd4's reasons exactly: an
+    # uploaded target plus REQUIRED hotspots, and a wall-clock ceiling read out
+    # of this repo rather than llm-proteinDesigner. Its hotspots carry one
+    # extra obligation no other member has -- they are interpreted in two
+    # different coordinate systems upstream, so its normalizer renumbers and
+    # the caller must remap them (shared/pipeline_normalize.py::
+    # normalize_for_germinal).
     assert BINDER_DESIGN_TOOLS == frozenset({
         "rfantibody", "rfdiffusion", "bindcraft", "boltzgen", "pxdesign",
-        "proteina", "rfd4",
+        "proteina", "rfd4", "germinal",
     })
 
 
@@ -131,8 +138,15 @@ def test_hotspots_required_for_five_tools():
     # an empty list outright (tools/rfd4/run_pipeline.py::
     # build_hotspot_selections). tools/rfd4/__init__.py::validate refuses it
     # one layer earlier so an unfundable run is never funded.
+    # germinal is the sixth, and the most strongly required of them: an empty
+    # hotspot string does not merely leave the design unconditioned, it
+    # force-PASSES the binder_near_hotspot filter upstream
+    # (filter_utils.py:698), so a run without an epitope would report that
+    # every design reached an epitope that was never named.
+    # tools/germinal/__init__.py::validate refuses it before funding.
     assert HOTSPOTS_REQUIRED == frozenset({
         "rfantibody", "rfdiffusion", "bindcraft", "pxdesign", "rfd4",
+        "germinal",
     })
 
 
@@ -978,7 +992,17 @@ def test_single_chain_gap_message_is_unchanged():
 # Tools whose container is NOT multi-chain ready today. Deliberately spelled
 # out rather than derived from TOOL_RULES: if someone flips a flag, these
 # tests must FAIL and make them justify it, not silently follow along.
-_SINGLE_CHAIN_TOOLS = ["rfantibody", "bindcraft", "rfd4"]
+# germinal: multi_chain_supported=True (upstream ships a two-chain insulin
+# example) but multi_chain_container_ready=False, and the gap is not a porting
+# chore -- upstream's multi-chain path scores the WRONG INTERFACE in silence.
+# pyrosetta_utils.score_interface hardcodes set_interface("A_B"), so for a
+# two-chain target plus binder C it scores the target's own internal interface;
+# redesign.get_abmpnn_sequences hardcodes binder_chain="B", so MPNN redesigns
+# the second target chain instead of the binder; and get_sap_score maps chain
+# letters to split_by_chain ordinals, which assumes alphabetical pose order the
+# predictors do not guarantee. None of these raises. Exit condition: all three
+# fixed upstream or patched here, plus one two-chain run checked by hand.
+_SINGLE_CHAIN_TOOLS = ["rfantibody", "bindcraft", "rfd4", "germinal"]
 _MULTI_CHAIN_TOOLS = ["proteina", "rfdiffusion", "boltzgen", "pxdesign"]
 
 
@@ -2767,15 +2791,17 @@ def test_zero_fixed_term_leaves_every_other_envelope_bit_identical():
     with_fixed = sorted(
         slug for slug, r in TOOL_RULES.items() if r.size.runtime_fixed_min
     )
-    # TWO envelopes, and the names are asserted rather than the count: the
+    # THREE envelopes, and the names are asserted rather than the count: the
     # prose in shared/pdb_preflight_rules.py that says which tools decompose
     # into a fixed stage plus a per-design stage is unguarded otherwise, and it
     # had already gone stale once -- the module header read "rfdiffusion is the
     # only envelope that sets it" and runtime_estimate_min's zero-design branch
     # read "for rfdiffusion, the one two-term envelope" after rfd4 landed.
-    # Both were corrected in the same change as this line. A third entry reds
-    # this and sends whoever adds it back to that prose.
-    assert with_fixed == ["rfd4", "rfdiffusion"], (
+    # Both were corrected in the same change as this line. germinal was the
+    # third and corrected the same two passages again, which is the evidence
+    # that this guard earns its keep. A fourth entry reds this and sends
+    # whoever adds it back to that prose.
+    assert with_fixed == ["germinal", "rfd4", "rfdiffusion"], (
         f"envelopes carrying a fixed term are now {with_fixed}. That is a "
         f"legitimate change, but the module header of "
         f"shared/pdb_preflight_rules.py and the zero-design branch of its "

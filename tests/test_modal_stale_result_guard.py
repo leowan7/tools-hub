@@ -186,6 +186,7 @@ _EXPECTED_TOOLS = frozenset(
         "colabfold",
         "esmfold",
         "esmfold2_design",
+        "germinal",
         "iggm",
         "mpnn",
         "opendde",

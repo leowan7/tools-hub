@@ -183,6 +183,17 @@ _OUTSIDE_THIS_REPO = frozenset(
         # path leaves it unchecked here, which is unavoidable for a file this
         # repo does not track.
         "IgGM/deploy/ab_design.py",
+        # Upstream germinal, which exists only inside the built germinal image:
+        # tools/germinal/Dockerfile.modal fetches SantiagoMille/germinal at a
+        # pinned GERMINAL_SHA, so nothing under germinal/ is tracked here.
+        # tools/germinal/run_pipeline.py cites ``idx_from_ranges`` because it is
+        # the function that reads a hotspot number as a POSITION rather than an
+        # author number -- the whole reason that file renumbers the target, and
+        # unverifiable by a reader who cannot find it. Same trade as the two
+        # entries above: the SHA is pinned so the symbol cannot move under us
+        # silently, and exempting the path leaves the symbol unchecked, which is
+        # unavoidable for a file this repo does not track.
+        "germinal/utils/utils.py",
     }
 )
 

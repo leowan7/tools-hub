@@ -1,0 +1,114 @@
+{# Shared 3D hotspot picker: styles + markup, one copy.
+
+   Two forms already carry this block inline, byte-for-similar:
+   templates/tools/rfantibody_form.html (styles ~:59-134, markup ~:187-202)
+   and the boltzgen form it says it mirrors. germinal is the third tool to
+   need it, so it is extracted here rather than copied again.
+
+   ponytail: rfantibody and boltzgen still carry their own inline copies.
+   Migrating them is a pure deletion but it touches two shipped forms with
+   their own runtime tests (tests/test_hotspot_picker_runtime.py), so it is
+   left for a change that is only that. Nothing here reads from those two
+   files, so the copies cannot drift INTO this one.
+
+   The element ids below are the defaults window.initHotspotPicker expects
+   (static/js/hotspot_picker.js); a caller that renders two pickers on one
+   page would have to parameterise them. No caller does. #}
+
+{% macro hotspot_picker_styles() %}
+  <style>
+    .hotspot-picker {
+      margin-bottom: 1.25rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+    .hotspot-picker-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.5rem 0.75rem;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+    }
+    .hotspot-picker-header .label {
+      font-size: 0.6875rem;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-tertiary);
+      margin: 0;
+    }
+    .hotspot-picker-controls {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      font-family: var(--font-body);
+    }
+    .hotspot-picker-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      cursor: pointer;
+    }
+    .hotspot-picker-clear {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      padding: 0.2rem 0.55rem;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+    .hotspot-picker-clear:hover {
+      color: var(--text-primary);
+      border-color: var(--accent-dim);
+    }
+    .hotspot-viewer {
+      width: 100%;
+      height: 320px;
+      background: var(--bg-deep);
+      position: relative;
+      display: none;
+    }
+    .hotspot-viewer-empty {
+      padding: 1.75rem 1rem;
+      text-align: center;
+      color: var(--text-tertiary);
+      font-size: 0.82rem;
+      font-family: var(--font-body);
+    }
+    .hotspot-viewer-empty code {
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+    }
+    .hotspot-viewer-error {
+      padding: 1rem;
+      color: #f87171;
+      font-size: 0.85rem;
+    }
+  </style>
+{% endmacro %}
+
+{# ``empty_hint`` is the copy shown before a structure is attached. Each tool
+   words it for its own upload field rather than inheriting a generic line. #}
+{% macro hotspot_picker(empty_hint) %}
+  <div class="hotspot-picker" data-hotspot-picker>
+    <div class="hotspot-picker-header">
+      <span class="label">3D residue picker</span>
+      <div class="hotspot-picker-controls">
+        <label>
+          <input type="checkbox" id="hotspot-surface-toggle"> Surface
+        </label>
+        <button type="button" class="hotspot-picker-clear" id="hotspot-clear-btn">Clear</button>
+      </div>
+    </div>
+    <div id="hotspot-empty" class="hotspot-viewer-empty">{{ empty_hint }}</div>
+    <div id="hotspot-viewer" class="hotspot-viewer" aria-label="Interactive 3D structure viewer"></div>
+  </div>
+{% endmacro %}

@@ -1,0 +1,212 @@
+{% extends "base.html" %}
+{% from "components/about_panel.html" import about_panel %}
+{% from "tools/_prefill.html" import pre_value, pre_checked, pdb_source_banner, prefill_script, workspace_hidden_inputs %}
+{% from "wallet/_partials.html" import wallet_estimate_panel, wallet_topup_gate, wallet_partials_script %}
+{% from "components/field_group.html" import field_campaign %}
+{% from "components/preflight_panel.html" import preflight_panel, preflight_styles %}
+{% from "components/form_section.html" import form_section %}
+{% from "tools/_hotspot_picker.html" import hotspot_picker, hotspot_picker_styles %}
+
+{% block title %}{{ page_title or (adapter.label ~ " — Ranomics Tools") }}{% endblock %}
+
+{% block content %}
+  {# Germinal form. Same two-panel layout as the rfantibody and rfd4 forms:
+     inputs left, the shared About panel right, which reads
+     tools/germinal/meta.py rather than copy kept here.
+
+     EVERY BOUND BELOW IS THE ADAPTER'S OWN. tools/germinal/__init__.py sets
+     _MIN_TRAJECTORIES 1, _MAX_TRAJECTORIES 40, _DEFAULT_TRAJECTORIES 10 and
+     _MIN_PASSING 1, and refuses anything outside them in validate(); the
+     min/max attributes here only save the reader a round trip. The
+     stop-early box additionally may not exceed the trajectory count, which
+     is checked server-side only — the browser cannot compare two fields.
+
+     WHAT IS NOT ON THIS FORM, AND WHY. Germinal's Hydra config exposes well
+     over a hundred keys. CDR and framework lengths are pinned by the preset
+     and are deliberately absent: their sum must equal the template binder
+     length exactly (131 for a VHH), and a sum that is too SMALL does not
+     raise -- it designs a 131-residue binder with its CDRs in the wrong
+     places. The structure-prediction backend, the antibody language model
+     and the filter thresholds are fixed by the image for licence reasons
+     (docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 3). Nothing on this
+     page lets a customer select them.
+
+     NO PER-DESIGN CONFIDENCE FIGURE IS PROMISED ON THIS PAGE. The scoring a
+     Germinal result carries is named on the results page, not here.
+
+     NOTE ON HOTSPOT NUMBERING: residues are entered in the uploaded file's
+     OWN numbering, which the preflight panel below previews. The container
+     renumbers from 1 per chain and maps these through
+     ``PipelineNormalizationReport.renumber_map`` -- see
+     shared/pipeline_normalize.py::normalize_for_germinal for why that is
+     required rather than cosmetic. #}
+  <style>
+    .germinal-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 360px);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .germinal-layout { grid-template-columns: 1fr; }
+    }
+  </style>
+  {{ hotspot_picker_styles() }}
+
+  {% include "tools/_form_hero.html" %}
+
+  {% if error %}
+    <div class="panel" style="background: rgba(248, 113, 113, 0.08); border-color: rgba(248, 113, 113, 0.3);">
+      <div class="panel-body"><strong>Check your inputs:</strong> {{ error }}</div>
+    </div>
+  {% endif %}
+
+  <div class="germinal-layout">
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">Design inputs</span>
+      </div>
+      <div class="panel-body">
+        <form method="POST" action="{{ url_for('tools.tool_submit', tool=adapter.slug) }}" enctype="multipart/form-data" data-tool-slug="{{ adapter.slug }}">
+          {{ csrf_input() }}
+          {{ workspace_hidden_inputs(workspace_ctx) }}
+          {# Only one preset exists. validate() refuses anything else by name
+             rather than silently accepting it, so this stays a hidden input
+             instead of a select until scFv lands. #}
+          <input type="hidden" name="preset" value="vhh">
+
+          {% call form_section("Target", "{target_pdb}, chain {target_chain}, {hotspot_residues#hotspot}", open=true) %}
+          {{ pdb_source_banner(pdb_source) }}
+          <label for="target_pdb" class="label" style="display:block; margin-bottom: 0.4rem;">Target structure</label>
+          <input type="file" name="target_pdb" id="target_pdb" accept=".pdb,.cif,.mmcif"
+                 {% if not pdb_source %}required{% endif %}
+                 style="width: 100%; max-width: 520px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.55rem 0.75rem; font-family: var(--font-body); font-size: 0.9rem; margin-bottom: 0.35rem;">
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1.25rem;">
+            Upload the target structure as .pdb, .cif, or .mmcif.
+          </div>
+
+          <label for="target_chain" class="label" style="display:block; margin-bottom: 0.4rem;">Target chain</label>
+          <input type="text" name="target_chain" id="target_chain" {{ pre_value(pre_fill, "target_chain", "A") }} maxlength="4"
+                 style="width: 100%; max-width: 160px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.55rem 0.75rem; font-family: var(--font-body); font-size: 0.9rem; margin-bottom: 0.35rem;">
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1.25rem;">
+            The chain your epitope sits on, as it is labelled in the file you
+            uploaded. Usually <code>A</code>.
+          </div>
+
+          <label for="hotspot_residues" class="label" style="display:block; margin-bottom: 0.4rem;">Epitope residues</label>
+          <input type="text" name="hotspot_residues" id="hotspot_residues" placeholder="37,39,41,96,98" {{ pre_value(pre_fill, "hotspot_residues", "") }}
+                 required
+                 style="width: 100%; max-width: 320px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.55rem 0.75rem; font-family: var(--font-body); font-size: 0.9rem; margin-bottom: 0.35rem;">
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 0.75rem;">
+            The patch you want covered, as residue numbers from the chain above
+            (e.g. <code>37,39,41,96,98</code>), in your uploaded file's own
+            numbering. Click residues in the viewer below to toggle them.
+            <strong>This field is what makes Germinal different from a general
+            binder designer</strong> — the epitope steers the design itself
+            rather than being used to filter afterwards, so it is required.
+          </div>
+          {% include "tools/_hotspot_scout_hint.html" %}
+
+          {{ hotspot_picker("Upload a target structure above to enable click-to-pick. Typed entry in the " ~ "Epitope residues" ~ " field above also works.") }}
+          {% endcall %}
+
+          {% call form_section("Run size", "{max_trajectories#trajectory}") %}
+          <label for="max_trajectories" class="label" style="display:block; margin-bottom: 0.4rem;">Number of trajectories</label>
+          <input type="number" name="max_trajectories" id="max_trajectories" min="1" max="40" {{ pre_value(pre_fill, "max_trajectories", "10") }}
+                 style="width: 100%; max-width: 120px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.55rem 0.75rem; font-family: var(--font-body); font-size: 0.9rem; margin-bottom: 0.35rem;">
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 0.75rem;">
+            A trajectory is one attempt: design a nanobody against your
+            epitope, redesign its binding loops, then fold the complex and
+            score it. Trajectories run one after another, and this is the
+            unit of GPU time you pay for.
+          </div>
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1.25rem;">
+            <strong>Not every trajectory produces a candidate, and a run can
+            finish with none.</strong> That is normal for this method rather
+            than a failure, and you still pay for the GPU time the attempts
+            used. First time on a target, start at 10 to confirm the epitope
+            is reachable before buying more.
+          </div>
+
+          <label for="max_passing_designs" class="label" style="display:block; margin-bottom: 0.4rem;">Stop early after this many candidates <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
+          <input type="number" name="max_passing_designs" id="max_passing_designs" min="1" max="40" {{ pre_value(pre_fill, "max_passing_designs", "") }}
+                 style="width: 100%; max-width: 120px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.55rem 0.75rem; font-family: var(--font-body); font-size: 0.9rem; margin-bottom: 0.35rem;">
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1.25rem;">
+            Leave blank to run every trajectory. Setting it stops the run once
+            this many candidates have passed, which can only make a run
+            shorter and cheaper, never longer. It cannot be higher than the
+            trajectory count.
+          </div>
+          {% endcall %}
+
+          <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1rem;">
+            Runs against your own target. Upload a structure, name the
+            epitope. Results emailed when the run completes.
+          </div>
+
+          {{ field_campaign(prefilled=pre_fill) }}
+
+          {{ wallet_estimate_panel(tool_slug=adapter.slug, balance_usd=(wallet.get('balance_usd') if wallet else None)) }}
+          {{ wallet_topup_gate(tool_slug=adapter.slug, balance_usd=(wallet.get('balance_usd') if wallet else None)) }}
+
+          {# Preflight panel: server-rendered when tool_submit re-renders with
+             a NEEDS_FIX verdict (hard gate); otherwise an empty placeholder
+             preflight.js fills once a structure is attached. #}
+          {{ preflight_styles() }}
+          {% if preflight_verdict %}
+            {{ preflight_panel(preflight_verdict, tool_slug=adapter.slug) }}
+          {% else %}
+            <div id="preflight-panel"
+                 class="preflight-panel"
+                 data-tool="{{ adapter.slug }}"
+                 data-kind=""
+                 data-ok="1"></div>
+          {% endif %}
+
+          {# Submit is the gate. /tools/<slug> is a public GET, so an
+             anonymous visitor reads the whole form and hits the wall here.
+             POST .../submit and .../preflight stay @login_required. #}
+          {% if viewer_is_signed_in() %}
+            <button type="submit" class="btn-primary"
+                    id="tool-submit-btn"
+                    {% if preflight_verdict and not preflight_verdict.ok %}disabled aria-disabled="true"{% endif %}>
+              Submit run
+            </button>
+            {% include "components/_check_settings.html" %}
+          {% else %}
+            {% include "components/_signin_cta.html" %}
+          {% endif %}
+        </form>
+      </div>
+    </div>
+
+    {{ about_panel(adapter, tool_about(adapter)) }}
+  </div>
+
+  {# NGL is vendored in /static/vendor/ to avoid a CDN dependency in
+     production. The picker JS degrades gracefully if NGL fails to load —
+     the typed field keeps working either way. #}
+  <script src="{{ url_for('static', filename='vendor/ngl.min.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/hotspot_picker.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/preflight.js') }}" defer></script>
+  <script>
+    window.addEventListener('DOMContentLoaded', function () {
+      if (typeof window.initHotspotPicker !== 'function') return;
+      window.initHotspotPicker({
+        pdbInputId: 'target_pdb',
+        hotspotInputId: 'hotspot_residues',
+        chainInputId: 'target_chain',
+        viewerId: 'hotspot-viewer',
+        emptyMessageId: 'hotspot-empty',
+        surfaceToggleId: 'hotspot-surface-toggle',
+        clearBtnId: 'hotspot-clear-btn',
+        // chainPrefixed is deliberately ABSENT, as on the rfantibody form.
+        // validate() in tools/germinal/__init__.py accepts a chain-prefixed
+        // spelling and strips it, so bare ints from a click need no
+        // stripping and match what the field's placeholder shows.
+      });
+    });
+  </script>
+  {{ prefill_script(pre_fill) }}
+  {{ wallet_partials_script() }}
+{% endblock %}

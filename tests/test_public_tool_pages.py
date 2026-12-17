@@ -899,7 +899,7 @@ class TestRenderedLedeRules:
         # out, so a registry that half-populated or a flag left off cannot
         # make the loop below pass over three tools. 15 since step 7A
         # registered rfd4.
-        assert len(slugs) == 15, f"expected 15 adapters, got {slugs}"
+        assert len(slugs) == 16, f"expected 16 adapters, got {slugs}"
         cached = _LEDES.get(flask_app)
         if cached is not None:
             return cached
@@ -916,7 +916,7 @@ class TestRenderedLedeRules:
                 "assertion about its wording would be vacuous"
             )
             out[slug] = hero
-        assert served == 15, f"only {served} tool pages returned 200"
+        assert served == 16, f"only {served} tool pages returned 200"
         _LEDES[flask_app] = out
         return out
 
@@ -1636,7 +1636,7 @@ class TestProteinaScoringClaimIsConsistent:
         neither needed a new claim pattern.
         """
         flask_app, slugs = all_tools_app
-        assert len(slugs) == 15, f"expected 15 adapters, got {slugs}"
+        assert len(slugs) == 16, f"expected 16 adapters, got {slugs}"
         client = flask_app.test_client()
         offenders = {}
         seen_proteina = 0
@@ -1895,7 +1895,7 @@ class TestEveryJsonLdBlockIsClean:
         from flask import template_rendered
 
         flask_app, slugs = all_tools_app
-        assert len(slugs) == 15, f"expected 15 adapters, got {slugs}"
+        assert len(slugs) == 16, f"expected 16 adapters, got {slugs}"
         expected = self._jsonld_templates()
 
         rendered: set[str] = set()
