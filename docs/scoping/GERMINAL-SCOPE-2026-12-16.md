@@ -808,8 +808,13 @@ pulls Elastic-2.0, which forbids hosted service use. What is Leo's rather than m
 whether relying on a superseded MIT grant is a position he wants to take; the 2026-12-08
 audit already flagged the same question for the running BindCraft image and called it "a
 Leo / counsel question, not an engineering one". Had the answer been no, Germinal would have gone back
-to the geometry-and-confidence subset in section 3. BindCraft still needs its own
-decision: the pin for production BindCraft is PR #44 on llm-proteinDesigner, unmerged.
+to the geometry-and-confidence subset in section 3. BindCraft no longer needs a separate
+decision: #563 moved its pipeline into this repo carrying the same pin, so
+`docker/bindcraft/Dockerfile.modal` now fetches FreeBindCraft at
+`5a469149aae943139b47ac9c61eb1f8818c4a939` too. The exposure this section describes --
+production BindCraft cloning FreeBindCraft unpinned and picking up Elastic-2.0 on its next
+rebuild -- is closed. llm-proteinDesigner, where that fix was first written as PR #44, was
+archived on 2026-12-17.
 
 **Q2 — do we restrict release 1 to scFv instead of VHH?** The one remaining licence
 UNKNOWN is AbLang1-heavy's weights, and that is the VHH path specifically. If we disable
