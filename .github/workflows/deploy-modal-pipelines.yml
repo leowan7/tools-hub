@@ -1,0 +1,107 @@
+name: Deploy Modal pipeline apps
+
+# Deploys the five composite pipeline apps (one Modal deploy per matrix job):
+#   bindcraft, boltzgen, pxdesign, rfantibody, rfdiffusion
+#   app:   infrastructure/modal/<app>_app.py
+#   image: docker/<app>/Dockerfile.modal
+#
+# Push to main deploys all five to the Modal environment `main`. A manual run
+# deploys all five to the environment picked in the form (default `staging`).
+#
+# Moved here from llm-proteinDesigner's deploy-modal.yml at commit 313b732.
+# Not carried over: that workflow also deployed a pull request's changed apps
+# to `staging`. Nothing here runs on pull_request.
+#
+# Prerequisites:
+#   - Repository secrets MODAL_TOKEN_ID and MODAL_TOKEN_SECRET are set.
+#   - For a manual staging run, the Modal `staging` environment exists.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infrastructure/modal/**'
+      - 'docker/**'
+      # The remaining files the five images are built from: each app file
+      # add_local_file()s or COPYs these, and add_local_dir()s ./contracts.
+      - 'backend/pdb_utils/pipeline_normalize.py'
+      - 'backend/tests/fixtures/target_pdl1.pdb'
+      - 'contracts/**'
+      - '.github/workflows/deploy-modal-pipelines.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Modal environment'
+        required: false
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - main
+
+concurrency:
+  group: deploy-modal-pipelines-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ matrix.app }} to ${{ github.event_name == 'push' && 'main' || inputs.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - bindcraft
+          - boltzgen
+          - pxdesign
+          - rfantibody
+          - rfdiffusion
+
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_ENVIRONMENT: ${{ github.event_name == 'push' && 'main' || inputs.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Modal client
+        run: |
+          python -m pip install --upgrade pip
+          # Same range llm-proteinDesigner's workflow installed. Its comment
+          # gave the reason for the ceiling: Modal 1.7.0 dropped support for
+          # Images built on Python 3.10, and these images bring their own
+          # Python (add_python=None in each app file).
+          pip install 'modal>=1.4,<1.7'
+
+      - name: Verify Modal auth
+        run: |
+          modal app list --env "$MODAL_ENVIRONMENT" >/dev/null
+
+      - name: Deploy ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          app_file="infrastructure/modal/${{ matrix.app }}_app.py"
+          if [ ! -f "$app_file" ]; then
+            echo "::error::$app_file not found"
+            exit 1
+          fi
+          echo "Deploying $app_file to env=$MODAL_ENVIRONMENT"
+          modal deploy --env "$MODAL_ENVIRONMENT" "$app_file" | tee "deploy-${{ matrix.app }}.log"
+
+      - name: Upload deploy log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: modal-pipeline-deploy-log-${{ matrix.app }}
+          path: deploy-${{ matrix.app }}.log
+          if-no-files-found: warn
