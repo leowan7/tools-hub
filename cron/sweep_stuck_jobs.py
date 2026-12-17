@@ -91,8 +91,8 @@ _HOLD_CHUNK = 100
 def _sweep_stranded_holds(client, now: datetime, summary: dict) -> None:
     """Retry holds that nothing closed: a failed release or settle is only logged.
 
-    A hold is open while no row other than a ``run_debit`` names it as parent
-    (shared/wallet.py::_has_open_hold). Its job is the ``tool_jobs`` row whose
+    A hold is open while no row other than a ``run_debit`` names it as parent.
+    Its job is the ``tool_jobs`` row whose
     ``inputs._wallet.hold_tx_id`` is the hold id; ``wallet_transactions.job_id``
     is NULL on holds. A hold with no job is released; a hold whose job ended is
     sent back through the job's own settle route, which charges or refunds by

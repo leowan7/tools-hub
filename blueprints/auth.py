@@ -762,7 +762,7 @@ def logout():
 def _record_marketing_opt_out(user_id: str) -> bool:
     """Set ``user_metadata.email_preferences.marketing_email = False``.
 
-    The crons in ``cron.reengagement`` and ``cron.signup_credit`` read this key.
+    The cron in ``cron.reengagement`` reads this key.
     """
     from shared.credits import get_service_client  # noqa: PLC0415
 

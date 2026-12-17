@@ -13,8 +13,6 @@
                              tool_slug (optional), job_id (optional),
                              note (optional)
      user_email            session.user_email
-     signup_credit_status  None, or {remaining_usd, expires_at} while unspent
-                           signup credit remains (shared.wallet.signup_credit_status)
 #}
 
 {% block title %}Wallet: Ranomics Tools{% endblock %}
@@ -91,14 +89,6 @@
           <span class="wallet-stat-label">Spent today</span>
           <span class="wallet-stat-value">${{ display_cost_usd(wallet.spent_today_usd if wallet and wallet.spent_today_usd is not none else 0) }}</span>
         </div>
-        {% if signup_credit_status %}
-        {% set _exp = signup_credit_status.expires_at %}
-        <div class="wallet-stat">
-          <span class="wallet-stat-label">Signup credit</span>
-          <span class="wallet-stat-value">${{ display_balance_usd(signup_credit_status.remaining_usd) }}</span>
-          <span class="wallet-stat-foot">of ${{ display_balance_usd(signup_credit_status.grant_usd) }} unspent, expires {{ _exp.strftime('%B') }} {{ _exp.day }}, {{ _exp.year }} (UTC)</span>
-        </div>
-        {% endif %}
       </div>
     </div>
   </div>
