@@ -1,0 +1,98 @@
+# Modal variant of docker/bindcraft/Dockerfile.
+# Diff vs production:
+#   1. Miniforge download uses `curl -fsSL --retry` (RunPod's `wget -q` fails on Modal build net)
+#   2. No COPY run_pipeline.py (Modal mounts it via add_local_file / add_local_dir)
+#   3. No CMD (Modal invokes @app.function bodies directly; see infrastructure/modal/bindcraft_app.py)
+# Everything else byte-identical to the production Dockerfile — validated by the spike at
+# scratch/modal_spike/bindcraft_spike.py (ran end-to-end on Modal A100-80GB).
+
+FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+
+SHELL ["/bin/bash", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Etc/UTC \
+    PYTHONUNBUFFERED=1 \
+    BINDCRAFT_DIR=/app
+
+# ---------- System deps ----------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates curl git rsync libgfortran5 wget \
+    build-essential pkg-config procps unzip && \
+    rm -rf /var/lib/apt/lists/*
+
+# ---------- OpenCL ----------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ocl-icd-libopencl1 clinfo && \
+    rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /etc/OpenCL/vendors && \
+    echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
+
+# ---------- Miniforge (conda) — PATCHED: curl with retries instead of wget -q ----------
+ENV CONDA_DIR=/miniforge3
+RUN curl -fsSL --retry 5 --retry-delay 10 \
+        https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh \
+        -o /tmp/miniforge.sh && \
+    bash /tmp/miniforge.sh -b -p ${CONDA_DIR} && \
+    rm -f /tmp/miniforge.sh
+ENV PATH=${CONDA_DIR}/bin:${PATH}
+RUN conda config --set channel_priority strict && \
+    conda config --set always_yes yes && \
+    conda update -n base -c conda-forge conda && \
+    conda clean -afy
+
+# ---------- Clone FreeBindCraft (pinned) ----------
+# Pinned to 5a469149aae943139b47ac9c61eb1f8818c4a939 (2026-11-16), the parent of
+# c1fcd0e52316, which relicensed FreeBindCraft from MIT to Elastic License 2.0 on
+# 2026-11-19. ELv2's first limitation prohibits providing the software to third
+# parties as a hosted or managed service, which is what this image is built for.
+# A relicence is not retroactive, so this ref stays available under the MIT terms
+# its LICENSE carries; an unpinned clone pulls ELv2 code on the next rebuild.
+# Read the LICENSE at any new ref before moving this pin.
+#
+# --depth 1 cannot check out an arbitrary commit, so fetch the SHA shallowly
+# rather than drop the depth limit (a full clone is large and slows every rebuild).
+WORKDIR /app
+RUN git init /app/src && \
+    git -C /app/src remote add origin https://github.com/cytokineking/FreeBindCraft.git && \
+    git -C /app/src fetch --depth 1 origin 5a469149aae943139b47ac9c61eb1f8818c4a939 && \
+    git -C /app/src checkout FETCH_HEAD && \
+    shopt -s dotglob && mv /app/src/* /app/ && rm -rf /app/src
+
+RUN chmod +x /app/functions/dssp || true && \
+    chmod +x /app/functions/sc || true
+
+# ---------- FreeBindCraft install (slow: 20-30 min) ----------
+# --skip-gpu-check is REQUIRED: at the pin install_linux.sh:68-70 runs
+# extras/check_linux_driver.py unless it is passed, and that shells out to
+# nvidia-smi and exits non-zero. Both builders here are GPU-less (GitHub Actions
+# ubuntu-latest, and Modal's image builder), so without it this layer fails --
+# upstream's own Dockerfile passes it for the same reason. It also propagates to
+# the final check (install_linux.sh:164), so GPU execution is NOT verified at
+# build time; run_pipeline.py::startup_check is what refuses to run without one
+# (it exits 1 when jax.devices("gpu") is empty).
+# --cuda 12.1 is a legacy no-op at the pin: the pip profile supplies CUDA 12.9.
+RUN bash -lc 'source ${CONDA_DIR}/etc/profile.d/conda.sh && \
+    bash /app/install_bindcraft.sh --pkg_manager conda --cuda 12.1 --skip-gpu-check --no-pyrosetta'
+
+# ---------- Verify critical deps ----------
+RUN ${CONDA_DIR}/envs/BindCraft/bin/python -c "\
+import jax; print('JAX', jax.__version__); \
+import openmm; print('OpenMM', openmm.__version__); \
+from Bio.PDB import PDBParser; print('Biopython OK')"
+
+# ---------- Activate conda env on PATH ----------
+ENV PATH=${CONDA_DIR}/envs/BindCraft/bin:${CONDA_DIR}/bin:${PATH} \
+    LD_LIBRARY_PATH=${CONDA_DIR}/envs/BindCraft/lib:${LD_LIBRARY_PATH} \
+    CONDA_DEFAULT_ENV="BindCraft" \
+    BINDCRAFT_HOME=/app
+
+ENV OPENMM_PLATFORM_ORDER=CUDA,OpenCL \
+    OPENMM_DEFAULT_PLATFORM=CUDA
+
+# Ensure `requests` is in the BindCraft conda env (used by run_pipeline.py for webhook + uploads)
+# pydantic is required by /opt/contracts (vendored from tools-hub/contracts/)
+# which run_pipeline.py imports for ToolPayload validation.
+RUN ${CONDA_DIR}/envs/BindCraft/bin/pip install --no-cache-dir requests "pydantic>=2,<3"
+
+# NOTE: no COPY or CMD — Modal invokes @app.function bodies directly.
