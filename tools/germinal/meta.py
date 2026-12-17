@@ -148,7 +148,7 @@ PILOT: dict | None = {
     # number imply it.
     "params": {
         "preset": "vhh",
-        "max_trajectories": "4",
+        "num_designs": "4",
     },
     "next_step": (
         "Read where the four attempts stopped, not how many passed. If they "

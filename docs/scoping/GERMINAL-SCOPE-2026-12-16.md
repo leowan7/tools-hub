@@ -796,7 +796,10 @@ useful to every future tool regardless of how Q1 is answered.
 
 ## 9. Open questions for Leo
 
-**Q1 — pin FreeBindCraft at the MIT commit, for Germinal and for BindCraft?** Section 3A
+**Q1 — pin FreeBindCraft at the MIT commit, for Germinal and for BindCraft? ANSWERED —
+Leo, 2026-12-16: "Lock the version." Section 3A carries the decision and the full SHA; the
+reasoning below is kept as the record of what he was deciding, not as an open item.**
+Section 3A
 settles the engineering: `5a469149aae9` is the last MIT commit, a relicence is not
 retroactive, and pinning there gives Germinal a licence-clean PyRosetta replacement that
 covers every PyRosetta-derived metric in its VHH filter set. The same pin also closes a
@@ -804,8 +807,9 @@ live exposure — production BindCraft clones FreeBindCraft unpinned, so its nex
 pulls Elastic-2.0, which forbids hosted service use. What is Leo's rather than mine is
 whether relying on a superseded MIT grant is a position he wants to take; the 2026-12-08
 audit already flagged the same question for the running BindCraft image and called it "a
-Leo / counsel question, not an engineering one". If the answer is no, Germinal goes back
-to the geometry-and-confidence subset in section 3 and BindCraft needs its own decision.
+Leo / counsel question, not an engineering one". Had the answer been no, Germinal would have gone back
+to the geometry-and-confidence subset in section 3. BindCraft still needs its own
+decision: the pin for production BindCraft is PR #44 on llm-proteinDesigner, unmerged.
 
 **Q2 — do we restrict release 1 to scFv instead of VHH?** The one remaining licence
 UNKNOWN is AbLang1-heavy's weights, and that is the VHH path specifically. If we disable

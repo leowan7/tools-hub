@@ -697,7 +697,7 @@ _PANEL_HOTSPOT_FORMS = {
     # multi-chain tests below hand it. Binder length is NOT a field: the VHH
     # preset pins it to the template's 131 residues, because the CDR and
     # framework lengths must sum to exactly that.
-    "germinal":    {"preset": "vhh", "max_trajectories": "2"},
+    "germinal":    {"preset": "vhh", "num_designs": "2"},
 }
 
 

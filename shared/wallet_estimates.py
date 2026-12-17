@@ -741,7 +741,8 @@ TOOL_SPECS: Mapping[str, ToolSpec] = {
         # shared/pdb_preflight_rules.py::_GERMINAL's envelope evaluated at its
         # own anchor: runtime_base_min 45.0 + runtime_fixed_min 4.0, i.e.
         # (45 + 4) x 60 = 2940 s for runtime_baseline_designs 10. The 45 min
-        # is upstream's 2-8 min per-trajectory range (README:509, for a 130
+        # is upstream's 2-8 min per-trajectory range (quoted at
+        # docs/scoping/GERMINAL-SCOPE-2026-12-16.md:73, for a 130
         # residue target on an H100 80GB) taken at its midpoint and moved to
         # the 120 aa anchor; the 4 min is the cold start plus trajectory 1's
         # JAX compile, which the cached ``germinal_design._af_model`` makes a
@@ -753,17 +754,17 @@ TOOL_SPECS: Mapping[str, ToolSpec] = {
         # docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 5.3 is what
         # replaces the midpoint with a figure; until it runs, the quote is an
         # estimate carrying upstream's own spread of 4x between the fast and
-        # slow ends of its range (2-8 min per trajectory, README:509).
+        # slow ends of its range (2-8 min per trajectory).
         expected_gpu_seconds=2940.0,
         designs_per_run_baseline=10,
         # TRAJECTORIES, under the key six other adapters already stamp.
-        # tools/germinal/__init__.py:222 writes ``num_designs`` =
+        # tools/germinal/__init__.py::build_payload writes ``num_designs`` =
         # max_trajectories. Trajectories are the right thing to scale on
         # because they are the only BOUNDED quantity: upstream's loop stops on
         # whichever of max_trajectories / max_passing_designs comes first, and
         # accepted designs are an outcome, not an input. A run that accepts
         # zero designs is a legitimate result of this method
-        # (README:511 quotes roughly one passing design per GPU hour), so
+        # (upstream quotes roughly one passing design per GPU hour), so
         # billing accepted designs would mean billing nothing for real GPU
         # work. Section 7 of the scoping document records that reasoning;
         # question 4 of its section 9 is Leo confirming it.

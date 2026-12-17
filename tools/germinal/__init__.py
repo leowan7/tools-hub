@@ -170,7 +170,18 @@ def validate(
             deduped.append(res)
     hotspot_residues = deduped
 
-    raw_trajectories = (form.get("max_trajectories") or "").strip()
+    # ``num_designs`` on the WIRE, ``max_trajectories`` everywhere inside: the
+    # form field has to carry a name the shared size parser reads, because
+    # static/js/preflight.js forwards that input under its own name
+    # (static/js/preflight.js::designsInput) and both /preflight and
+    # /api/wallet/estimate resolve the count through
+    # shared/pdb_intake.py::_parse_preflight_size_params, which reads
+    # ``num_designs`` and ``designs_per_shard`` and nothing else. Named
+    # ``max_trajectories`` the field was invisible to both, so every quote and
+    # runtime figure came out at the 10-trajectory baseline whatever the
+    # customer picked. Pinned by
+    # tests/test_germinal_adapter.py::test_the_form_count_field_is_a_name_the_shared_size_parser_reads.
+    raw_trajectories = (form.get("num_designs") or "").strip()
     raw_trajectories = raw_trajectories or str(_DEFAULT_TRAJECTORIES)
     try:
         max_trajectories = int(raw_trajectories)

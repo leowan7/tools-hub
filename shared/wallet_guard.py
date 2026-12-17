@@ -98,15 +98,13 @@ REASON_ESTIMATE_FAILED = "estimate_failed"
 # same shape as iggm's and rfd4's and in this repo:
 # tools/germinal/run_pipeline.py::sweep_designs calls ``upload_file`` and
 # ``send_heartbeat`` in its per-design loop. Its one preset (``vhh``) is the
-# only tier the adapter admits (tools/germinal/__init__.py:97-98), so the set
+# only tier the adapter admits (tools/germinal/__init__.py::validate), so the set
 # membership covers it.
 #
 # germinal's start minimum is its $8.00 base cap, set in ``live_start_usd``
-# below; the reasoning is there. It is NOT measured. An earlier revision of this
-# comment said germinal deliberately had no start minimum: that was wrong and
-# the consequence was concrete -- on a live-charging tool the start gate IS the
-# admission check, so $0 would have let any non-zero balance start a run that
-# settles in dollars.
+# below; the reasoning is there. It is NOT measured. It must not be $0: on a
+# live-charging tool the start gate IS the admission check, so $0 would let any
+# non-zero balance start a run that settles in dollars.
 _LIVE_ALL_PRESETS = frozenset(
     {
         "bindcraft",

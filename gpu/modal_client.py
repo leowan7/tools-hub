@@ -185,7 +185,7 @@ CONTRACT_VERSION = "2.0.0"
 PRESET_CAPS: Dict[tuple[str, str], int] = {
     # Germinal epitope-targeted antibody design: slug "germinal" ->
     # ``ranomics-germinal-prod``. ONE preset, ``vhh``
-    # (tools/germinal/__init__.py:97-98 refuses anything else), so there is no
+    # (tools/germinal/__init__.py::validate refuses anything else), so there is no
     # second row to add until scFv lands.
     #
     # 21600 s = 6 h, and it MUST equal _MAX_SESSION_S in

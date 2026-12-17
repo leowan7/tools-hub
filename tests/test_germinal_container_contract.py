@@ -420,7 +420,11 @@ class TestThePurchasedRunSize:
             "preset": "vhh",
             "target_chain": "A",
             "hotspot_residues": "25,26",
-            "max_trajectories": str(trajectories),
+            # ``num_designs`` is the FORM key; ``max_trajectories`` is what
+            # validate() stores and the container then reads. See
+            # tools/germinal/__init__.py::validate for why the wire name is the
+            # shared one.
+            "num_designs": str(trajectories),
             "max_passing_designs": str(passing),
         }
         inputs, err = validate(form, {})

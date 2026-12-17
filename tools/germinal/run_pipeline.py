@@ -645,7 +645,22 @@ def build_candidate(pdb_file: Path, metrics_row: dict[str, str],
     return candidate
 
 
-def sweep_designs(
+# Serialises the two callers of the sweep. main() stops the watcher with a 10 s
+# join and then sweeps once more itself, but a watcher blocked in upload_file
+# outlives that join -- upload_file allows 120 s -- and _sweep_designs_unlocked
+# adds to ``seen`` only AFTER the upload returns. Without this both threads can
+# claim the same *.pdb: uploaded twice, appended to ``delivered`` twice, and
+# ranked twice from independent reads of len(delivered).
+_SWEEP_LOCK = threading.Lock()
+
+
+def sweep_designs(*args, **kwargs) -> int:
+    """Locked entry point. Signature is _sweep_designs_unlocked's, below."""
+    with _SWEEP_LOCK:
+        return _sweep_designs_unlocked(*args, **kwargs)
+
+
+def _sweep_designs_unlocked(
     experiment: str,
     seen: set[str],
     delivered: list[dict],

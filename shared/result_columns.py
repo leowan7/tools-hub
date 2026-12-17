@@ -74,7 +74,7 @@ _TOOL_RESULT_COLUMNS: dict[str, list[str]] = {
     #     and in the final candidates list, but not allowlisted by the webhook,
     #     so a streaming row would show an em dash and then fill in at the end.
     #     Add them WITH the allowlist entry, not before it.
-    "germinal": ["ipTM", "pLDDT", "i_pae", "against_bar"],
+    "germinal": ["ipTM", "pLDDT", "i_pae"],
     # NO ``rfd4`` KEY, for the ``cluster_id`` reason above: a column header is a
     # claim the number exists. tools/rfd4/run_pipeline.py::_upload_design writes
     # ``{"rank", "name", "pdb_key"}`` plus, when the binder chain is

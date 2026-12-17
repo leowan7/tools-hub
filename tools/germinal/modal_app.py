@@ -15,8 +15,8 @@ returns that file inline via ``smoke_result``.
 NO WEIGHTS VOLUME, unlike tools/rfd4 and tools/proteina. Everything this image
 loads is baked: the AF2-multimer parameters and chai's checkpoints are both
 warmed into the image at build time. The parameters are ~5.3 GB, the size
-upstream's own documentation gives for alphafold_params_2022-12-06.tar, and NOT
-the ~4 GB this docstring used to claim. Nobody has measured the tar this
+upstream's own documentation gives for alphafold_params_2022-12-06.tar.
+Nobody has measured the tar this
 Dockerfile pulls; a BindCraft-2 AlphaFold-2 fetch on this account read 5.59 GB on
 its Volume on 2026-12-16, which is a different fetch and is recorded in no file
 in this repo, so it is a reason to expect ~5.3 GB rather than less, not a figure

@@ -21,8 +21,9 @@ it is still reasoned rather than measured.
 - The pre-payment preview had two competing lookup tables for which tool gets which
   cleanup. The second had no callers at all and had already fallen two tools behind;
   deleted, with the reasoning left in its place.
-- Refreshed the checksum lock on the shared PDB-cleanup module. It was already stale from
-  the earlier Germinal work, so the drift job in CI would have failed on merge.
+- Refreshed the checksum lock on the shared PDB-cleanup module, which this work edits.
+  I first reported it as having been stale before this work started; that was wrong. It
+  matched trunk exactly and was stale only against the already-edited working folder.
 - Rewrote the customer-facing copy that overstated what this build does. It no longer
   claims the published filter set runs, and the near-miss counts it promises are now
   actually shown on the results page.

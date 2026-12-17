@@ -19,6 +19,8 @@ Three rules carry the most weight and each has its own case below:
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from tools import germinal
@@ -30,7 +32,7 @@ def _form(**overrides):
         "preset": "vhh",
         "target_chain": "A",
         "hotspot_residues": "25,26,39,41",
-        "max_trajectories": "10",
+        "num_designs": "10",
     }
     base.update(overrides)
     return base
@@ -49,21 +51,21 @@ def test_a_minimal_valid_form_passes():
 
 
 def test_trajectories_default_when_the_field_is_blank():
-    inputs, err = validate(_form(max_trajectories=""), {})
+    inputs, err = validate(_form(num_designs=""), {})
     assert err is None
     assert inputs["max_trajectories"] == 10
 
 
 def test_blank_stop_early_means_run_every_trajectory():
     """Not absent: recorded as the trajectory count, so a clone reproduces it."""
-    inputs, err = validate(_form(max_trajectories="25"), {})
+    inputs, err = validate(_form(num_designs="25"), {})
     assert err is None
     assert inputs["max_passing_designs"] == 25
 
 
 def test_num_designs_mirrors_trajectories_for_the_estimator():
     """shared/wallet_estimates.py scales on ``num_designs``."""
-    inputs, err = validate(_form(max_trajectories="7"), {})
+    inputs, err = validate(_form(num_designs="7"), {})
     assert err is None
     assert inputs["num_designs"] == inputs["max_trajectories"] == 7
 
@@ -142,7 +144,7 @@ def test_an_absent_target_chain_key_defaults_to_A():
 
 @pytest.mark.parametrize("raw", ["0", "-1", "41", "1000"])
 def test_out_of_range_trajectory_counts_are_refused(raw):
-    inputs, err = validate(_form(max_trajectories=raw), {})
+    inputs, err = validate(_form(num_designs=raw), {})
     assert inputs is None
     # Read off the module rather than hard-coded, so moving the cap moves the
     # test with it instead of failing on the message text.
@@ -182,7 +184,7 @@ def test_the_trajectory_cap_matches_the_session_ceiling_it_is_derived_from():
 
 @pytest.mark.parametrize("raw", ["abc", "1.5", "1e3", " "])
 def test_non_integer_trajectory_counts_are_refused(raw):
-    inputs, err = validate(_form(max_trajectories=raw), {})
+    inputs, err = validate(_form(num_designs=raw), {})
     if raw.strip() == "":
         # Blank defaults rather than failing; covered above.
         assert inputs is not None
@@ -193,7 +195,7 @@ def test_non_integer_trajectory_counts_are_refused(raw):
 
 def test_a_stop_early_count_above_the_trajectory_count_is_refused():
     inputs, err = validate(
-        _form(max_trajectories="10", max_passing_designs="50"), {}
+        _form(num_designs="10", max_passing_designs="50"), {}
     )
     assert inputs is None
     assert "never be reached" in err
@@ -201,7 +203,7 @@ def test_a_stop_early_count_above_the_trajectory_count_is_refused():
 
 def test_a_stop_early_count_equal_to_the_trajectory_count_is_allowed():
     inputs, err = validate(
-        _form(max_trajectories="10", max_passing_designs="10"), {}
+        _form(num_designs="10", max_passing_designs="10"), {}
     )
     assert err is None
     assert inputs["max_passing_designs"] == 10
@@ -209,7 +211,7 @@ def test_a_stop_early_count_equal_to_the_trajectory_count_is_allowed():
 
 def test_a_zero_stop_early_count_is_refused():
     inputs, err = validate(
-        _form(max_trajectories="10", max_passing_designs="0"), {}
+        _form(num_designs="10", max_passing_designs="0"), {}
     )
     assert inputs is None
     assert "at least 1" in err
@@ -239,7 +241,7 @@ def test_the_preset_defaults_to_vhh():
 
 def test_build_payload_carries_both_loop_bounds_and_no_presigned_url():
     inputs, err = validate(
-        _form(max_trajectories="12", max_passing_designs="3"), {}
+        _form(num_designs="12", max_passing_designs="3"), {}
     )
     assert err is None
     spec = build_payload(inputs, "https://example.invalid/signed")
@@ -270,3 +272,38 @@ def test_the_adapter_is_registered_under_its_slug():
     assert adapter.requires_pdb is True
     assert adapter.form_template == "tools/germinal_form.html"
     assert adapter.results_partial == "tools/germinal_results.html"
+
+# ---------------------------------------------------------------------------
+# The wire name of the run-size field
+# ---------------------------------------------------------------------------
+
+def test_the_form_count_field_is_a_name_the_shared_size_parser_reads():
+    """The form's count field must be readable by the SHARED size parser.
+
+    The bug this pins: the field shipped as ``max_trajectories``, which
+    ``shared/pdb_intake.py::_parse_preflight_size_params`` does not read (it
+    reads ``num_designs`` then ``designs_per_shard``). static/js/preflight.js
+    forwards the input under its own ``name``, so both /preflight and
+    /api/wallet/estimate received no count at all and fell back to
+    ``designs_per_run_baseline`` -- 10 trajectories -- for a 1-trajectory run
+    and a 40-trajectory run alike. The submit path was never wrong, because it
+    parses the VALIDATED inputs, which carry ``num_designs`` either way; only
+    the two pre-submit endpoints were blind, which is why nothing failed.
+
+    Asserted against the template rather than against a dict of my own, because
+    the template is where the name has to be right.
+    """
+    from pathlib import Path
+
+    from shared.pdb_intake import _parse_preflight_size_params
+
+    html = (Path(__file__).resolve().parents[1] / "templates" / "tools"
+            / "germinal_form.html").read_text(encoding="utf-8")
+    names = re.findall(r'<input[^>]*?name="([^"]+)"', html)
+    assert names, "no input fields found -- the regex or the template moved"
+    readable = [n for n in names
+                if _parse_preflight_size_params({n: "7"})[1] == 7]
+    assert readable == ["num_designs"], (
+        "the run-size field must be named so the shared parser reads it; "
+        f"the template's inputs are {names} and the parser reads {readable}"
+    )

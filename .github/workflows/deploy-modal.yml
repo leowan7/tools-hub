@@ -32,8 +32,8 @@ name: Deploy Modal apps
 #   - germinal only: this job needs NO Volume (everything it loads is baked
 #     into the image), but its build is the longest in the matrix -- it
 #     installs torch, jax and chai and downloads the AlphaFold-2 parameter set,
-#     which upstream documents at ~5.3 GB and not the ~4 GB this line used to
-#     say. tools/germinal/modal_app.py's module docstring carries the provenance
+#     which upstream documents at ~5.3 GB.
+#     tools/germinal/modal_app.py's module docstring carries the provenance
 #     and says plainly that the tar this image pulls has not been measured. A cached deploy is still seconds; a real rebuild is not.
 #     It is also a LICENCE FORK of upstream germinal: the image patches out
 #     PyRosetta and IgLM and asserts at build time that neither is importable,
