@@ -564,8 +564,7 @@ def _patch_user_ctx(monkeypatch):
            gracefully.
 
     Note: seeding sess["user_id"] instead would make this WORSE — it skips
-    list_users() but lets get_tier(), active_workspaces_count(), and the nav
-    wallet query all reach Supabase.
+    list_users() but lets get_tier() and the nav wallet query reach Supabase.
     """
     from types import SimpleNamespace
 

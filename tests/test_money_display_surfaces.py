@@ -332,8 +332,7 @@ def test_money_directions_round_as_labelled():
         "the default is still NEAREST; only the directional call sites changed"
     )
     assert _money("24.4950") == "24.50", "the default must remain NEAREST"
-    # Whole values keep their bare form, which is why the signup credit email
-    # says "$5" and not "$5.00".
+    # Whole values keep their bare form.
     assert _money("5", "down") == "5"
 
 

@@ -41,7 +41,6 @@ def _timeout(store, *, candidates=(), reconstruct_exc=None, recovered=None):
     """
     rec = MagicMock(side_effect=reconstruct_exc, return_value=list(candidates))
     with patch.object(jobs_mod, "get_service_client", store.client), \
-         patch.object(jobs_mod, "_charge_workspace_for_completed_job"), \
          patch.object(jobs_mod, "_send_completion_email"), \
          patch("shared.job_recovery.recover_stuck_job_result", return_value=recovered), \
          patch("shared.job_recovery.reconstruct", rec), \
@@ -129,7 +128,6 @@ def test_the_settle_sees_the_upgraded_class():
     ):
         store = _Jobs(_job_row(gpu_seconds_used=120))
         with patch.object(jobs_mod, "get_service_client", store.client), \
-             patch.object(jobs_mod, "_charge_workspace_for_completed_job"), \
              patch.object(jobs_mod, "_send_completion_email"), \
              patch.object(jobs_mod, "_settle_wallet_hold_for_completed_job",
                           record), \
@@ -209,7 +207,6 @@ def test_complete_job_keeps_them_on_the_timeout_arm():
     store = _Jobs(_job_row(gpu_seconds_used=120))
     rec = MagicMock(return_value=list(DESIGNS))
     with patch.object(jobs_mod, "get_service_client", store.client), \
-         patch.object(jobs_mod, "_charge_workspace_for_completed_job"), \
          patch.object(jobs_mod, "_send_completion_email"), \
          patch("shared.job_recovery.reconstruct", rec), \
          patch("shared.wallet.settle_live_run"):

@@ -371,7 +371,7 @@ class TestMidRunMonitorNoOps:
 
 
 class TestCompleteJobInvokesSettle:
-    """complete_job must call the new settle hook after the workspace charge."""
+    """complete_job must call the settle hook."""
 
     def test_settle_hook_runs_after_succeeded_transition(
         self, monkeypatch
@@ -395,9 +395,6 @@ class TestCompleteJobInvokesSettle:
 
         monkeypatch.setattr(jobs_mod, "get_job", fake_get_job)
         monkeypatch.setattr(jobs_mod, "mark_succeeded", fake_mark_succeeded)
-        monkeypatch.setattr(
-            jobs_mod, "_charge_workspace_for_completed_job", lambda j: None
-        )
         monkeypatch.setattr(
             jobs_mod, "_send_completion_email", lambda j: None
         )
@@ -438,9 +435,6 @@ class TestCompleteJobInvokesSettle:
         monkeypatch.setattr(jobs_mod, "get_job", fake_get_job)
         monkeypatch.setattr(jobs_mod, "mark_failed", fake_mark_failed)
         monkeypatch.setattr(
-            jobs_mod, "_charge_workspace_for_completed_job", lambda j: None
-        )
-        monkeypatch.setattr(
             jobs_mod, "_send_completion_email", lambda j: None
         )
 
@@ -469,9 +463,6 @@ class TestCompleteJobInvokesSettle:
             return ToolJob.from_row(r) if r else None
 
         monkeypatch.setattr(jobs_mod, "get_job", fake_get_job)
-        monkeypatch.setattr(
-            jobs_mod, "_charge_workspace_for_completed_job", lambda j: None
-        )
         monkeypatch.setattr(
             jobs_mod, "_send_completion_email", lambda j: None
         )

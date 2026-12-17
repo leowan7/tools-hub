@@ -46,8 +46,8 @@ a drift guard that silently covers nothing is worse than no guard:
   and billed at the default rate while this file looks green;
 * an empty parameter set fails, rather than reporting green as pytest's
   ``got empty parameter set`` skip;
-* the three copies of the rate card must agree, or a class added to one is
-  billed at the default rate through another.
+* the two copies of the rate card must agree, or a class added to one is
+  billed at the default rate through the other.
 """
 
 from __future__ import annotations
@@ -199,40 +199,35 @@ def test_wallet_gpu_class_is_on_the_rate_card(slug: str) -> None:
     )
 
 
-def test_the_three_rate_cards_agree() -> None:
-    """Three modules keep their own copy of the rate card.
+def test_the_two_rate_cards_agree() -> None:
+    """Two modules keep their own copy of the rate card.
 
-    The estimate reads shared.wallet_estimates', the settle charge reads
-    shared.wallet's, and the workspace ledger reads shared.workspaces'. They
-    are separate dict objects, so adding a GPU class to one leaves the others
+    The estimate reads shared.wallet_estimates' and the settle charge reads
+    shared.wallet's. They
+    are separate dict objects, so adding a GPU class to one leaves the other
     pricing it at DEFAULT_USD_PER_SECOND -- and the test above, which reads
     only the wallet_estimates copy, would pass over exactly that.
 
-    "Three" is repo-local. llm-proteinDesigner keeps a fourth in
+    "Two" is repo-local. llm-proteinDesigner keeps a third in
     backend/pipelines/base.py with DIFFERENT numbers (A100-40GB at 0.000675
     against our 0.000714); it prices only that repo's own pre-submit estimate
     and nothing here reads it, but a reader chasing rate-card drift will meet
     it.
     """
     from shared.wallet import GPU_USD_PER_SECOND as WALLET_CARD
-    from shared.workspaces import GPU_USD_PER_SECOND as WORKSPACE_CARD
 
     assert dict(GPU_USD_PER_SECOND) == dict(WALLET_CARD), (
         "shared.wallet_estimates and shared.wallet rate cards diverged; the "
         "quote and the charge would price the same job differently."
     )
-    assert dict(GPU_USD_PER_SECOND) == dict(WORKSPACE_CARD), (
-        "shared.wallet_estimates and shared.workspaces rate cards diverged."
-    )
-    # DEFAULT_USD_PER_SECOND is a row of the same card, triplicated in the same
-    # three modules and previously uncompared. It is what every unspecced slug
+    # DEFAULT_USD_PER_SECOND is a row of the same card, duplicated in the same
+    # two modules. It is what every unspecced slug
     # and every off-card reported SKU prices at, so a divergence here is the
     # residue this whole change is about.
     from shared.wallet import DEFAULT_USD_PER_SECOND as WALLET_DEFAULT
-    from shared.workspaces import DEFAULT_USD_PER_SECOND as WORKSPACE_DEFAULT
 
-    assert DEFAULT_USD_PER_SECOND == WALLET_DEFAULT == WORKSPACE_DEFAULT, (
-        "the three DEFAULT_USD_PER_SECOND copies diverged"
+    assert DEFAULT_USD_PER_SECOND == WALLET_DEFAULT, (
+        "the two DEFAULT_USD_PER_SECOND copies diverged"
     )
     assert DEFAULT_USD_PER_SECOND == GPU_USD_PER_SECOND["A100-80GB"], (
         "the default rate is documented everywhere as the A100-80GB rate"

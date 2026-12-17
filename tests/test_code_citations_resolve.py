@@ -11,8 +11,8 @@ The scan is repo-wide and derived from ``git ls-files``. A guard scoped to a
 hand-built candidate list reports its blind spots as zeros, so there is no
 candidate list here: every tracked ``.py``/``.html``/``.js`` file is read, and
 a citation that cannot be resolved FAILS rather than being skipped. The only
-exceptions are ``_OUTSIDE_THIS_REPO`` and lines marked ``not-a-citation``,
-both enumerated below.
+exceptions are ``_OUTSIDE_THIS_REPO``, lines marked ``not-a-citation`` and
+the ``_CARRIED_OVER_ROT`` entries, all enumerated below.
 
 Four things the guard deliberately accepts, because tightening any of them
 buys no protection against a rename and would churn prose instead:
@@ -151,13 +151,25 @@ _OUTSIDE_THIS_REPO = frozenset(
         # ``llm-proteinDesigner/docker/<tool>/run_pipeline.py``; the ``<tool>``
         # placeholder is what truncates it to a leading slash here.
         "/run_pipeline.py",
-        # The same repo's rfdiffusion, bindcraft, rfantibody and pxdesign
-        # containers, cited by path from shared/wallet_guard.py for their
-        # per-design uploads.
-        "docker/rfdiffusion/run_pipeline.py",
-        "docker/bindcraft/run_pipeline.py",
-        "docker/rfantibody/run_pipeline.py",
-        "docker/pxdesign/run_pipeline.py",
+        # The llm-proteinDesigner web backend, cited from the five
+        # docker/<tool>/run_pipeline.py files. Those files were copied here
+        # from that repo; its backend/ tree was not, apart from the two files
+        # under backend/ that the images are built from.
+        "backend/pipelines/bindcraft.py",
+        "backend/pipelines/boltzgen.py",
+        "backend/pipelines/rfdiffusion.py",
+        "backend/webhooks/router.py",
+        "backend/jobs/router.py",
+        "backend/storage/client.py",
+        # Upstream tool sources, cited from the same run_pipeline.py files:
+        # FreeBindCraft (docker/bindcraft), BoltzGen (docker/boltzgen) and
+        # RFantibody (docker/rfantibody). None is tracked here.
+        "functions/generic_utils.py",
+        "generic_utils.py",
+        "boltzgen/model/layers/confidence_utils.py",
+        "src/rfantibody/util/quiver.py",
+        "rf2/modules/model_runner.py",
+        "quiver.py",
         # The vendored upstream ESM / ESMFold2 sources, which exist only
         # inside the built esmfold2-design image: ``binder_design.py`` is
         # copied to /opt from the esm tarball by a .run_commands() layer in
@@ -215,6 +227,17 @@ _OUTSIDE_THIS_REPO = frozenset(
 # hidden under a marker is indistinguishable from a token deliberately marked
 # as data, which is what the marker is for. A documented limit, not a defect.
 _NOT_A_CITATION = "not-a-citation"
+
+# ``(citing file, path, symbol)`` citations that do not resolve and are let
+# through anyway. docker/rfdiffusion/run_pipeline.py was copied byte-for-byte
+# from llm-proteinDesigner at 313b732, and one of its citations names a
+# function blueprints/jobs.py does not define. The comment is left as copied,
+# because rewriting it is an edit to the pipeline script.
+# ``test_the_carried_over_rot_list_is_not_stale`` fails once an entry stops
+# matching a live unresolved citation, so the entry goes when the comment does.
+_CARRIED_OVER_ROT = frozenset(
+    {("docker/rfdiffusion/run_pipeline.py", "blueprints/jobs.py", "_share_top_score")}
+)
 
 # A line break either side of the ``::``. 79-column prose wraps at the nearest
 # space, and a citation is mostly space-free, so the ``::`` boundary is where
@@ -523,16 +546,53 @@ def _rot_message(citing: str, line: int, path: str, symbol: str) -> str | None:
     )
 
 
+# The Workspace cap charge was removed from shared/jobs.py in a pull request
+# that may not touch ``tools/**`` (an edit there redeploys the GPU apps). Six
+# comments under ``tools/`` still cite it. Delete this set, and fix those
+# comments, in the next pull request that redeploys the GPU apps anyway.
+# test_the_retired_citation_exemption_is_still_needed fails once they are gone.
+_RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS = frozenset(
+    {("shared/jobs.py", "_charge_workspace_for_completed_job")}
+)
+
+
+def _is_retired_tools_citation(citing: str, path: str, symbol: str) -> bool:
+    return (
+        citing.startswith("tools/")
+        and (path, symbol) in _RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS
+    )
+
+
 def test_every_code_citation_resolves_to_a_real_symbol():
     """The guard. One message listing every rotted citation, not the first."""
     rotted = []
     for citing, line, path, symbol in _CITATIONS:
-        if path in _OUTSIDE_THIS_REPO:
+        if path in _OUTSIDE_THIS_REPO or (citing, path, symbol) in _CARRIED_OVER_ROT:
+            continue
+        if _is_retired_tools_citation(citing, path, symbol):
             continue
         message = _rot_message(citing, line, path, symbol)
         if message:
             rotted.append(message)
     assert not rotted, "\n".join(["rotted code citations:", *rotted])
+
+
+def test_the_carried_over_rot_list_is_not_stale():
+    """Every ``_CARRIED_OVER_ROT`` entry is still a live, unresolved citation."""
+    live = {(citing, path, symbol): line for citing, line, path, symbol in _CITATIONS}
+    for entry in _CARRIED_OVER_ROT:
+        assert entry in live, f"{entry} is no longer cited; delete it"
+        citing, path, symbol = entry
+        assert _rot_message(citing, live[entry], path, symbol), f"{entry} resolves; delete it"
+
+
+def test_the_retired_citation_exemption_is_still_needed():
+    exempted = {
+        (path, symbol)
+        for citing, _line, path, symbol in _CITATIONS
+        if _is_retired_tools_citation(citing, path, symbol)
+    }
+    assert exempted == _RETIRED_SYMBOLS_STILL_CITED_UNDER_TOOLS
 
 
 def test_the_scan_still_reaches_the_citations():

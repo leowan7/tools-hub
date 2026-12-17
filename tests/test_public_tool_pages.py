@@ -35,7 +35,7 @@ from shared import metric_glossary as _mg
 PUBLIC_TOOLS = ("mpnn", "proteina", "boltz2")
 
 # Nothing here may consult the real database. The signed-in render in
-# particular reaches the header's workspace-count context processor,
+# particular reaches the header's context processor,
 # which queries Supabase with the stubbed user id.
 pytestmark = pytest.mark.usefixtures("isolate_supabase")
 
@@ -60,7 +60,7 @@ def _ctx(user_id="u-public", balance=100):
 
 def _login(client, email="u@example.com"):
     # user_email only. Setting session["user_id"] to a non-UUID makes the
-    # header's workspace-count context processor issue a real Supabase
+    # header's context processor issue a real Supabase
     # query, which is not what any test here is about.
     with client.session_transaction() as sess:
         sess["user_email"] = email

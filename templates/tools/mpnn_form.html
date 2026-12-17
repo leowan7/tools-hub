@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "tools/_prefill.html" import pre_value, pdb_source_banner, prefill_script, workspace_hidden_inputs %}
+{% from "tools/_prefill.html" import pre_value, pdb_source_banner, prefill_script %}
 {% from "components/about_panel.html" import about_panel %}
 {% from "components/submit_cta.html" import submit_cta, submit_cta_script %}
 {% from "components/tool_form_layout.html" import tool_form_layout %}
@@ -30,7 +30,6 @@
       <div class="panel-body">
         <form method="POST" action="{{ url_for('tools.tool_submit', tool=adapter.slug) }}" enctype="multipart/form-data" data-tool-slug="{{ adapter.slug }}">
           {{ csrf_input() }}
-          {{ workspace_hidden_inputs(workspace_ctx) }}
           {# Single standalone tier — preset is fixed via a hidden field. #}
           <input type="hidden" name="preset" value="standalone">
 

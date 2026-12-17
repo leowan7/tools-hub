@@ -316,7 +316,7 @@ def _counted_supabase_clients():
 
     Counting rather than forbidding, because a whole page render legitimately
     acquires several: `app.py::inject_workspace_context` is a template context
-    processor, so the tier lookup, the navbar wallet chip, the workspace count
+    processor, so the tier lookup, the navbar wallet chip
     and the onboarding-ribbon check all fire on EVERY authenticated page in this
     app and have nothing to do with this panel. A guard that forbade all reads
     would therefore be measuring the chrome. What this item may not do is add
