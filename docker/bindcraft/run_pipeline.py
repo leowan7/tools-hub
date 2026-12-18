@@ -1040,12 +1040,13 @@ def _build_smoke_job_spec(tier: str, overrides: dict | None = None) -> dict:
 def _resolve_filter_set(job_spec: dict) -> tuple[str, dict]:
     """Resolve the preset's filter file inside the image, with a report.
 
-    FreeBindCraft is cloned unpinned at image build, so the set of files under
-    ``settings_filters/`` is not something this script can assume. A missing
-    file falls back to the baked default rather than crashing, and the report
-    says which happened — a silent fallback would turn "no filters, guaranteed
-    acceptance" into "production filters" and make a zero-design smoke run look
-    like a pipeline defect.
+    FreeBindCraft is cloned at a pinned SHA (Dockerfile.modal:56-60), so the
+    set of files under ``settings_filters/`` is fixed per image build — but the
+    pin is one edit away from moving, and this script cannot read the
+    Dockerfile. A missing file falls back to the baked default rather than
+    crashing, and the report says which happened — a silent fallback would turn
+    "no filters, guaranteed acceptance" into "production filters" and make a
+    zero-design smoke run look like a pipeline defect.
     """
     requested = job_spec.get("parameters", {}).get("filter_set") or "default_filters.json"
     candidate = os.path.join(BINDCRAFT_FILTERS_DIR, os.path.basename(requested))
@@ -1064,18 +1065,42 @@ def _resolve_filter_set(job_spec: dict) -> tuple[str, dict]:
                                "fallback": True, "available": available}
 
 
-def _write_smoke_advanced(work_dir: str, job_spec: dict) -> tuple[str, dict]:
-    """Copy the default advanced settings and JSON-patch the preset's overrides.
+def _seed_args(job_spec: dict) -> list[str]:
+    """``["--seed", "<n>"]`` when the caller set one, else ``[]``.
 
-    Same mechanism the pilot tier already uses for ``max_trajectories`` (see
-    main()) — never mutate the default file on disk, always patch a copy in
-    the work dir.
+    Upstream takes ``--seed`` with default ``None`` and calls
+    ``np.random.seed`` only when it is not None (bindcraft.py:117-118 at the
+    pinned commit, Dockerfile.modal:56-60), so an absent seed leaves the RNG
+    exactly as it was: unseeded, a different trajectory sequence every run.
+    One seed fixes the whole sequence of per-trajectory seeds and binder
+    lengths, and those are already stamped into each design's filename
+    (bindcraft.py:586), so a seeded run is both reproducible and traceable
+    from the filenames alone.
+    """
+    seed = (job_spec.get("parameters") or {}).get("seed")
+    return [] if seed is None else ["--seed", str(int(seed))]
 
-    Only keys that already exist in the default are patched. FreeBindCraft is
-    cloned unpinned, so an upstream rename would otherwise turn a cost bound
-    into a no-op that nothing reports; ``unknown`` in the returned report is
-    the alarm for that, and ``preflight`` refuses to start if the key the
-    budget depends on is among them.
+
+def _write_patched_advanced(
+    work_dir: str,
+    job_spec: dict,
+    filename: str = "advanced_smoke.json",
+    forced: dict | None = None,
+) -> tuple[str, dict]:
+    """Copy the default advanced settings and JSON-patch the caller's overrides.
+
+    One patcher for both paths — never mutate the default file on disk, always
+    patch a copy in the work dir.
+
+    Only keys that already exist in the default are patched. The pin can be
+    moved (Dockerfile.modal:56-60 fetches one SHA, and a bump is one edit), so
+    an upstream rename at a new ref would otherwise turn a cost bound into a
+    no-op that nothing reports; ``unknown`` in the returned report is the alarm
+    for that, and ``preflight`` refuses to start if the key the budget depends
+    on is among them.
+
+    ``forced`` is applied last and is NOT caller-overridable: it carries the
+    paid path's trajectory cap, which bounds what the run can spend.
     """
     with open(BINDCRAFT_ADVANCED) as fh:
         advanced_cfg = json.load(fh)
@@ -1089,8 +1114,11 @@ def _write_smoke_advanced(work_dir: str, job_spec: dict) -> tuple[str, dict]:
             advanced_cfg[key] = value
         else:
             unknown[key] = value
+    for key, value in (forced or {}).items():
+        applied[key] = {"from": advanced_cfg.get(key), "to": value}
+        advanced_cfg[key] = value
 
-    advanced_path = os.path.join(work_dir, "advanced_smoke.json")
+    advanced_path = os.path.join(work_dir, filename)
     with open(advanced_path, "w") as fh:
         json.dump(advanced_cfg, fh, indent=2)
 
@@ -1109,12 +1137,12 @@ def _write_smoke_advanced(work_dir: str, job_spec: dict) -> tuple[str, dict]:
 def _freebindcraft_version() -> dict:
     """Record which FreeBindCraft the image actually contains.
 
-    Dockerfile.modal clones FreeBindCraft unpinned (``git clone --depth 1``),
-    so the upstream version moves whenever Modal's image cache misses and the
-    image is rebuilt — silently, and with no record of what changed. Stamping
-    the commit into every smoke result makes "the tool started behaving
-    differently" a diffable fact rather than a hypothesis. Best-effort: a
-    missing .git must never fail a run.
+    Dockerfile.modal:56-60 fetches one SHA, so the commit is fixed per image
+    build and this should report that SHA. Stamping it into every smoke result
+    is what makes a moved pin, or an image built before the pin existed, a
+    diffable fact rather than a hypothesis — the two cannot be told apart from
+    inside the container any other way. Best-effort: a missing .git must never
+    fail a run.
     """
     info: dict = {"dir": BINDCRAFT_DIR}
     try:
@@ -1252,11 +1280,12 @@ def preflight(payload: dict) -> None:
     logger.info("=== Preflight (tier=%s) ===", tier)
 
     # 1. A caller-supplied target. Unlike the other four tools this image bakes
-    #    NO /opt/smoke_target.pdb fixture, and adding one would mean editing
-    #    Dockerfile.modal — which reclones FreeBindCraft unpinned and would move
-    #    the upstream version underneath us. Requiring the URL is also simply
-    #    correct: falling back to a stand-in target while reporting COMPLETED is
-    #    the single worst failure this tier could have.
+    #    NO /opt/smoke_target.pdb fixture. Adding one would mean editing
+    #    Dockerfile.modal and so rebuilding the image, which re-fetches the
+    #    SAME pinned SHA (Dockerfile.modal:56-60) and does not move the
+    #    upstream version. Requiring the URL is simply correct on its own:
+    #    falling back to a stand-in target while reporting COMPLETED is the
+    #    single worst failure this tier could have.
     if not (payload.get("input_pdb_url") or payload.get("input_presigned_url")):
         write_smoke_results(_smoke_failure(
             "preflight", "input_url",
@@ -1276,8 +1305,9 @@ def preflight(payload: dict) -> None:
             sys.exit(1)
 
     # 3. The cost bound must be real. ``max_trajectories`` is the key the whole
-    #    budget rests on; if an unpinned FreeBindCraft ever renames it, patching
-    #    it silently becomes a no-op and the run is unbounded. Refuse to start.
+    #    budget rests on; if a future pin bump lands on a FreeBindCraft that
+    #    renamed it, patching it silently becomes a no-op and the run is
+    #    unbounded. Refuse to start.
     try:
         with open(BINDCRAFT_ADVANCED) as fh:
             advanced_cfg = json.load(fh)
@@ -1385,7 +1415,7 @@ def run_smoke_tier(
     except (OSError, ValueError):
         pass
 
-    advanced_path, advanced_report = _write_smoke_advanced(work_dir, job_spec)
+    advanced_path, advanced_report = _write_patched_advanced(work_dir, job_spec)
     diagnostics["advanced"] = advanced_report
     filters_path, filter_report = _resolve_filter_set(job_spec)
     diagnostics["filters"] = filter_report
@@ -1399,6 +1429,7 @@ def run_smoke_tier(
         "--no-pyrosetta",
         "--no-plots",
         "--no-animations",
+        *_seed_args(job_spec),
     ]
     timeout_s = (SMOKE_SUBPROCESS_TIMEOUT_S if tier == "smoke"
                  else MINI_PILOT_SUBPROCESS_TIMEOUT_S)
@@ -1673,15 +1704,19 @@ def main():
         # Never mutate the default file on disk.
         advanced_path = BINDCRAFT_ADVANCED
         if job_tier == "pilot":
-            advanced_path = os.path.join(work_dir, "advanced_pilot.json")
-            with open(BINDCRAFT_ADVANCED) as fh:
-                advanced_cfg = json.load(fh)
-            advanced_cfg["max_trajectories"] = 10
-            with open(advanced_path, "w") as fh:
-                json.dump(advanced_cfg, fh, indent=2)
+            # The same patcher the smoke tier uses, so a caller's
+            # ``advanced_overrides`` reach the paid run as well. The
+            # trajectory cap goes in ``forced``, applied after the caller's
+            # keys and therefore not overridable: it is the bound on what
+            # this run can spend.
+            advanced_path, advanced_report = _write_patched_advanced(
+                work_dir, job_spec,
+                filename="advanced_pilot.json",
+                forced={"max_trajectories": 10},
+            )
             logger.info(
-                "Pilot tier: wrote patched advanced settings to %s (max_trajectories=10)",
-                advanced_path,
+                "Pilot tier: wrote patched advanced settings to %s (%s)",
+                advanced_path, advanced_report,
             )
 
         # ----- Run FreeBindCraft -----
@@ -1701,6 +1736,7 @@ def main():
             "--no-pyrosetta",
             "--no-plots",
             "--no-animations",
+            *_seed_args(job_spec),
         ]
 
         # Background heartbeat every 60s so Kendrew's stale-detection cron

@@ -13,11 +13,13 @@ A100-40GB and emails results on completion.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Optional
 
 from tools.base import (
     Preset,
     ToolAdapter,
+    parse_design_controls,
     parse_hotspot_residues,
     parse_target_chains,
     register,
@@ -40,6 +42,104 @@ ALLOWED_PROTOCOLS: frozenset[str] = frozenset({
     "protein-anything",
     "nanobody-anything",
 })
+
+
+# ---------------------------------------------------------------------------
+# Design controls (diversity knobs)
+# ---------------------------------------------------------------------------
+# Every flag and default below was read in the published boltzgen 0.3.2 wheel
+# (boltzgen/cli/boltzgen.py). The image installs boltzgen UNPINNED
+# (docker/boltzgen/Dockerfile.modal:45), so the version a run actually used is
+# whatever the last image build resolved; the container records it per run
+# (``boltzgen_version`` in docker/boltzgen/run_pipeline.py) rather than this
+# file asserting it.
+#
+#   alpha                       quality/diversity trade-off in the SELECTION
+#                               step, 0.0 quality-only to 1.0 diversity-only.
+#                               Unset upstream resolves to 0.001 for every
+#                               protocol this adapter offers (0.01 only for
+#                               peptide-anything, which it does not offer), so
+#                               today every run selects almost purely on
+#                               quality.
+#   size_buckets                "min-max:count" tokens, nargs="+"; caps how
+#                               many designs may come from each binder-length
+#                               band, which is the only way to force a spread
+#                               of lengths rather than whatever the sampler
+#                               favours. Unset.
+#   inverse_fold_num_sequences  sequences per backbone, default 1.
+#   step_scale / noise_scale    pin the diffusion step and noise scales, which
+#                               by default follow a four-phase schedule
+#                               (boltzgen/resources/config/design.yaml,
+#                               step_scale_schedule / noise_scale_schedule).
+#                               Upstream types both as strings ("e.g. 1.8",
+#                               "e.g. 0.98"); they are validated as numbers
+#                               here and emitted as the string form.
+#
+# NOT here, and why:
+#   seed                        boltzgen 0.3.2 has none -- no flag, no config
+#                               key, no seeding call on the design path. See
+#                               ``boltzgen_command``'s docstring in
+#                               docker/boltzgen/run_pipeline.py.
+#   binder length               already a caller parameter on this form
+#                               (``binder_length_min`` / ``binder_length_max``
+#                               -> the YAML ``sequence: "min..max"``), so
+#                               there is nothing to expose.
+#   solublempnn temperature     not a flag in 0.3.2.
+# CEILINGS ON THE CONTROLS THAT MULTIPLY GPU WORK
+#
+# None of these has a visible form field, but ``validate`` is handed the whole
+# posted form, so any signed-in user can set one on an ordinary submit, and no
+# quote or preflight path reads them: the wallet estimate scales on the design
+# or trajectory count alone. A control that multiplies GPU work therefore
+# raises the bill above the figure the customer consented to, bounded only by
+# the tool cap, and the overrun lands on Ranomics through the cap clamp. Each
+# ceiling below is set to keep that worst case small and names its multiplier
+# against the upstream default. Every one is a judgment, not a measurement:
+# no run has been made through this adapter at any of them.
+#   inverse_fold_num_sequences  upstream default 1, ceiling 8. It multiplies
+#           the inverse-fold step per backbone, not the whole pipeline, so 8x
+#           of that step is a smaller share of the run than the figure looks.
+_CONTROLS: dict[str, tuple] = {
+    "alpha": ("float", 0.0, 1.0),
+    "size_buckets": ("str", 0, 0),
+    "inverse_fold_num_sequences": ("int", 1, 8),
+    "step_scale": ("float", 0.0, 10.0),
+    "noise_scale": ("float", 0.0, 10.0),
+}
+
+_SIZE_BUCKET = re.compile(r"^\d+-\d+:\d+$")
+
+
+def _parse_size_buckets(raw: str) -> tuple[Optional[str], Optional[str]]:
+    """Vet the ``--size_buckets`` tokens hub-side.
+
+    Upstream's own ``parse_size_buckets`` (boltzgen/cli/boltzgen.py:1479-1512)
+    checks that the three fields are integers and nothing else, so a reversed
+    band and a zero count both pass it. Whether either then costs GPU time was
+    NOT read; this refuses them for a legible message at submit, which is the
+    only claim made for it.
+    """
+    tokens = raw.split()
+    if not tokens:
+        return None, "size_buckets must name at least one band."
+    for token in tokens:
+        if not _SIZE_BUCKET.match(token):
+            return None, (
+                f"size_buckets entry {token!r} must read min-max:count, for "
+                f"example 60-80:10."
+            )
+        band, count = token.split(":")
+        low, high = band.split("-")
+        if int(low) > int(high):
+            return None, (
+                f"size_buckets entry {token!r} has its band reversed: "
+                f"min must be <= max."
+            )
+        if int(count) < 1:
+            return None, (
+                f"size_buckets entry {token!r} allows no designs at all."
+            )
+    return " ".join(tokens), None
 
 
 def _parse_int(value: Any, default: int) -> int:
@@ -129,6 +229,15 @@ def validate(
             + "."
         )
 
+    controls, cerr = parse_design_controls(form, _CONTROLS)
+    if cerr:
+        return None, cerr
+    if "size_buckets" in controls:
+        buckets, berr = _parse_size_buckets(controls["size_buckets"])
+        if berr:
+            return None, berr
+        controls["size_buckets"] = buckets
+
     return (
         {
             "preset": preset,
@@ -141,6 +250,9 @@ def validate(
             "binder_length_max": binder_length_max,
             "budget": budget,
             "protocol": protocol,
+            # Flat, not nested: ``clone_from`` refills the form from
+            # ``job.inputs`` and can only restore a scalar.
+            **controls,
         },
         None,
     )
@@ -178,6 +290,9 @@ def build_payload(inputs: dict, presigned_url: str) -> dict:
             "num_designs": 200,
             "budget": inputs["budget"],
             "protocol": inputs["protocol"],
+            # Absent unless the caller set one, so an ordinary submit builds
+            # the parameters dict it built before.
+            **{k: inputs[k] for k in _CONTROLS if inputs.get(k) is not None},
         },
     }
 
@@ -225,6 +340,7 @@ adapter = ToolAdapter(
     ),
     validate=validate,
     build_payload=build_payload,
+    design_controls=tuple(_CONTROLS),
     requires_pdb=True,
     form_template="tools/boltzgen_form.html",
     results_partial="tools/boltzgen_results.html",

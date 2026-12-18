@@ -516,14 +516,10 @@ def run_smoke_tier(
     output_dir = os.path.join(work_dir, "output")
     os.makedirs(output_dir, exist_ok=True)
 
-    cmd = [
-        "boltzgen", "run", spec_path,
-        "--output", output_dir,
-        "--protocol", protocol,
-        "--num_designs", str(num_designs),
-        "--budget", str(budget),
-        "--devices", "1",
-    ]
+    cmd = boltzgen_command(
+        spec_path, output_dir, protocol, num_designs, budget,
+        controls=_design_controls(job_spec),
+    )
 
     # Smoke timeout: 20 min. Mini-pilot: 30 min. Budget in GPU-minutes is 30
     # and 20 respectively per the agent brief, keep runs well inside that.
@@ -1302,6 +1298,131 @@ def find_metrics_csv(output_dir: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# The invocation
+# ---------------------------------------------------------------------------
+
+# The design controls a caller may set, read back out of
+# ``job_spec["parameters"]``. The names match the upstream flags and
+# ``tools/boltzgen/__init__.py::_CONTROLS``, so nothing translates between
+# the form field, the job_spec key and the command line.
+_CONTROL_KEYS = (
+    "alpha",
+    "size_buckets",
+    "inverse_fold_num_sequences",
+    "step_scale",
+    "noise_scale",
+)
+
+
+def _design_controls(job_spec: dict) -> dict:
+    """The optional design controls the caller set. ``{}`` on an ordinary submit."""
+    params = job_spec.get("parameters") or {}
+    return {k: params[k] for k in _CONTROL_KEYS if params.get(k) is not None}
+
+
+def boltzgen_command(
+    spec_path: str,
+    output_dir: str,
+    protocol: str,
+    num_designs: int,
+    budget: int,
+    controls: dict | None = None,
+) -> list[str]:
+    """The full ``boltzgen run`` argv for one design run.
+
+    One builder for both tiers, so the smoke run and the paid run cannot
+    drift apart, and so a test can assert on the argv without running
+    anything. With ``controls`` empty this is byte-for-byte the argv both
+    tiers built before the controls existed
+    (tests/test_design_controls.py::test_boltzgen_argv_is_unchanged_without_controls).
+
+    ``num_designs`` is how many designs are GENERATED and ``budget`` how many
+    survive BoltzGen's own diversity-optimised selection into
+    ``final_ranked_designs/final_{budget}_designs/`` -- the directory
+    ``find_design_files`` harvests. Upstream says so itself: ``--num_designs``
+    is "Number of total designs to generate ... After generating 10,000
+    designs we then filter down to --budget many designs in the filter step",
+    and ``--budget`` is "How many designs should be in the final diversity
+    optimized set" (boltzgen/cli/boltzgen.py in boltzgen 0.3.2). A payload
+    that sets ``num_designs`` and omits ``budget`` is therefore billed for the
+    whole generated population and handed ``main``'s default instead, which
+    is 5 on the pilot tier.
+
+    THERE IS NO SEED, AND ONE CANNOT BE PASSED. boltzgen 0.3.2 has no
+    ``--seed`` flag, no seed key in the design-time configs
+    (boltzgen/resources/config/design.yaml, inverse_fold.yaml) and no seeding
+    call on the design path: the binder length is drawn with
+    ``np.random.randint`` on numpy's global RNG
+    (boltzgen/data/parse/schema.py:543) and the diffusion noise with plain
+    ``torch.randn`` and no generator (boltzgen/model/modules/diffusion.py:555
+    for the initial coordinates and :587 for each step's noise; no call in the
+    package passes ``generator=``). The one seeding call in the package is
+    in the FILTER step, pinned to a constant
+    (``random_state: 0`` in boltzgen/resources/config/filtering.yaml, used at
+    boltzgen/task/filter/filter.py:309 and :624), so the selection is already
+    deterministic given the same candidates and only the generation is not.
+    Repeat calls therefore differ, but by luck and unrecorded -- a BoltzGen
+    design cannot be reproduced, and this is the parameter a caller looks for
+    and will not find. ``--solublempnn_sampling_temperature`` is likewise not
+    a flag in 0.3.2: the inverse-fold temperature is a Python default of 0.1
+    (boltzgen/model/modules/inverse_fold.py:536) with no config key on the
+    design path, so it is listed in the report as unreachable rather than
+    forwarded.
+
+    Everything above was read in the published boltzgen 0.3.2 wheel. The
+    image installs boltzgen UNPINNED (Dockerfile.modal:45), so the version
+    actually running is whatever the last image build resolved, and this
+    function records it in the job result rather than assuming it (see
+    ``boltzgen_version``).
+    """
+    controls = controls or {}
+    cmd = [
+        "boltzgen", "run", spec_path,
+        "--output", output_dir,
+        "--protocol", protocol,
+        "--num_designs", str(num_designs),
+        "--budget", str(budget),
+        "--devices", "1",
+    ]
+    if "alpha" in controls:
+        cmd.extend(["--alpha", str(controls["alpha"])])
+    if "inverse_fold_num_sequences" in controls:
+        cmd.extend([
+            "--inverse_fold_num_sequences",
+            str(int(controls["inverse_fold_num_sequences"])),
+        ])
+    for flag in ("step_scale", "noise_scale"):
+        if flag in controls:
+            cmd.extend([f"--{flag}", str(controls[flag])])
+    if "size_buckets" in controls:
+        # ``nargs="+"``: one flag, then one token per bucket. Each token is
+        # "min-max:count" and was vetted at the hub boundary
+        # (tools/boltzgen/__init__.py::_parse_size_buckets).
+        cmd.append("--size_buckets")
+        cmd.extend(str(controls["size_buckets"]).split())
+    return cmd
+
+
+def boltzgen_version() -> str:
+    """What ``boltzgen --version`` reports in THIS container, or why not.
+
+    Dockerfile.modal:45 installs boltzgen with no version constraint, so the
+    model version a run used is not derivable from this repository at all and
+    no BoltzGen design is reproducible even in principle. Stamping the
+    version into the job result makes it a recorded fact per run instead.
+    Best-effort by design: a failure here must never fail a paid run.
+    """
+    try:
+        proc = subprocess.run(
+            ["boltzgen", "--version"],
+            capture_output=True, text=True, timeout=30,
+        )
+        return (proc.stdout or proc.stderr or "").strip() or "no version string"
+    except Exception as exc:  # pragma: no cover - defensive
+        return f"unavailable: {exc}"
+
+
 def find_design_files(output_dir: str, budget: int) -> list[str]:
     """Locate designed CIF files in the BoltzGen output directory.
 
@@ -1913,14 +2034,10 @@ def main():
         send_heartbeat(webhook_url, job_id, "Running BoltzGen", 0, budget)
         logger.info("=== Running BoltzGen design ===")
 
-        cmd = [
-            "boltzgen", "run", spec_path,
-            "--output", output_dir,
-            "--protocol", protocol,
-            "--num_designs", str(num_designs),
-            "--budget", str(budget),
-            "--devices", "1",
-        ]
+        cmd = boltzgen_command(
+            spec_path, output_dir, protocol, num_designs, budget,
+            controls=_design_controls(job_spec),
+        )
 
         # Reserve 30 min for pre/post-processing; rest for BoltzGen
         boltzgen_timeout = max(6600, 7200 - 1800)
@@ -2210,6 +2327,10 @@ def main():
             ),
             "runtime_minutes": round(elapsed_minutes, 1),
             "next_steps": next_steps,
+            # Which boltzgen actually ran. The image does not pin it
+            # (Dockerfile.modal:45), so without this the model version
+            # behind a delivered design is unrecoverable.
+            "boltzgen_version": boltzgen_version(),
         }
         if early_failure:
             # BoltzGen died, so the run still reports its failure
