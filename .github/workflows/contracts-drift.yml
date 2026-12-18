@@ -23,8 +23,6 @@ jobs:
         run: |
           set -euo pipefail
           cd contracts
-          # Verifies that rpc.py and upload_urls.py are byte-identical to the
-          # sibling llm-proteinDesigner repo. If either hash drifts, this job
-          # fails and the maintainer must update BOTH repos in lock-step,
-          # then refresh CONTRACTS_SHA256.lock in both.
+          # Fails when rpc.py or upload_urls.py no longer matches the lock.
+          # Refresh CONTRACTS_SHA256.lock in the same change.
           sha256sum -c CONTRACTS_SHA256.lock

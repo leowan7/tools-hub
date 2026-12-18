@@ -2000,33 +2000,18 @@ def test_the_normalizer_the_image_mounts_agrees_with_the_vendored_copy():
     """The claim under hotspot_needs_full_backbone=True is about the module the
     GPU loads, not the one this repo carries -- and they are not byte-identical.
 
-    tools-hub vendors shared/pipeline_normalize.py; the boltzgen and pxdesign
-    images are built from llm-proteinDesigner and mount ITS
-    backend/pdb_utils/pipeline_normalize.py. Asserting only on the vendored
-    copy would be an argument about a file the GPU never loads. Skipped when
-    the sibling checkout is not beside this one, so CI without it stays green.
+    shared/pipeline_normalize.py is the web app's copy; the boltzgen and
+    pxdesign images mount backend/pdb_utils/pipeline_normalize.py. Asserting
+    only on the web app's copy would be an argument about a file the GPU
+    never loads.
     """
     import importlib.util
     import sys
     import tempfile
     from pathlib import Path
 
-    # Found by search, not by a fixed number of `..`: this repo is worked on
-    # both from its main checkout and from git worktrees at an unrelated
-    # depth, and a hardcoded parents[N] silently resolves to nothing in one of
-    # them -- which reads as "the sibling is absent" and skips forever.
-    tail = Path("llm-proteinDesigner") / "backend" / "pdb_utils" / \
-        "pipeline_normalize.py"
-    root = Path(__file__).resolve().parents[1]
-    candidates = [
-        anc / tail for anc in [root, *root.parents]
-    ] + [
-        anc / "Documents" / "Claude_projects" / tail
-        for anc in [root, *root.parents]
-    ]
-    sibling = next((c for c in candidates if c.exists()), None)
-    if sibling is None:
-        pytest.skip("llm-proteinDesigner checkout not found next to this repo")
+    sibling = (Path(__file__).resolve().parents[1] / "backend" / "pdb_utils"
+               / "pipeline_normalize.py")
 
     spec = importlib.util.spec_from_file_location("_sibling_pn", str(sibling))
     pn = importlib.util.module_from_spec(spec)
