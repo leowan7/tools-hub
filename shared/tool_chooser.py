@@ -152,6 +152,16 @@ _FACTS: dict[str, _Facts] = {
         shapes=frozenset({"nanobody"}),
         chemistries=frozenset(),
     ),
+    # "You know which patch of your target has to be covered and want the
+    # design aimed there from the start." — tools/germinal/meta.py,
+    # about["when_to_use"][0]. Shares the nanobody shape with rfantibody and
+    # boltzgen; the chooser cannot separate them on these three axes, and the
+    # one-liners are what distinguish them on the page.
+    "germinal": _Facts(
+        haves=frozenset({"target-structure"}),
+        shapes=frozenset({"nanobody"}),
+        chemistries=frozenset(),
+    ),
     # "You want to aim a binder at one specific patch, including a recessed
     # or partly shielded one, by naming residues on it."
     # — tools/proteina/meta.py, about["when_to_use"][0].

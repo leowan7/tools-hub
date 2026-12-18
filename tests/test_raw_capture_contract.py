@@ -59,6 +59,7 @@ from tools.iggm import run_pipeline as iggm_rp
 from tools.mpnn import run_pipeline as mpnn_rp
 from tools.opendde import run_pipeline as opendde_rp
 from tools.proteina import run_pipeline as proteina_rp
+from tools.germinal import run_pipeline as germinal_rp
 from tools.rfd4 import run_pipeline as rfd4_rp
 
 
@@ -226,6 +227,22 @@ CAPTURES = [
         has_dest_param=True,
         has_dest_cleanup=True,
         missing_src_log="raw capture: nothing to archive, no dir at ",
+    ),
+    Capture(
+        "germinal", germinal_rp, "_ship_raw",
+        # A clone of iggm's and rfd4's: production passes a Path. Its own log
+        # line is shorter than rfd4's -- "to archive: <path>" rather than
+        # rfd4's parenthetical -- so the two are not interchangeable here.
+        #
+        # For germinal the archived tree matters more than for the others: it
+        # is the only place the REJECTED trajectories and failure_counts.csv
+        # survive, and a run accepting zero designs is a normal outcome on this
+        # tool, so "why did I get nothing" is answerable only from this tar.
+        call=lambda fn, src: fn(Path(src)),
+        poison_call=lambda fn, bad: fn(bad),
+        has_dest_param=True,
+        has_dest_cleanup=True,
+        missing_src_log="[raw] no work dir to archive: ",
     ),
     Capture(
         "rfd4", rfd4_rp, "_ship_raw",
@@ -601,6 +618,10 @@ def test_explicit_dest_still_wins(cap, tmp_path, monkeypatch):
 # that stops the other two.
 _EMPTY_DEST_LEAVES_IN_CWD = {
     "colabfold": None,
+    # germinal resolves with ``if dest is None``, so an explicit "" stays "" and
+    # os.path.abspath("") is the process CWD -- the same behaviour as the None
+    # entries here, recorded rather than assumed.
+    "germinal": None,
     "iggm": None,
     "esmfold2_design": "raw_archive.tgz",
     "boltz2": None,

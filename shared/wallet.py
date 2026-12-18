@@ -172,6 +172,11 @@ PER_JOB_HARD_CAP_USD: Mapping[str, Decimal] = {
     # Mirrors TOOL_SPECS absolute_cap_usd. (Deviates from the plan's $150, which
     # assumed a multi-shard scaling model that does not fit a single container.)
     "opendde":     Decimal("15.00"),
+    # germinal: one A100-80GB container per job, no fan-out, physically capped
+    # at _MAX_SESSION_S = 21600 s ($37.75 of marked-up compute at this file's
+    # A100-80GB rate). $50 sits above physical, so it bounds a pricing bug
+    # rather than a run. Mirrors TOOL_SPECS absolute_cap_usd.
+    "germinal":    Decimal("50.00"),
 }
 
 

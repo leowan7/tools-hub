@@ -120,6 +120,23 @@ MINI_PROTEIN_DESIGNERS: tuple[str, ...] = ("rfd4", "rfdiffusion")
 # ``pxdesign`` is NOT here and is not fixed by that fallback: its rows carry
 # ``rank`` and ``scores`` only, with no structure of any kind to read
 # (tools/pxdesign/example/result.json).
+#
+# ``germinal`` is NOT here either, and its absence is a DECISION taken when it
+# was registered on 2026-12-16, not an oversight. It is a nanobody designer by
+# the hub's own mapping (``shared/tool_chooser.py::_FACTS`` gives it
+# ``shapes={"nanobody"}``), and its rows would very likely reach step 2 through
+# the same structure-reading fallback -- its accepted designs are two-chain
+# target-plus-binder complexes. But "very likely" is the whole problem: NO
+# GERMINAL RUN HAS EVER EXECUTED, so there is no committed artefact and no
+# production run showing the row shape, and this list's own standard is a paid
+# run that confirms it. Adding it on the reasoning above would be exactly the
+# failure the paragraph above ``MINI_PROTEIN_DESIGNERS`` describes -- a
+# designer that runs, bills, delivers and then silently folds nothing.
+#
+# It also shares bindcraft's phase-2 reason: germinal's start minimum is its
+# $8.00 base cap (``shared/wallet_guard.py::live_start_usd``), which a $5
+# minimum top-up cannot begin. Revisit after rung 3 of
+# docs/scoping/GERMINAL-SCOPE-2026-12-16.md runs one design end to end.
 NANOBODY_DESIGNERS: tuple[str, ...] = ("rfantibody", "boltzgen")
 
 _DESIGNERS_BY_SHAPE: dict[str, tuple[str, ...]] = {

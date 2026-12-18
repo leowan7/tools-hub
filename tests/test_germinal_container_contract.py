@@ -1,0 +1,457 @@
+"""The germinal container's result must survive the hub's own interpreters.
+
+Three defects were found by reading these two contracts rather than by running
+the tool, and each would have cost a full GPU run to discover:
+
+  1. ``build_candidate`` wrote no ``rank``, and
+     webhooks/modal.py::_sanitize_candidate does ``int(cand.get("rank"))`` and
+     returns None on failure -- so every streamed design was dropped and
+     nothing appeared while the run progressed.
+  2. The metrics travelled under germinal's own ``external_*`` names, which
+     that same allowlist does not carry, so every number was stripped.
+  3. The final result said ``"SUCCESS"``, while
+     gpu/modal_client.py::_interpret_pipeline_return accepts only
+     ``"COMPLETED"`` and routes anything else to an error -- so a run that
+     finished and delivered designs would be reported as having errored.
+
+These tests exercise the REAL functions, not a restatement of them, so a change
+to either contract fails here rather than on a customer's job.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def _pipeline():
+    path = _REPO / "tools" / "germinal" / "run_pipeline.py"
+    spec = importlib.util.spec_from_file_location("germinal_run_pipeline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def pipeline():
+    return _pipeline()
+
+
+class TestFinalResultStatus:
+    def test_success_is_spelled_the_one_word_the_client_accepts(self, pipeline):
+        """``_interpret_pipeline_return`` succeeds on COMPLETED and errors on
+        every other string, so this is a one-word contract with no synonyms."""
+        from gpu.modal_client import _interpret_pipeline_return
+
+        verdict = _interpret_pipeline_return({
+            "exit_code": 0,
+            "smoke_result": {
+                "status": "COMPLETED",
+                "runtime_seconds": 120,
+                "candidates": [{"rank": 1, "name": "d1", "pdb_key": "d1.pdb"}],
+                "designs_completed": 1,
+            },
+        })
+        assert verdict["status"] == "succeeded"
+        assert verdict["result"]["candidates"][0]["name"] == "d1"
+
+    def test_the_word_the_wrapper_used_to_write_would_have_errored(self):
+        """Guards the fix rather than restating it: if someone 'tidies'
+        COMPLETED back to SUCCESS, this shows what that costs."""
+        from gpu.modal_client import _interpret_pipeline_return
+
+        verdict = _interpret_pipeline_return({
+            "exit_code": 0,
+            "smoke_result": {"status": "SUCCESS", "candidates": []},
+        })
+        assert verdict["status"] == "error"
+
+    def test_the_wrapper_writes_only_those_two_statuses(self, pipeline):
+        source = (_REPO / "tools" / "germinal" / "run_pipeline.py").read_text(
+            encoding="utf-8")
+        written = set()
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith('"status":'):
+                written.add(stripped.split(":", 1)[1].strip().rstrip(",").strip('"'))
+        assert written == {"COMPLETED", "FAILED"}, written
+
+
+class TestStreamedCandidateSurvivesTheAllowlist:
+    def _candidate(self, pipeline, tmp_path, rank=1):
+        pdb = tmp_path / "design_0001.pdb"
+        pdb.write_text("ATOM\nEND\n", encoding="utf-8")
+        row = {
+            "external_iptm": "0.81",
+            "external_plddt": "0.91",
+            "external_i_pae": "6.2",
+            "external_ptm": "0.88",
+            "interface_shape_comp": "0.67",
+            # A synthetic one, which must not survive at all.
+            "interface_hbonds": "5",
+        }
+        return pipeline.build_candidate(pdb, row, "design_0001.pdb", rank=rank)
+
+    def test_the_webhook_keeps_the_design_and_its_numbers(self, pipeline, tmp_path):
+        from webhooks.modal import _sanitize_candidate
+
+        kept = _sanitize_candidate(self._candidate(pipeline, tmp_path))
+        assert kept is not None, (
+            "the streamed candidate was dropped entirely; _sanitize_candidate "
+            "returns None when rank is absent or not an int")
+        assert kept["iptm"] == pytest.approx(0.81)
+        assert kept["plddt"] == pytest.approx(0.91)
+        assert kept["i_pae"] == pytest.approx(6.2)
+
+    def test_a_candidate_without_rank_is_dropped(self, pipeline, tmp_path):
+        """The failure mode the rank fix prevents, stated as a fact about the
+        webhook rather than as a comment in the wrapper."""
+        from webhooks.modal import _sanitize_candidate
+
+        candidate = self._candidate(pipeline, tmp_path)
+        candidate.pop("rank")
+        assert _sanitize_candidate(candidate) is None
+
+    def test_no_synthetic_constant_reaches_the_candidate(self, pipeline, tmp_path):
+        candidate = self._candidate(pipeline, tmp_path)
+        for key in pipeline.SYNTHETIC_METRIC_COLUMNS:
+            assert key not in candidate, (
+                f"{key} is a constant FreeBindCraft returns to pass a filter, "
+                "not a measurement; it must not reach the hub")
+
+    def test_measured_interface_geometry_is_kept_in_the_final_result(
+            self, pipeline, tmp_path):
+        """It does not survive the webhook allowlist, but it must survive
+        build_candidate -- the final candidates list is where it reaches the
+        customer."""
+        candidate = self._candidate(pipeline, tmp_path)
+        assert candidate["interface_shape_comp"] == pytest.approx(0.67)
+
+
+class TestDeclaredColumnsAreFillable:
+    def test_every_declared_column_can_actually_be_filled(self, pipeline, tmp_path):
+        """A column header is a claim the number exists
+        (shared/result_columns.py's cluster_id note). Each declared germinal
+        column must therefore be a key the container can emit, matched the way
+        the table matches it -- case-insensitively."""
+        from shared.result_columns import columns_for
+
+        pdb = tmp_path / "d.pdb"
+        pdb.write_text("ATOM\nEND\n", encoding="utf-8")
+        emitted = pipeline.build_candidate(
+            pdb,
+            {"external_iptm": "0.8", "external_plddt": "0.9",
+             "external_i_pae": "6.0"},
+            "d.pdb", rank=1,
+        )
+        lowered = {k.lower() for k in emitted}
+        for column in columns_for("germinal"):
+            if column == "against_bar":
+                continue  # a rendered bar, not a stored metric
+            assert column.lower() in lowered, (
+                f"germinal declares column {column!r} but the container emits "
+                f"no such key: {sorted(emitted)}")
+
+
+class TestRuntimeCeilingsAgreeAcrossFiles:
+    """Three files state germinal's runtime budget; they must not drift.
+
+    tests/test_gpu_class_drift.py already holds the GPU class and
+    tests/test_runtime_ceiling.py the preflight ceiling. The link this pins is
+    the one neither covers: PRESET_CAPS against the Modal function timeout. A
+    cap ABOVE the timeout promises the customer runtime the platform kills
+    first, and the kill arrives as an opaque failure after hours of billed GPU.
+    """
+
+    def _modal_app_constant(self, name: str) -> int:
+        import re
+
+        source = (_REPO / "tools" / "germinal" / "modal_app.py").read_text(
+            encoding="utf-8")
+        match = re.search(rf"^{name} = (\d+)", source, re.M)
+        assert match, f"{name} not found as a module-level int in modal_app.py"
+        return int(match.group(1))
+
+    def test_preset_cap_equals_the_modal_timeout(self):
+        from gpu.modal_client import PRESET_CAPS
+
+        assert PRESET_CAPS[("germinal", "vhh")] == self._modal_app_constant(
+            "_MAX_SESSION_S")
+
+    def test_the_preflight_ceiling_fits_inside_the_modal_timeout(self):
+        from shared.pdb_preflight_rules import TOOL_RULES
+
+        ceiling = TOOL_RULES["germinal"].size.runtime_ceiling_s
+        assert ceiling <= self._modal_app_constant("_MAX_SESSION_S")
+
+    def test_vhh_is_still_the_only_preset_with_a_cap(self):
+        """If scFv lands it needs its own cap; without one
+        ``preset_cap`` returns 0 and the run is uncapped."""
+        from gpu.modal_client import PRESET_CAPS
+
+        germinal_presets = {p for (t, p) in PRESET_CAPS if t == "germinal"}
+        assert germinal_presets == {"vhh"}, germinal_presets
+
+
+# ===========================================================================
+# The epitope the customer typed must reach germinal as the SAME residue
+# ===========================================================================
+
+
+def _atom(serial, name, resname, chain, resseq, xyz, element, hetatm=False):
+    x, y, z = xyz
+    record = "HETATM" if hetatm else "ATOM  "
+    return (
+        f"{record}{serial:5d} {name:<4s}{' '}{resname:>3s} {chain}{resseq:4d} "
+        f"   {x:8.3f}{y:8.3f}{z:8.3f}{1.00:6.2f}{0.00:6.2f}          "
+        f"{element:>2s}"
+    )
+
+
+def _residue(serial, resname, chain, resseq, origin):
+    """Four backbone atoms, so drop_zero_backbone keeps the residue."""
+    ox, oy, oz = origin
+    out = []
+    for i, (name, element) in enumerate(
+            [("N", "N"), ("CA", "C"), ("C", "C"), ("O", "O")]):
+        out.append(_atom(serial + i, name, resname, chain, resseq,
+                         (ox + i * 1.3, oy, oz), element))
+    return out
+
+
+def _customer_shaped_pdb(tmp_path):
+    """A target numbered the way a real upload is, not the way upstream's are.
+
+    Chain A starts at author residue 27, not 1 -- which is the whole defect
+    class: every shipped germinal target is numbered 1..N with no gaps, so
+    upstream never sees its two readings of a hotspot string disagree.
+
+    It also carries the three things cleanup removes, each placed so that a
+    container which skipped cleanup would produce a DIFFERENT map: a water and
+    a ligand inside chain A's numbering, and a whole second chain. A residue
+    with no O is included too, since that is the one preflight refuses a
+    hotspot on (``allow_backbone_only_hotspot`` is True for this tool).
+    """
+    # 40 residues, not 10: shared/pdb_preflight_rules.py::_GERMINAL sets
+    # min_target_aa=30, and a chain under it short-circuits the verdict before
+    # the panel ever builds its InputRemap.
+    lines = []
+    serial = 1
+    for n in range(27, 67):           # author 27..66 -> positions 1..40
+        lines += _residue(serial, "ALA", "A", n, (n * 4.0, 0.0, 0.0))
+        serial += 4
+    # A water and a ligand, numbered inside chain A's own range.
+    lines.append(_atom(serial, "O", "HOH", "A", 500, (1.0, 1.0, 1.0), "O",
+                       hetatm=True))
+    serial += 1
+    lines.append(_atom(serial, "C1", "NAG", "A", 501, (2.0, 2.0, 2.0), "C",
+                       hetatm=True))
+    serial += 1
+    # A residue modelled to backbone only: N/CA/C and no O.
+    for i, (name, element) in enumerate([("N", "N"), ("CA", "C"), ("C", "C")]):
+        lines.append(_atom(serial + i, name, element=element, resname="GLY",
+                           chain="A", resseq=67, xyz=(400.0 + i, 0.0, 0.0)))
+    serial += 3
+    # A second chain the customer did not name.
+    for n in range(1, 4):
+        lines += _residue(serial, "GLY", "B", n, (n * 4.0, 50.0, 0.0))
+        serial += 4
+    lines.append("END")
+    path = tmp_path / "upload.pdb"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+class TestTheTypedEpitopeReachesGerminalUntranslated:
+    """The highest-consequence contract in this tool, and a silent one.
+
+    germinal reads a hotspot string in two coordinate systems at once:
+    ColabDesign parses ``"A37"`` as author chain + AUTHOR RESIDUE NUMBER, while
+    the filter path strips the chain letter and reads the number as a 1-BASED
+    POSITION WITHIN THE CHAIN (``germinal/utils/utils.py::idx_from_ranges`` into
+    ``filter_utils.compute_hotspot_proximity``). On an upload numbered from
+    anything but 1 those are different residues, NOTHING RAISES, and the run
+    completes looking successful while the hallucination aimed at one epitope
+    and the filters scored another.
+    """
+
+    def test_the_hotspot_is_renumbered_not_passed_through(self, pipeline, tmp_path):
+        src = _customer_shaped_pdb(tmp_path)
+        clean, renumber = pipeline.clean_target(src, "A")
+
+        # Author 27 is the chain's FIRST residue, so it is position 1.
+        assert renumber[27] == 1
+        assert renumber[66] == 40
+
+        hotspots = pipeline.hotspot_string({"hotspot_residues": [27, 30]},
+                                           renumber)
+        assert hotspots == "A1,A4", (
+            f"hotspot string is {hotspots!r}. 'A27,A30' means the map was "
+            "dropped and the author numbers were passed straight through -- "
+            "the exact silent-wrong-answer this test exists for."
+        )
+        assert clean.is_file()
+
+    def test_cleanup_is_what_makes_the_positions_right(self, pipeline, tmp_path):
+        """Non-vacuity for the test above, from the other side.
+
+        A container that renumbered the raw upload in file order rather than
+        cleaning it first would still turn 27 into 1 -- so that alone proves
+        nothing about the water, the ligand and the second chain. This pins the
+        cleaned file itself: one chain, ten residues, numbered 1..10.
+        """
+        src = _customer_shaped_pdb(tmp_path)
+        clean, renumber = pipeline.clean_target(src, "A")
+        text = clean.read_text(encoding="utf-8")
+        chains = {ln[21] for ln in text.splitlines()
+                  if ln.startswith(("ATOM  ", "HETATM")) and len(ln) > 21}
+        assert chains == {"A"}, f"chain B survived the crop: {chains}"
+        assert "HOH" not in text and "NAG" not in text
+        assert sorted(renumber.values()) == list(range(1, 41)), (
+            f"positions are {sorted(renumber.values())}; the backbone-only "
+            "residue 67 or a dropped HETATM is still being counted"
+        )
+        # And relabel_single_chain, which runs next in main(), accepts it --
+        # i.e. the crop is what keeps that function's single-chain refusal off
+        # a legitimate multi-chain UPLOAD.
+        assert pipeline.relabel_single_chain(clean) == "A"
+
+    def test_the_container_map_is_what_the_preflight_panel_printed(
+            self, pipeline, tmp_path):
+        """The disclosure has to be TRUE, not merely present.
+
+        shared/pdb_preflight.py's InputRemap promises the customer "you typed
+        241, that means A118" before they pay. It derives that from
+        ``normalize_for_germinal`` in preview mode; the container derives its
+        own from the same function with a real output_path. Same function, same
+        bytes, so the two must agree -- and if they ever stop agreeing, the
+        page is quoting a residue the run will not use.
+
+        The fixture deliberately does NOT contain the one case where those two
+        are known to disagree (a MODRES-mapped HETATM sharing a resSeq with a
+        polymer residue in the same chain, recorded in
+        shared/pipeline_normalize.py and not closed by this tool), because this
+        test asserts agreement and that case is a documented inequality, not a
+        regression this test should start failing on.
+        """
+        from shared.pdb_preflight import preflight_for_tool
+
+        src = _customer_shaped_pdb(tmp_path)
+        _clean, renumber = pipeline.clean_target(src, "A")
+
+        verdict = preflight_for_tool(
+            "germinal", src.read_bytes(), target_chain="A", hotspots=[27, 33])
+        printed = {row["typed"]: row["means"] for row in verdict.remap.hotspots}
+        assert printed, (
+            "the preflight panel disclosed no hotspot translation at all, so "
+            "the customer is told nothing about a renumbering that happens")
+        for typed in ("27", "33"):
+            assert printed[typed] == f"A{renumber[int(typed)]}", (
+                f"the panel tells the customer their {typed} means "
+                f"{printed[typed]}, but the container will use "
+                f"A{renumber[int(typed)]}"
+            )
+
+    def test_a_hotspot_the_structure_does_not_have_fails_before_the_gpu(
+            self, pipeline, tmp_path):
+        """Upstream raises for this INSIDE ``find_nearby_residues_from_pdb``,
+        outside the enclosing try at ``filter_utils.py:722-734`` -- i.e. after
+        the GPU time is spent. Here it is refused while the config is written.
+        """
+        src = _customer_shaped_pdb(tmp_path)
+        _clean, renumber = pipeline.clean_target(src, "A")
+        with pytest.raises(SystemExit):
+            pipeline.hotspot_string({"hotspot_residues": [27, 9999]}, renumber)
+
+    def test_a_hotspot_on_a_residue_cleanup_drops_also_fails(
+            self, pipeline, tmp_path):
+        """Author 67 is modelled to backbone only (no O), so cleanup drops it
+        and it has no position. shared/pdb_preflight_rules.py::_GERMINAL leaves
+        ``allow_backbone_only_hotspot`` True for exactly this reason, and that
+        refusal is pre-payment; this one is the container's backstop.
+        """
+        src = _customer_shaped_pdb(tmp_path)
+        _clean, renumber = pipeline.clean_target(src, "A")
+        assert 67 not in renumber
+        with pytest.raises(SystemExit):
+            pipeline.hotspot_string({"hotspot_residues": [67]}, renumber)
+
+    def test_a_chain_that_is_not_there_is_refused_by_name(
+            self, pipeline, tmp_path):
+        src = _customer_shaped_pdb(tmp_path)
+        with pytest.raises(SystemExit):
+            pipeline.clean_target(src, "Z")
+
+    def test_the_target_chain_defaults_the_way_the_adapter_defaults_it(
+            self, pipeline):
+        assert pipeline.target_chain_of({}) == "A"
+        assert pipeline.target_chain_of({"target_chain": " B "}) == "B"
+
+
+class TestThePurchasedRunSize:
+    """The run size the customer paid for has to reach the container.
+
+    This is the pin the adapter-side test could not be: ``build_payload`` put
+    ``max_trajectories`` and ``max_passing_designs`` ONLY under a
+    ``parameters`` nest, while ``main`` reads them off ``job_spec`` itself and
+    ``grep -n parameters tools/germinal/run_pipeline.py`` finds no reader for
+    that nest. Nothing in between flattens it -- blueprints/tools.py::
+    tool_submit passes the dict through as ``inputs``, gpu/modal_client.py::
+    _build_payload sets ``job_spec=inputs``, tools/germinal/modal_app.py
+    forwards ``payload["job_spec"]`` verbatim -- so a purchase of ten
+    trajectories reached the container as no key at all and took
+    ``parse_bounded_int``'s own defaults: four trajectories, stopping after two
+    accepted designs. The money is unaffected (``_priced_params`` prices from
+    ``validate()``'s flat ``num_designs``), which is exactly what made it
+    silent: the customer is quoted, held and billed for ten and gets four.
+
+    Asserted through the REAL ``parse_bounded_int``, not against the shape, so
+    a future change to either side has to keep them agreeing.
+    """
+
+    def _job_spec(self, trajectories, passing):
+        from tools.germinal import build_payload, validate
+
+        form = {
+            "preset": "vhh",
+            "target_chain": "A",
+            "hotspot_residues": "25,26",
+            # ``num_designs`` is the FORM key; ``max_trajectories`` is what
+            # validate() stores and the container then reads. See
+            # tools/germinal/__init__.py::validate for why the wire name is the
+            # shared one.
+            "num_designs": str(trajectories),
+            "max_passing_designs": str(passing),
+        }
+        inputs, err = validate(form, {})
+        assert err is None, err
+        return build_payload(inputs, "https://example.invalid/signed")
+
+    def test_the_container_reads_the_count_the_customer_bought(self, pipeline):
+        job_spec = self._job_spec(10, 7)
+        assert pipeline.parse_bounded_int(
+            job_spec, "max_trajectories", 4, 1, 40) == 10, (
+            "the container fell back to its default: the purchased trajectory "
+            "count is not where main reads it")
+        assert pipeline.parse_bounded_int(
+            job_spec, "max_passing_designs", 2, 1, 40) == 7
+
+    def test_the_form_default_is_not_silently_quartered(self, pipeline):
+        """The form's own default, which is the common case and the one that
+        made this worth a test: 10 trajectories must not run as 4."""
+        from tools.germinal import _DEFAULT_TRAJECTORIES
+
+        job_spec = self._job_spec(_DEFAULT_TRAJECTORIES, _DEFAULT_TRAJECTORIES)
+        assert pipeline.parse_bounded_int(
+            job_spec, "max_trajectories", 4, 1, 40) == _DEFAULT_TRAJECTORIES
+
+    def test_the_largest_run_is_not_quartered_either(self, pipeline):
+        from tools.germinal import _MAX_TRAJECTORIES
+
+        job_spec = self._job_spec(_MAX_TRAJECTORIES, 1)
+        assert pipeline.parse_bounded_int(
+            job_spec, "max_trajectories", 4, 1, 40) == _MAX_TRAJECTORIES

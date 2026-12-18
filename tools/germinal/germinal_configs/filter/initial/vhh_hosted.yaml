@@ -1,0 +1,26 @@
+# @package filter.initial
+#
+# The cheap pass, run on the hallucination before AbMPNN redesign. Same rule as
+# the final set: a metric this image cannot measure is DELETED, never left to
+# fail closed.
+clashes:
+  value: 1
+  operator: '<'
+binder_near_hotspot:
+  value: true
+  operator: '=='
+cdr3_hotspot_contacts:
+  value: 0
+  operator: '>'
+percent_interface_cdr:
+  value: 0.5
+  operator: '>'
+interface_shape_comp:
+  value: 0.6
+  operator: '>'
+
+# Nothing deleted from upstream's initial/vhh.yaml: all five of its metrics are
+# measurable here. clashes, binder_near_hotspot and cdr3_hotspot_contacts are
+# measurable only BECAUSE germinal_pyrosetta_shim.py reimplements the two
+# epitope-proximity functions they route through; without that work this set
+# would have been reduced to percent_interface_cdr alone.

@@ -71,7 +71,12 @@ def test_there_is_at_least_one_ceiling_tool():
     this file parametrizes, which is what the branch in
     test_a_run_that_cannot_finish_is_refused now accounts for.
     """
-    assert CEILING_TOOLS == ["bindcraft", "boltzgen", "rfd4"]
+    # germinal is the fourth. Its ceiling is 21570 s, read off the 21600 s
+    # session its container requests less the 30 s subprocess margin, the same
+    # way rfd4's 2670 s is read off its 2700 s session
+    # (shared/pdb_preflight_rules.py::_GERMINAL, and the derivation is
+    # commented at tools/germinal/__init__.py's _MAX_TRAJECTORIES).
+    assert CEILING_TOOLS == ["bindcraft", "boltzgen", "germinal", "rfd4"]
 
 
 def test_boltzgen_runtime_curve_reproduces_its_one_measured_run():

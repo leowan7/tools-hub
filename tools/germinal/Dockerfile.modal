@@ -1,0 +1,247 @@
+# Germinal (SantiagoMille/germinal) — epitope-targeted de-novo antibody design.
+#
+# Three stages per trajectory: AF2-multimer hallucination through a vendored
+# ColabDesign, CDR redesign with AbMPNN in a spawned child, then a cofold and a
+# filter cascade. See docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 2.
+#
+# THIS IMAGE IS A FORK, NOT UPSTREAM'S. Upstream's own Dockerfile cannot be used
+# and cannot be published: it bakes PyRosetta in (its lines 68-71) and installs
+# IgLM (its line 53). Both are non-commercial. The patch series below removes
+# them and redirects the scoring they carried at MIT-licensed replacements.
+# Section 3 of the scope document carries the licence evidence; section 3A
+# carries Leo's 2026-12-16 decision to pin those replacements.
+#
+# WHAT IS DELIBERATELY ABSENT, all on licence grounds:
+#   - PyRosetta        non-commercial, and its licensor separately forbids
+#                      serving it to third parties even under a paid licence
+#   - IgLM             JHU academic licence, non-commercial
+#   - AlphaFold 3      weights are non-commercial; the af3 backend is unreachable
+#                      because AF3_SIF_PATH is never set and the config pins chai
+#   - DAlphaBall.gcc   no licence statement anywhere upstream; reachable only
+#                      through PyRosetta's -holes:dalphaball, so it leaves with it
+#
+# WHAT IS DELIBERATELY KEPT, and is fine to keep: params/dssp, a statically
+# linked x86-64 binary vendored in the repo. BSD-2-Clause (params/LICENSE_dssp,
+# NKI/AVL), so commercial hosting is permitted provided the notice travels --
+# which it does, because nothing below removes it. It is NOT reached through
+# PyRosetta: germinal calls it through Biopython's DSSP wrapper
+# (germinal/utils/utils.py:842) for secondary-structure content, so it survives
+# the fork and no apt package is needed.
+# The validation layer at the end of this file FAILS THE BUILD if pyrosetta or
+# iglm is importable, so these are enforced here rather than asserted.
+#
+# PIN: by DIGEST, not by tag. A bare tag can be retagged upstream, silently
+# changing this image on the next rebuild with nothing in this repo changing
+# (the deploy workflow rebuilds on any tools/** push). Resolved 2026-12-16
+# against registry-1.docker.io for 12.4.1-cudnn-runtime-ubuntu22.04, which is
+# the base upstream's environment_setup.md names. To bump: re-resolve and paste
+# the new digest in the same commit.
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6
+
+# The upstream commit this image builds. A SHA, never a branch: `main`
+# re-resolves on every rebuild.
+#
+# 1e1c1a5b7988 is HEAD as of 2026-12-16, and it is chosen over the commit
+# upstream's README calls "user-validated" (2c0a13b7683, 2026-04-21) ON PURPOSE:
+# every file:line in the scope document's internals map was read at 1e1c1a5b7988,
+# so pinning the older commit would silently invalidate the map this fork's
+# patches are written against. Upstream calls everything after 2c0a13b
+# review-validated only, which is a real caveat and is recorded in the scope
+# document rather than papered over here.
+ARG GERMINAL_SHA=1e1c1a5b79884ae45abae030c9df90d9423a990a
+
+# FreeBindCraft supplies the PyRosetta replacements. PINNED TO ITS LAST MIT
+# COMMIT: upstream relicensed to Elastic License 2.0 on 2026-11-19 in
+# c1fcd0e52316, and ELv2's first limitation prohibits providing the software to
+# third parties as a hosted or managed service -- which is what
+# tools.ranomics.com does. 5a469149aae9 is c1fcd0e52316's parent, dated
+# 2026-11-16; its LICENSE is an unmodified copy of BindCraft's MIT licence, and
+# a relicence is not retroactive. Verified at this ref before pinning:
+# functions/pr_alternative_utils.py exports pr_alternative_score_interface and
+# openmm_relax. Leo approved the pin on 2026-12-16; that is an approval of the
+# pin, not a legal opinion.
+#
+# The production BindCraft image in llm-proteinDesigner clones this same repo
+# UNPINNED and is being pinned to this same SHA separately. If that pin lands on
+# a different commit, these two must be reconciled -- they are the same
+# dependency.
+ARG FREEBINDCRAFT_SHA=5a469149aae943139b47ac9c61eb1f8818c4a939
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Etc/UTC \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    # Upstream's slurm script sets this and its troubleshooting section names it
+    # as the fix for the OOM every long run hits. Set here rather than in the
+    # wrapper so it applies to the AbMPNN child process too, which is spawned
+    # and does not inherit a wrapper-local export.
+    XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    XLA_CLIENT_MEM_FRACTION=0.5
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git curl ca-certificates build-essential \
+        python3.10 python3.10-dev python3.10-distutils python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.10 /usr/local/bin/python \
+    && ln -sf /usr/bin/python3.10 /usr/local/bin/python3
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+# Shallow fetch of a SHA rather than `clone --depth 1`, which cannot check out
+# an arbitrary commit, and rather than a full clone, which drags the whole
+# history of a 56 MB repo into every rebuild.
+RUN git init /opt/germinal \
+    && git -C /opt/germinal remote add origin https://github.com/SantiagoMille/germinal.git \
+    && git -C /opt/germinal fetch --depth 1 origin ${GERMINAL_SHA} \
+    && git -C /opt/germinal checkout FETCH_HEAD
+
+RUN git init /opt/freebindcraft \
+    && git -C /opt/freebindcraft remote add origin https://github.com/cytokineking/FreeBindCraft.git \
+    && git -C /opt/freebindcraft fetch --depth 1 origin ${FREEBINDCRAFT_SHA} \
+    && git -C /opt/freebindcraft checkout FETCH_HEAD \
+    # Carry the MIT licence text with the code we actually use. CC BY and MIT
+    # both require the notice to travel; this is the notice for the two modules
+    # copied below.
+    && cp /opt/freebindcraft/LICENSE /opt/germinal/LICENSE_FreeBindCraft_MIT
+
+# ---------------------------------------------------------------------------
+# Python dependencies — upstream's pins, from environment_setup.md
+# ---------------------------------------------------------------------------
+# jax 0.5.3 with dm-haiku 0.0.13 is upstream's pair and is NOT the pair
+# tools/proteina/Dockerfile.modal pins (0.4.x with haiku 0.0.16). The proteina
+# lesson transfers as a RULE, not as a version: dm-haiku declares jax only as an
+# optional extra, so a resolver has no information to keep the pair compatible
+# and `import haiku` can break at module scope on a mismatch -- which kills every
+# design run after the GPU has already started and been billed. Pin both, always,
+# and never let a rebuild resolve either.
+RUN python -m pip install --upgrade "pip==24.2" "setuptools==75.1.0" "wheel==0.44.0"
+
+RUN python -m pip install \
+        --index-url https://download.pytorch.org/whl/cu124 \
+        "torch==2.6.*" "torchvision==0.21.*" "torchaudio==2.6.*"
+
+RUN python -m pip install "jax==0.5.3" \
+    && python -m pip install "jax[cuda12_pip]==0.5.3" \
+        -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html \
+    && python -m pip install "dm-haiku==0.0.13"
+
+RUN python -m pip install \
+        "torchtyping==0.1.5" "torch_geometric==2.6.*" \
+        -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
+
+# chai-lab is the cofold backend: Apache-2.0 for code AND weights, verified at
+# this pinned tag. The older Chai Community Licence was non-commercial, so the
+# tag is load-bearing, not cosmetic.
+RUN python -m pip install "chai-lab==0.6.1"
+
+# ablang2 and rotary_embedding_torch are installed --no-deps upstream, in this
+# order, with their transitive deps deliberately unmet. Kept because the
+# ablang code path is still imported even though this fork steers with no
+# antibody language model (see the ABLM note in the patch series below).
+RUN python -m pip install --no-deps "ablang2==0.2.1" "rotary_embedding_torch==0.8.9"
+
+RUN python -m pip install \
+        pandas matplotlib "numpy<2" biopython scipy seaborn tqdm py3dmol \
+        chex dm-tree joblib ml-collections immutabledict optax cvxopt mdtraj \
+        hydra-core omegaconf filelock requests
+
+# FreeBindCraft's replacement stack. openmm replaces FastRelax, freesasa and
+# biopython replace the SASA and interface analysis, pdbfixer is what
+# openmm_relax uses to add hydrogens.
+RUN python -m pip install "openmm==8.2.0" "pdbfixer==1.10" "freesasa==2.2.1"
+
+# certifi at or above requirements.txt's floor, which exists because of the
+# eMudhra key compromise of October 2026: of the four emSign roots, only G1 is
+# still in the bundle. This container makes outbound TLS calls on every run --
+# the target download, the presigned uploads and every heartbeat -- so the
+# floor binds here as much as in the web app.
+# tests/test_gpu_image_certifi_floor.py holds it.
+RUN python -m pip install --no-cache-dir "certifi==2026.11.20"
+
+# colabfold is installed for its MSA client only; upstream's setup notes say to
+# ignore its dependency errors. The chai backend touches no MSA code at all,
+# which is one of three reasons this fork uses chai -- so this install exists
+# to satisfy germinal's unconditional top-level imports, not to be used.
+RUN python -m pip install --no-deps colabfold
+
+# ---------------------------------------------------------------------------
+# PATCH SERIES — the licence fork
+# ---------------------------------------------------------------------------
+# Exact-string edits with a per-edit assertion, NOT unified diffs: a .patch
+# fails on a whitespace change in a way that reads like a merge conflict, while
+# a failed assertion names the string that moved. The script exits non-zero if
+# any edit did not apply, because a silent no-op would produce an image that
+# still imports non-commercial code while every comment above claims it does not.
+# Paths are REPO-ROOT relative: Modal's from_dockerfile build context is the
+# repo root, not tools/germinal/ (see the COPY in tools/af2/Dockerfile.modal:90,
+# which reaches static/example/). A tools/germinal-relative path does not
+# resolve and fails the build with a bare "not found".
+#
+# These two are COPYed rather than added as Modal layers because the validation
+# layer at the end of this file IMPORTS the shim, and add_local_file layers are
+# applied after the Dockerfile finishes. The cost is that a shim fix needs a
+# rebuild; the build-time licence assertion is worth more than that.
+COPY tools/germinal/germinal_patches/ /opt/patches/
+COPY tools/germinal/validate_image.py /opt/validate_image.py
+COPY tools/germinal/germinal_pyrosetta_shim.py /opt/germinal/germinal/filters/germinal_pyrosetta_shim.py
+
+RUN python -I /opt/patches/apply_licence_patches.py /opt/germinal
+
+# Belt and braces: the script asserts its own edits applied, this asserts the
+# END STATE, so a future edit to the script that drops a case still fails here.
+# A pipe into wc exits with wc's status, so grep's no-match 1 does not trip set -e.
+RUN set -eux; \
+    cd /opt/germinal; \
+    test "$(grep -rn 'import pyrosetta' --include=*.py . | wc -l)" = "0"; \
+    test "$(grep -rn '^from iglm import\|^import iglm' --include=*.py . | wc -l)" = "0"; \
+    test ! -f germinal/filters/pyrosetta_utils.py; \
+    test ! -f params/DAlphaBall.gcc
+
+RUN python -m pip install -e /opt/germinal/colabdesign
+
+# ---------------------------------------------------------------------------
+# Weights
+# ---------------------------------------------------------------------------
+# AF2-multimer parameters, CC BY 4.0 (attribution required; the legalcode ships
+# in the repo at params/LICENSE). Baked rather than mounted: BindCraft bakes AF2
+# the same way, and a weights Volume has no eviction path.
+#
+# af_params_dir is "" in upstream's config, which resolves params relative to the
+# PROCESS CWD, not to the repo. That is why the wrapper must chdir to
+# /opt/germinal before launching -- see run_pipeline.py.
+RUN cd /opt/germinal \
+    && curl -fsSL -o params.tar https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar \
+    && mkdir -p params \
+    && tar --extract --file=params.tar --directory=params \
+    && rm params.tar \
+    && test -f params/params_model_1_multimer_v3.npz
+
+# Chai fetches its checkpoints on first run_inference into its own cache. A
+# Modal container must not depend on outbound network mid-run, and a cold first
+# trajectory would otherwise pay the download on billed GPU time, so warm the
+# cache now. CHAI_DOWNLOADS_DIR is set so the warmed cache and the runtime cache
+# are the same directory.
+ENV CHAI_DOWNLOADS_DIR=/opt/chai_downloads
+RUN mkdir -p ${CHAI_DOWNLOADS_DIR} \
+    && python -c "import chai_lab.chai1 as c; print('chai import ok', c.__file__)"
+
+# ---------------------------------------------------------------------------
+# Wrapper
+# ---------------------------------------------------------------------------
+# NOT COPYed. run_pipeline.py and the filter configs arrive as Modal layers
+# (modal_app.py's add_local_file / add_local_dir) so that changing a filter
+# threshold or a wrapper bug redeploys without rebuilding this image. That
+# matters here more than elsewhere: a real rebuild of this image reinstalls
+# torch, jax and chai and re-downloads the AF2 parameters, and the
+# reference-a-deploy-is-not-a-rebuild memory records that a cached deploy takes
+# 15-22 s against 221-1077 s for a real one.
+
+# ---------------------------------------------------------------------------
+# Build-time validation — fail fast, on the builder, before any GPU is paid for
+# ---------------------------------------------------------------------------
+# This layer is the point of the whole file. Each assertion below has cost a
+# real run somewhere in this repo's history, or encodes a licence property that
+# a comment alone cannot enforce.
+RUN cd /opt/germinal && python -I /opt/validate_image.py
+WORKDIR /opt/germinal

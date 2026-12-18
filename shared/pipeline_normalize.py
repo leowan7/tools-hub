@@ -722,32 +722,61 @@ def normalize_for_rfd4(
     )
 
 
-# -- Preview entry point ------------------------------------------------------
-
-def preview_for_tool(
-    tool_slug: str, input_path: str, *, target_chain: str,
+def normalize_for_germinal(
+    input_path: str, output_path: Optional[str], *, target_chain: str
 ) -> PipelineNormalizationReport:
-    """Dry-run the per-tool normalizer for the preflight panel.
+    """germinal preset: keep the target chain only, RENUMBER from 1 per chain.
 
-    Routes to the correct ``normalize_for_<tool>`` and passes
-    ``output_path=None`` so the function fills the report (chains kept,
-    altloc records collapsed, MSE remapped, etc.) without writing a
-    cleaned PDB to disk. Callers in tools-hub use the returned report to
-    render the user-visible "We cleaned X, Y, Z. Ready to run." panel.
+    Renumbering is required, not cosmetic. Germinal interprets a hotspot
+    string twice, in two different coordinate systems: ColabDesign parses
+    ``"A37"`` as author chain + author residue number
+    (``colabdesign/colabdesign/af/prep.py:295`` upstream), while the filter
+    path strips the chain letter and treats the number as a 1-BASED POSITION
+    WITHIN THAT CHAIN (``utils.idx_from_ranges`` into
+    ``filter_utils.compute_hotspot_proximity``). Upstream never sees the
+    difference because all three shipped targets are numbered 1..N with no
+    gaps. On a customer upload whose author numbering starts anywhere else the
+    two readings point at different residues and NOTHING raises -- the
+    hallucination aims at one epitope and the filters score another. An
+    out-of-range hotspot does raise, in
+    ``pyrosetta_utils.find_nearby_residues_from_pdb``, outside the enclosing
+    ``try``, so it kills the run after GPU time is already spent.
 
-    Raises ``ValueError`` for unknown ``tool_slug`` so registration drift
-    fails loudly rather than silently dispatching to a wrong preset.
+    Renumbering from 1 per chain collapses the two readings onto each other,
+    which is the state upstream's own targets are in. Callers MUST rewrite the
+    user's hotspot numbers through ``report.renumber_map`` before building the
+    payload; this function does not see the hotspot string.
+    (Reasoning and the evidence for it: docs/scoping/GERMINAL-SCOPE-2026-12-16.md
+    section 4.2.)
+
+    Flags otherwise match rfantibody's. Not aliased to it: these presets differ
+    only in their flags, a germinal report must not read as an rfantibody one in
+    a log or panel that names the preset, and -- as the renumbering flag above
+    shows -- the two tools' requirements are not in fact the same.
     """
-    preset_fn = {
-        "rfantibody":   normalize_for_rfantibody,
-        "rfdiffusion":  normalize_for_rfdiffusion,
-        "bindcraft":    normalize_for_bindcraft,
-        "boltzgen":     normalize_for_boltzgen,
-        "pxdesign":     normalize_for_pxdesign,
-    }.get(tool_slug)
-    if preset_fn is None:
-        raise ValueError(
-            f"No pipeline_normalize preset registered for tool {tool_slug!r}. "
-            f"Available: rfantibody, rfdiffusion, bindcraft, boltzgen, pxdesign."
-        )
-    return preset_fn(input_path, None, target_chain=target_chain)
+    return normalize_for_pipeline(
+        input_path, output_path,
+        target_chain=target_chain,
+        keep_hetatm=False, keep_waters=False, keep_hydrogens=False,
+        drop_zero_backbone=True, convert_modres=True,
+        renumber_residues=True,
+    )
+
+
+# -- Preview entry point: DELETED, and deliberately not replaced ---------------
+#
+# ``preview_for_tool(tool_slug, ...)`` lived here and dispatched to the per-tool
+# preset through a dict of its own. It had NO callers -- not in this repo, not
+# in llm-proteinDesigner (which never carried the function at all; see the
+# comment in .github/workflows/vendored-drift.yml). What it did carry was a
+# SECOND registration table for the same tools, and it had already fallen two
+# tools behind: proteina and rfd4 were added without it, and germinal was the
+# third, so a caller asking it for any of the three would have got its
+# "No pipeline_normalize preset registered" ValueError while the preflight
+# panel was previewing them perfectly well.
+#
+# The live table is ``shared/pdb_preflight.py::_PREVIEW_FN``, and that file's
+# own comment says why it has to be the only one: it is indexed AFTER the
+# membership check but OUTSIDE the try, so drift there 500s the preflight
+# endpoint. Preview mode is just ``output_path=None`` on any preset above, so
+# there is nothing a second dispatcher adds except a second thing to forget.

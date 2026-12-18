@@ -47,8 +47,19 @@ NEEDS_TOPUP = {
     "bindcraft",
     "boltzgen",
     "esmfold2-design",
+    "germinal",
     "opendde",
 }
+# germinal joined on registration, for bindcraft's reason exactly: its
+# smallest run holds its $8.00 base_hard_cap_usd, because compute_hard_cap
+# clamps the ratio to 1.0 at one trajectory and the cap is anchored on a
+# ten-trajectory baseline. A one-trajectory run is ~$0.51 of real compute, so
+# the $7.71 gap is hold, not cost -- but a hold is what a balance has to
+# cover, so $5 cannot start it. Lowering the cap instead was rejected: the
+# ten-trajectory point estimate is $5.14, so a $5 cap would clamp the estimate
+# BELOW the run's own cost and under-bill it. The copy named in the module
+# docstring says "most binder design runs ... need a top-up" and still reads
+# true with germinal in the set (Leo, 2026-10-16: the copy stays as it is).
 # proteina and rfantibody left this set on 2026-09-30 when their bootstrap
 # estimates were cut to measured runtimes (TOOL_SPECS in
 # shared/wallet_estimates.py). The copy ("most binder design runs ... need a
