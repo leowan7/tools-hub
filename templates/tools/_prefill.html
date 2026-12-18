@@ -13,6 +13,9 @@ Usage in a form template:
   - {{ prefill_script(pre_fill) }} — one-shot JS that toggles the
     pilot-fields section to visible when the pilot preset is pre-
     selected (existing toggle code on change only fires on user input).
+  - {{ design_controls(pre_fill, adapter.design_controls) }} — hidden
+    inputs carrying a cloned run's seed and sampler settings. Place it
+    inside the <form>.
 #}
 
 {% macro pre_value(pre_fill, key, default="") -%}
@@ -52,4 +55,24 @@ value="{{ (pre_fill.get(key) if pre_fill else None) or default }}"
       })();
     </script>
   {% endif %}
+{%- endmacro %}
+
+{% macro design_controls(pre_fill, names) -%}
+  {# Carry the optional design controls (seed, sampler knobs) through a clone.
+
+     These have no visible field on any form: they are set by the campaign and
+     API callers that post them, not by the pages. But a CLONED run refills
+     from job.inputs, and without these hidden inputs a cloned seeded run would
+     re-submit with no seed and quietly be a different run. Rendered only for
+     a control the cloned run actually carried, so an ordinary form posts
+     nothing new. Pinned by tests/test_clone_prefill_restore.py::
+     test_every_tool_clone_resubmits_the_same_inputs, whose shared form
+     carries seed and sampling_temp, so those two are the controls actually
+     round-tripped there; the others ride the same loop. #}
+  {% for name in names %}
+    {% set current = (pre_fill.get(name) if pre_fill else None) %}
+    {% if current is not none and current != "" %}
+      <input type="hidden" name="{{ name }}" value="{{ current }}">
+    {% endif %}
+  {% endfor %}
 {%- endmacro %}

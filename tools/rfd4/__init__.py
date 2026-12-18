@@ -47,11 +47,14 @@ doc's steps 7-8 own it.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Mapping, Optional
 
 from tools.base import (
     Preset,
     ToolAdapter,
+    parse_design_controls,
     parse_hotspot_residues,
     parse_target_chains,
     register,
@@ -122,6 +125,130 @@ def _parse_binder_length(
             f"{_BINDER_LEN_MAX} residues."
         )
     return (lo, hi), None
+
+
+# ---------------------------------------------------------------------------
+# Design controls (seed + sampler)
+# ---------------------------------------------------------------------------
+# Hydra override keys and defaults below were read at the pinned upstream
+# commit (tools/rfd4/Dockerfile.modal, RFD4_SHA aaccdd2a):
+#
+#   seed        -> ``seed`` (configs/inference.yaml:66, ``null``: upstream
+#                  sets a random one when it is null)
+#   nsteps      -> ``generation.args.nsteps``
+#                  (configs/generation/inference_base.yaml, default 60)
+#   guidance_w  -> ``generation.args.guidance_w`` (same file, default 1.0;
+#                  1.0 means no classifier-free guidance)
+#
+# The temperature-schedule knobs are NOT separate parameters here, because
+# upstream carries one set PER MODALITY with different defaults, and naming
+# six fields for them would be inventing an interface. They go through
+# ``hydra_overrides`` instead, and these are the paths and the pinned
+# defaults, all in configs/generation/inference_base.yaml:
+#
+#   generation.model.bb_ca.simulation_step_params.tsr_k           16.0
+#   generation.model.bb_ca.simulation_step_params.tsr_sigma        3.0
+#   generation.model.bb_ca.simulation_step_params.sc_scale_noise   1.0
+#   generation.model.local_latents.simulation_step_params.tsr_k     4.0
+#   generation.model.local_latents.simulation_step_params.tsr_sigma 12.0
+#   generation.model.local_latents.simulation_step_params.sc_scale_noise 1.0
+#
+# (Upstream's own note: tsr_k controls how low the temperature goes, tsr_sigma
+# how fast it gets there, and both apply only when sampling_mode is vf_tsr,
+# which is the pinned default for both modalities.)
+# CEILINGS ON THE CONTROLS THAT MULTIPLY GPU WORK
+#
+# None of these has a visible form field, but ``validate`` is handed the whole
+# posted form, so any signed-in user can set one on an ordinary submit, and no
+# quote or preflight path reads them: the wallet estimate scales on the design
+# or trajectory count alone. A control that multiplies GPU work therefore
+# raises the bill above the figure the customer consented to, bounded only by
+# the tool cap, and the overrun lands on Ranomics through the cap clamp. Each
+# ceiling below is set to keep that worst case small and names its multiplier
+# against the upstream default. Every one is a judgment, not a measurement:
+# no run has been made through this adapter at any of them.
+#   nsteps  upstream default 60, ceiling 120 -- 2x. Diffusion steps are the
+#           dominant generation cost, so this is the largest multiplier on
+#           this tool.
+_CONTROLS: dict[str, tuple] = {
+    "seed": ("int", 0, 2**31 - 1),
+    "nsteps": ("int", 1, 120),
+    "guidance_w": ("float", 0.0, 5.0),
+    "hydra_overrides": ("str", 0, 0),
+}
+
+# One override token: a dotted Hydra key, "=", and a value with no spaces.
+# Hydra's add/delete prefixes (``+``, ``++``, ``~``) are not matched, so a
+# caller cannot add or remove a config group -- only set a key that exists.
+_OVERRIDE_TOKEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*=[^\s]+$")
+
+# The keys ``hydra_overrides`` accepts: an ALLOW-LIST holding exactly the six
+# temperature-schedule leaf paths enumerated above, and nothing else. Values
+# must be finite numbers.
+#
+# This was a deny-list of keys and substrings until QC on this change, and a
+# deny-list cannot hold here, because vetting reads the KEY while Hydra reads
+# the VALUE too. A dict-valued override on a permitted parent re-composes any
+# denied leaf beneath it:
+#
+#   generation.dataset.transform={metrics_tags:[af3]}
+#       -- the key names neither "metric" nor "oracle", so a substring deny
+#       passes it, and it composes the AF3 oracle metric group that is absent
+#       from this image on licence grounds (tools/rfd4/Dockerfile.modal:14-19,
+#       kept out by ``RFD4_METRICS_TAGS`` and pinned by
+#       tests/test_rfd4_pipeline.py::test_no_oracle_metric_group_is_selected).
+#   generation.args={nsteps:500}
+#       -- the key is not the denied ``generation.args.nsteps``, and the token
+#       is appended AFTER this adapter's own ``generation.args.nsteps=<n>``,
+#       which Hydra then lets it overwrite, defeating the 1..500 bound in
+#       ``_CONTROLS`` and the range check together.
+#
+# A leaf-path allow-list with scalar values cannot express either one.
+# Refusals are pinned by
+# tests/test_design_controls.py::test_rfd4_refuses_overrides_it_must_not_take.
+# An override value: an ASCII decimal number and nothing else. ``float()``
+# alone is laxer than a config-override grammar -- it takes ``1_0``, full-width
+# and Arabic-Indic digits, and other spellings Hydra may read as a string or
+# refuse, either of which fails the run INSIDE the container, after the image
+# has loaded. ``[0-9]`` rather than ``\d`` on purpose: ``\d`` is Unicode-aware
+# in Python and matches those same non-ASCII digits. Magnitude is checked
+# separately, because this pattern still admits ``1e400``.
+_OVERRIDE_VALUE = re.compile(r"^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
+
+_OVERRIDE_ALLOWED = frozenset(
+    f"generation.model.{modality}.simulation_step_params.{knob}"
+    for modality in ("bb_ca", "local_latents")
+    for knob in ("tsr_k", "tsr_sigma", "sc_scale_noise")
+)
+
+
+def _parse_hydra_overrides(raw: str) -> tuple[Optional[list], Optional[str]]:
+    """Split and vet a whitespace-separated list of Hydra overrides."""
+    tokens = raw.split()
+    for token in tokens:
+        if not _OVERRIDE_TOKEN.match(token):
+            return None, (
+                f"Override {token!r} must read key=value, where the key is a "
+                f"dotted config path and the value has no spaces."
+            )
+        key, _, value = token.partition("=")
+        if key not in _OVERRIDE_ALLOWED:
+            return None, (
+                f"Override key {key!r} is not one this tool accepts. The "
+                f"accepted keys are "
+                f"generation.model.<bb_ca|local_latents>"
+                f".simulation_step_params.<tsr_k|tsr_sigma|sc_scale_noise>."
+            )
+        if not _OVERRIDE_VALUE.match(value):
+            return None, f"Override {token!r} must set a number."
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None, f"Override {token!r} must set a number."
+        if not math.isfinite(number):
+            return None, f"Override {token!r} must set a number."
+    return tokens, None
+
 
 
 def validate(
@@ -204,6 +331,19 @@ def validate(
             f"Number of designs must be between 1 and {_MAX_NUM_DESIGNS}."
         )
 
+    controls, cerr = parse_design_controls(form, _CONTROLS)
+    if cerr:
+        return None, cerr
+    if "hydra_overrides" in controls:
+        tokens, oerr = _parse_hydra_overrides(controls["hydra_overrides"])
+        if oerr:
+            return None, oerr
+        # Kept as the whitespace-joined STRING the caller typed, not as the
+        # token list: this value is stored in ``job.inputs`` and refilled into
+        # a hidden form field when the run is cloned, and a list cannot make
+        # that round trip. The container splits it again.
+        controls["hydra_overrides"] = " ".join(tokens)
+
     return (
         {
             "preset": preset,
@@ -237,6 +377,11 @@ def validate(
             # eight designs. Pinned by tests/test_rfd4_pipeline.py::
             # test_the_adapter_stamps_the_key_the_wallet_scales_on.
             "parameters": {"n_designs_total": num_designs},
+            # Flat, not nested, and NOT inside ``parameters``: ``clone_from``
+            # refills the form from ``job.inputs`` and can only restore a
+            # scalar at the top level. ``build_payload`` moves them into
+            # ``parameters``, which is where the container reads them.
+            **controls,
         },
         None,
     )
@@ -247,8 +392,10 @@ def build_payload(inputs: dict, presigned_url: str) -> dict:
 
     Five keys at the top level because that is where ``main`` looks for
     them: ``preset``, ``binder_length``, ``nsamples``, ``target_chain`` and
-    ``target_chain_named``, plus hotspots via ``hotspot_tokens``. ``parameters`` carries the wallet
-    stamp and is not read by the container.
+    ``target_chain_named``, plus hotspots via ``hotspot_tokens``. ``parameters``
+    carries the wallet stamp, and the optional design controls when the caller
+    set any -- ``run_pipeline.py::_design_controls`` reads those back out of it
+    and nothing else in ``parameters`` is read by the container.
 
     ``presigned_url`` is unused: the generic submit route puts the same URL
     on the top-level payload as ``_input_presigned_url``
@@ -272,7 +419,12 @@ def build_payload(inputs: dict, presigned_url: str) -> dict:
         "hotspot_residues": inputs["hotspot_residues"],
         "binder_length": inputs["binder_length"],
         "nsamples": inputs["nsamples"],
-        "parameters": inputs["parameters"],
+        "parameters": {
+            **inputs["parameters"],
+            # Absent unless the caller set one, so an ordinary submit stamps
+            # the wallet key and nothing else.
+            **{k: inputs[k] for k in _CONTROLS if inputs.get(k) is not None},
+        },
     }
 
 
@@ -301,6 +453,7 @@ adapter = ToolAdapter(
     ),
     validate=validate,
     build_payload=build_payload,
+    design_controls=tuple(_CONTROLS),
     requires_pdb=True,
     # Both templates exist -- templates/tools/rfd4_results.html came with
     # step 5 and templates/tools/rfd4_form.html with step 7. The form is

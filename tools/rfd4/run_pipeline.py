@@ -1471,13 +1471,64 @@ def sweep_designs(
         )
 
 
-def rfd4_command(spec_path: Path, out_dir: Path, num_designs: int) -> list[str]:
+def _design_controls(job_spec: dict) -> dict:
+    """The optional design controls the caller set, out of ``parameters``.
+
+    Only the keys ``tools/rfd4/__init__.py::_CONTROLS`` emits are read, so no
+    other parameter can become a Hydra override. ``parameters`` also carries
+    the wallet's ``n_designs_total`` stamp, which this ignores. An ordinary
+    submit sets no control and this returns ``{}``.
+    """
+    params = job_spec.get("parameters") or {}
+    return {
+        key: params[key]
+        for key in ("seed", "nsteps", "guidance_w", "hydra_overrides")
+        if params.get(key) is not None
+    }
+
+
+def rfd4_command(
+    spec_path: Path,
+    out_dir: Path,
+    num_designs: int,
+    controls: dict | None = None,
+) -> list[str]:
     """The full ``rfd4-generate`` argv for this run.
 
     Built from ``RFD4_OVERRIDES`` and ``RFD4_METRICS_TAGS`` so the guard test
     can assert on the constants rather than on a reconstruction (scope §5.3
     line 364).
+
+    ``controls`` appends Hydra overrides and nothing else: with none supplied
+    this returns the argv it returned before they existed, which is what
+    ``test_the_command_is_rung_4s_command`` already asserts against rung 4's
+    recorded ``cmd`` and ``tests/test_design_controls.py::
+    test_rfd4_argv_is_unchanged_without_controls`` asserts directly. Keys and
+    pinned defaults are documented at ``tools/rfd4/__init__.py::_CONTROLS``;
+    ``seed`` is upstream's own top-level key (configs/inference.yaml:66,
+    ``null``, which upstream documents as "Will set a random seed if null").
+    Passing it is what makes a run reproducible, and it is also what puts the
+    seed in the job record: it arrives in ``job_spec["parameters"]``, which is
+    stored with the job, whereas an upstream-chosen seed exists only inside
+    the container.
     """
+    controls = controls or {}
+    overrides: list[str] = []
+    if "seed" in controls:
+        overrides.append(f"seed={int(controls['seed'])}")
+    if "nsteps" in controls:
+        overrides.append(f"generation.args.nsteps={int(controls['nsteps'])}")
+    if "guidance_w" in controls:
+        overrides.append(
+            f"generation.args.guidance_w={float(controls['guidance_w'])}"
+        )
+    # A whitespace-separated string, already vetted token by token against
+    # the deny-list at the hub boundary
+    # (tools/rfd4/__init__.py::_parse_hydra_overrides) -- so no token here
+    # carries a space, and splitting recovers exactly the tokens that were
+    # vetted. It travels as a string because it is stored in ``job.inputs``
+    # and refilled into a form field when a run is cloned.
+    overrides.extend(str(controls.get("hydra_overrides") or "").split())
     return [
         "rfd4-generate",
         *RFD4_OVERRIDES,
@@ -1485,6 +1536,7 @@ def rfd4_command(spec_path: Path, out_dir: Path, num_designs: int) -> list[str]:
         f"num_replicates={num_designs}",
         "metrics_tags=[" + ",".join(RFD4_METRICS_TAGS) + "]",
         f"out_dir={out_dir}",
+        *overrides,
     ]
 
 
@@ -1494,6 +1546,7 @@ def run_rfd4(
     num_designs: int,
     on_poll: Callable[[], None] | None = None,
     poll_seconds: float = 5.0,
+    controls: dict | None = None,
 ) -> int:
     """Run one ``rfd4-generate``. stdout/stderr live-stream to Modal logs.
 
@@ -1502,7 +1555,7 @@ def run_rfd4(
     and the run continues.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = rfd4_command(spec_path, out_dir, num_designs)
+    cmd = rfd4_command(spec_path, out_dir, num_designs, controls=controls)
     logger.info("rfd4 cmd: %s", " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
     while True:
@@ -1629,7 +1682,11 @@ def main() -> None:
                     planned_total=num_designs,
                 )
 
-            rc = run_rfd4(spec_path, out_dir, num_designs, on_poll=lambda: _sweep(True))
+            rc = run_rfd4(
+                spec_path, out_dir, num_designs,
+                on_poll=lambda: _sweep(True),
+                controls=_design_controls(job_spec),
+            )
             if rc != 0:
                 # Designs the sweeps already uploaded stay in Storage and stay
                 # listed, while bucket "run" is unmapped in

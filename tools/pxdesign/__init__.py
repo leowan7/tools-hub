@@ -29,6 +29,7 @@ from typing import Any, Mapping, Optional
 from tools.base import (
     Preset,
     ToolAdapter,
+    parse_design_controls,
     parse_hotspot_residues,
     parse_target_chains,
     register,
@@ -41,6 +42,51 @@ paper_url = _meta.paper_url
 github_url = _meta.github_url
 comparison_one_liner = _meta.comparison_one_liner
 example_output_id = _meta.example_output_id
+
+
+# Optional design controls, all absent by default. Every bound and default
+# below was read at the pinned upstream commit
+# (docker/pxdesign/Dockerfile.modal:53, PXDESIGN_SHA f7884413):
+#
+#   seed        -> upstream's ``seeds`` list config
+#                  (pxdesign/configs/configs_infer.py, ``"seeds": ListValue([])``).
+#                  Unset, pxdesign/runner/pipeline.py:385-387 derives it from
+#                  ``time.time_ns()``, so no run is reproducible.
+#   N_max_runs  -> pxdesign/runner/cli.py:251 (click, default 1) and
+#                  pxdesign/runner/pipeline.py:226 (argparse, default 1). Each
+#                  round gets its own seed and its own ``seed_<N>`` output
+#                  directory, which is the one place in this stack where
+#                  several recorded seeds come out of one job.
+#   N_step      -> pxdesign/runner/cli.py:110, default 400.
+#   eta_min     -> pxdesign/runner/cli.py:96, default 2.5.
+#   eta_max     -> pxdesign/runner/cli.py:89, default 2.5.
+#
+# CEILINGS ON THE CONTROLS THAT MULTIPLY GPU WORK
+#
+# None of these has a visible form field, but ``validate`` is handed the whole
+# posted form, so any signed-in user can set one on an ordinary submit, and no
+# quote or preflight path reads them: the wallet estimate scales on the design
+# or trajectory count alone. A control that multiplies GPU work therefore
+# raises the bill above the figure the customer consented to, bounded only by
+# the tool cap, and the overrun lands on Ranomics through the cap clamp. Each
+# ceiling below is set to keep that worst case small and names its multiplier
+# against the upstream default. Every one is a judgment, not a measurement:
+# no run has been made through this adapter at any of them.
+#   N_max_runs  upstream default 1, ceiling 2 -- 2x. Each extra round is
+#           another full inference + AF2 evaluation pass, and all of them
+#           share ONE subprocess whose timeout is 5400 s (``run_pxdesign``'s
+#           default in docker/pxdesign/run_pipeline.py), so an overrun also
+#           DROPS the rounds it had not finished from a paid run. That
+#           delivery risk, not the cost alone, is why this is the tightest
+#           ceiling here.
+#   N_step  upstream default 400, ceiling 800 -- 2x. Diffusion steps.
+_CONTROLS: dict[str, tuple] = {
+    "seed": ("int", 0, 2**31 - 1),
+    "N_max_runs": ("int", 1, 2),
+    "N_step": ("int", 50, 800),
+    "eta_min": ("float", 0.0, 10.0),
+    "eta_max": ("float", 0.0, 10.0),
+}
 
 
 def validate(
@@ -98,6 +144,16 @@ def validate(
     if num_designs < 1 or num_designs > 1000:
         return None, "Number of designs must be between 1 and 1000."
 
+    controls, cerr = parse_design_controls(form, _CONTROLS)
+    if cerr:
+        return None, cerr
+    if (
+        "eta_min" in controls
+        and "eta_max" in controls
+        and controls["eta_min"] > controls["eta_max"]
+    ):
+        return None, "eta_min must be <= eta_max."
+
     return (
         {
             "preset": preset,
@@ -108,6 +164,9 @@ def validate(
             "hotspot_residues": hotspot_residues,
             "binder_length": binder_length,
             "num_designs": num_designs,
+            # Flat, not nested: ``clone_from`` refills the form from
+            # ``job.inputs`` and can only restore a scalar.
+            **controls,
         },
         None,
     )
@@ -130,6 +189,9 @@ def build_payload(inputs: dict, presigned_url: str) -> dict:
             "preset": "preview",
             "binder_length": inputs["binder_length"],
             "post_filter": True,
+            # Absent unless the caller set one, so an ordinary submit builds
+            # the parameters dict it built before.
+            **{k: inputs[k] for k in _CONTROLS if inputs.get(k) is not None},
         },
     }
 
@@ -159,6 +221,7 @@ adapter = ToolAdapter(
     ),
     validate=validate,
     build_payload=build_payload,
+    design_controls=tuple(_CONTROLS),
     requires_pdb=True,
     form_template="tools/pxdesign_form.html",
     results_partial="tools/pxdesign_results.html",

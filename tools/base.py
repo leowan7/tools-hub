@@ -30,6 +30,7 @@ Adapter contract
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
@@ -165,6 +166,17 @@ class ToolAdapter:
     requires_pdb: bool = False
     form_template: str = ""
     results_partial: str = ""
+    # The optional design-control field names this tool accepts, in the order
+    # its own ``_CONTROLS`` declares them. The form template renders a hidden
+    # input per name so a CLONED run re-submits the controls it ran with --
+    # without it a cloned seeded run silently becomes a different run, which
+    # tests/test_clone_prefill_restore.py::
+    # test_every_tool_clone_resubmits_the_same_inputs refuses. That guard
+    # drives the round trip off the shared form in
+    # tests/test_clone_roundtrip.py, which carries ``seed`` and
+    # ``sampling_temp`` only, so it exercises those two and covers the rest by
+    # construction: the macro loops over this tuple.
+    design_controls: tuple[str, ...] = ()
 
     def preset_for(self, preset_slug: str) -> Optional[Preset]:
         for p in self.presets:
@@ -192,3 +204,99 @@ def get(slug: str) -> Optional[ToolAdapter]:
 def all_adapters() -> list[ToolAdapter]:
     """Return adapters in insertion order."""
     return list(_REGISTRY.values())
+
+
+# ---------------------------------------------------------------------------
+# Design controls (seed + diversity knobs)
+# ---------------------------------------------------------------------------
+# The four binder generators (bindcraft, boltzgen, pxdesign, rfd4) each leave
+# their sampler at one fixed setting because the adapter passes nothing, and
+# none of them took a seed. These helpers let a caller set both, per tool,
+# without any adapter growing its own int/float/range parser.
+#
+# The load-bearing property is ABSENCE: a field the caller did not send is
+# absent from the returned dict, so ``build_payload`` adds no key, so the
+# container appends no argument and builds the argv it built before. Each
+# adapter has a test asserting that byte-for-byte
+# (tests/test_design_controls.py).
+#
+# ``spec`` maps a form field name to ``(kind, lo, hi)``. ``kind`` is "int",
+# "float" or "str"; ``lo``/``hi`` bound the numeric kinds inclusively and are
+# ignored for "str". The key in the returned dict is the form field name, so
+# the form field, the stored input, the job_spec parameter and the tool's own
+# flag all carry one name and nothing has to translate between them.
+#
+# Each adapter spreads these FLAT into its ``inputs`` rather than nesting them,
+# because ``clone_from`` copies ``job.inputs`` straight into the form's
+# ``pre_fill`` (blueprints/tools.py::_normalize_clone_pre_fill) and a nested
+# dict could not be refilled from there.
+#
+# ``seed`` is bounded 0..2**31-1 in each adapter that takes one, which is the
+# convention this repo already had: ``tools/esmfold2_design/__init__.py``
+# (``SEED_MAX``, :54) has taken a ``seed`` form field on exactly that range
+# since before these four did, and its ``n_seeds`` sweeps ``[seed, seed +
+# n_seeds)`` -- the same consecutive expansion PXDesign's ``N_max_runs`` uses
+# in docker/pxdesign/run_pipeline.py::pxdesign_command.
+
+DesignControlSpec = Mapping[str, tuple]
+
+
+def parse_design_controls(
+    form: Mapping[str, Any], spec: DesignControlSpec
+) -> tuple[Optional[dict], Optional[str]]:
+    """Read the optional design controls in ``spec`` out of ``form``.
+
+    Returns ``({}, None)`` when the caller sent none of them — the ordinary
+    case, and the one that keeps every tool's behaviour unchanged.
+
+    An empty string counts as absent: an HTML form posts every field it
+    renders, so a blank numeric input must not become a value. ``None``
+    counts as absent for the same reason on the API path.
+    """
+    out: dict = {}
+    for field, (kind, lo, hi) in spec.items():
+        raw = form.get(field)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if not raw:
+                continue
+        if kind == "str":
+            out[field] = str(raw)
+            continue
+        if isinstance(raw, bool):
+            # ``isinstance(True, int)`` is True in Python and ``int(True)`` is
+            # 1, so a JSON body carrying ``"seed": true`` would otherwise
+            # become seed 1 and run. The same refusal
+            # ``coerce_binder_length`` makes in docker/pxdesign.
+            return None, f"{field} must be a number, not {raw!r}."
+        try:
+            value = int(raw) if kind == "int" else float(raw)
+        except (TypeError, ValueError):
+            unit = "a whole number" if kind == "int" else "a number"
+            return None, f"{field} must be {unit}."
+        if kind == "float" and not math.isfinite(value):
+            # Floats only: Python ints are arbitrary precision, and
+            # ``math.isfinite`` converts its argument to a float, so running
+            # this for an int kind raises OverflowError on a value of about
+            # 310 digits or more. ``_run_validate`` calls ``validate`` with no
+            # try/except (blueprints/tools.py:1907), so that surfaced as a 500
+            # where the range check below returns a 400. A huge int needs no
+            # guard: it compares cleanly against the bounds. Pinned by
+            # tests/test_design_controls.py::test_a_huge_integer_is_refused_cleanly.
+            #
+            # ``nan < lo`` and ``nan > hi`` are BOTH False, so without this a
+            # posted ``nan`` passes the range check below and is stored. It
+            # then reaches the GPU argv, and on bindcraft it json.dumps into
+            # the settings file as a bare ``NaN`` literal, which is not legal
+            # JSON and which Postgres refuses on the job_spec JSONB write --
+            # after the wallet hold has already been taken. ``inf`` is caught
+            # by the range check; ``nan`` is not comparable to anything.
+            # Pinned by
+            # tests/test_design_controls.py::test_non_finite_floats_are_refused.
+            return None, f"{field} must be between {lo} and {hi}."
+        if value < lo or value > hi:
+            return None, f"{field} must be between {lo} and {hi}."
+        out[field] = value
+    return out, None

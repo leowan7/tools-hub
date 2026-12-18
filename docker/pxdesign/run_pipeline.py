@@ -1332,18 +1332,47 @@ def validate_input(spec_path: str) -> None:
         logger.info("Input validation passed (python -m fallback)")
 
 
-def run_pxdesign(
+def pxdesign_command(
     spec_path: str,
     output_dir: str,
     num_designs: int,
     preset: str = "preview",
-    timeout: int = 5400,
     tier: str = "",
-) -> None:
-    """Run the PXDesign pipeline.
+    controls: dict | None = None,
+) -> list[str]:
+    """The full ``pxdesign pipeline`` argv for one run.
 
-    Tries the pxdesign CLI first; falls back to python -m pxdesign.
+    Separate from ``run_pxdesign`` so a test can assert on the argv without
+    running anything; with ``controls`` empty this returns exactly the argv
+    the pipeline sent before the controls existed
+    (tests/test_design_controls.py::test_pxdesign_argv_is_unchanged_without_controls).
+
+    ``controls`` carries the optional design controls out of
+    ``job_spec["parameters"]`` (see ``_design_controls``). Every flag below is
+    a real option of upstream's ``pipeline`` command at the pinned commit
+    (Dockerfile.modal:53, PXDESIGN_SHA f7884413): ``--N_step``
+    (pxdesign/runner/cli.py:110), ``--eta_min`` (:96), ``--eta_max`` (:89) and
+    ``--N_max_runs`` (:251) are click options. ``--seed`` is NOT: it reaches
+    upstream's ``seeds`` config (pxdesign/configs/configs_infer.py) through
+    click's ``ignore_unknown_options`` (cli.py:234-235) and then argparse's
+    prefix matching, and ``seeds`` is the only key beginning with "seed" in
+    PXDesign's three config modules at this commit. That path is not new or
+    untried: this repo has sent ``--seed 42`` on the two inline tiers for as
+    long as the branch below it has existed.
+
+    SEEDS AND ROUNDS ARE VALIDATED TOGETHER HERE, before the GPU is billed:
+    pxdesign/runner/pipeline.py:389 asserts ``len(seeds) == N_max_runs``, and
+    that assertion fires inside the container after the image has loaded. So
+    one caller-supplied seed with ``N_max_runs > 1`` is EXPANDED to that many
+    consecutive seeds rather than passed through, mirroring upstream's own
+    derivation at pipeline.py:387. The list is spelled comma-separated
+    because that is how a ``ListValue`` is parsed
+    (Protenix protenix/config/config.py:183-187, pinned at Dockerfile.modal:59).
+    No GPU run has yet consumed a multi-seed value; a malformed one would be
+    refused by ``parse_args`` at the top of upstream's ``main``, before any
+    model load.
     """
+    controls = controls or {}
     cmd = [
         "pxdesign", "pipeline",
         "--preset", preset,
@@ -1352,12 +1381,85 @@ def run_pxdesign(
         "--N_sample", str(num_designs),
         "--dtype", "bf16",
     ]
-    # Deterministic seed for smoke + mini_pilot so validation runs are
-    # reproducible. Pilot tier draws a fresh seed every run for diversity
-    # across caller submissions. If upstream PXDesign rejects --seed,
-    # remove this branch — the pipeline ran for months without it.
-    if tier in ("smoke", "mini_pilot"):
-        cmd.extend(["--seed", "42"])
+    for flag in ("N_step", "eta_min", "eta_max"):
+        if flag in controls:
+            cmd.extend([f"--{flag}", str(controls[flag])])
+
+    n_max_runs = int(controls.get("N_max_runs") or 1)
+    if n_max_runs > 1:
+        cmd.extend(["--N_max_runs", str(n_max_runs)])
+
+    # The seed this run is built on: the caller's on any tier, else 42 on the
+    # two inline tiers, else none. Resolved BEFORE the expansion below,
+    # because the seed count and ``--N_max_runs`` have to agree. Resolving it
+    # after meant a smoke or mini_pilot job_spec carrying ``N_max_runs: 2``
+    # and no seed built ``--N_max_runs 2 --seed 42``, one seed for two rounds,
+    # which trips the assertion named above inside the container -- after the
+    # image has loaded and the GPU has been billed. Pinned by
+    # tests/test_design_controls.py::test_pxdesign_inline_tier_expands_the_default_seed.
+    seed = controls.get("seed")
+    if seed is None and tier in ("smoke", "mini_pilot"):
+        # Unchanged for a single-round run: smoke and mini_pilot stay
+        # reproducible when the caller names no seed. A caller-supplied seed
+        # takes precedence on every tier, including these two.
+        seed = 42
+    if seed is not None:
+        # Round one IS the base, so the seed the job record names is the seed
+        # that ran. Only the later rounds are reduced. Upstream's derivation
+        # at pipeline.py:387 reduces a ``time.time_ns()`` base, where the
+        # modulus is what brings a 19-digit number into range; applied to a
+        # base that is already in range it is an identity for every value but
+        # one, and that one is the top of this adapter's advertised seed range
+        # -- ``(2**31 - 1) % (2**31 - 1)`` is 0, so the highest seed a caller
+        # can legally ask for would silently have run as seed 0.
+        # Pinned by
+        # tests/test_design_controls.py::test_pxdesign_highest_seed_is_not_reduced.
+        seeds = [int(seed)] + [
+            (int(seed) + i) % (2**31 - 1) for i in range(1, n_max_runs)
+        ]
+        cmd.extend(["--seed", ",".join(str(s) for s in seeds)])
+        # The base seed, because the output directory does not carry it:
+        # upstream names each round's directory ``seed_<N>`` after
+        # ``derive_seed(base, rank)``, a 6-digit blake2b digest of the base
+        # (pxdesign/utils/infer.py:531-535), so the archive records the
+        # derived value and this log line is the only record of the one the
+        # caller asked for.
+        logger.info("PXDesign seeds (base %s): %s", seed, seeds)
+    return cmd
+
+
+def _design_controls(job_spec: dict) -> dict:
+    """The optional design controls the caller set, out of ``parameters``.
+
+    Only the keys ``tools/pxdesign/__init__.py::_CONTROLS`` emits are read, so
+    an unrelated parameter can never become a command-line flag. An ordinary
+    submit sets none of them and this returns ``{}``.
+    """
+    params = job_spec.get("parameters") or {}
+    return {
+        key: params[key]
+        for key in ("seed", "N_max_runs", "N_step", "eta_min", "eta_max")
+        if params.get(key) is not None
+    }
+
+
+def run_pxdesign(
+    spec_path: str,
+    output_dir: str,
+    num_designs: int,
+    preset: str = "preview",
+    timeout: int = 5400,
+    tier: str = "",
+    controls: dict | None = None,
+) -> None:
+    """Run the PXDesign pipeline.
+
+    Tries the pxdesign CLI first; falls back to python -m pxdesign.
+    """
+    cmd = pxdesign_command(
+        spec_path, output_dir, num_designs,
+        preset=preset, tier=tier, controls=controls,
+    )
     try:
         run_command(cmd, timeout=timeout, cwd=PXDESIGN_DIR)
     except FileNotFoundError:
@@ -1837,6 +1939,7 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
             run_pxdesign(
                 spec_path, output_dir, num_designs,
                 preset=preset, timeout=timeout_s, tier=tier,
+                controls=_design_controls(job_spec),
             )
         except Exception as exc:
             # Log output tree to aid triage
@@ -2123,6 +2226,7 @@ def run_webhook_tier(job_payload: dict) -> None:
             run_pxdesign(
                 spec_path, output_dir, num_designs,
                 preset="preview", timeout=5400,
+                controls=_design_controls(job_spec),
             )
         except RuntimeError as exc:
             logger.error("PXDesign failed: %s", exc)
