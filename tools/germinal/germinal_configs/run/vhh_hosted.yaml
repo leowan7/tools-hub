@@ -1,0 +1,63 @@
+# @package _global_
+#
+# Run config for the hosted VHH preset. `_global_`, not `run`, because
+# upstream's run configs land their keys at the TOP level -- which is why CLI
+# overrides are `weights_beta=0.3` and not `run.weights_beta=0.3`.
+#
+# Derived from upstream's configs/run/vhh.yaml. Every key here carries its
+# reason and everything unlisted is inherited unchanged, so this file stays
+# diffable against upstream rather than becoming a 137-line fork. Three of the
+# keys below -- multi_relax, save_design_trajectory_plots and
+# save_design_animations -- hold upstream's own value and are PINNED rather
+# than changed: a config edit must not be able to reach a path this fork does
+# not implement, and the plots are the only artefact that explains a failed
+# trajectory. The rest differ from upstream.
+
+# ---- Licence-forced, not tuning ----
+
+# chai: Apache-2.0 for code AND weights at the pinned 0.6.1 tag. Upstream
+# defaults to protenix (also Apache-2.0 for v1) but protenix needs a second
+# conda env and manually downloaded checkpoints; chai needs only the pip
+# package, touches no MSA code, and so never reaches the free public ColabFold
+# API -- a fair-use exposure for a paid service. NEVER "af3": its weights are
+# non-commercial.
+structure_model: "chai"
+
+# No antibody language model. IgLM is JHU academic-only; AbLang's CODE is
+# BSD-3-Clause but the ablang1-heavy WEIGHTS a VHH run pulls carry no stated
+# terms at all (section 3 of the scope document, open item 1). An ablm_model
+# that matches neither branch simply skips the steering and stamps
+# lm_ll = -100, which no filter in germinal_configs/ reads.
+#
+# THIS IS A REAL CAPABILITY LOSS, not a neutral default: upstream's ablm_scale
+# values were tuned with the steering ON, and humanness steering is one of the
+# preprint's contributions. Revisit if OPIG states terms for those weights.
+ablm_model: "none"
+
+# Both branches of multi_relax call PyRosetta, and this fork's shim raises
+# rather than approximating an ensemble. Pinned false so a config edit cannot
+# reach an unimplemented path.
+multi_relax: false
+
+# ---- Hosted-service hygiene ----
+
+# Deterministic seeds, so a killed container that is retried does not redesign
+# what it already delivered: check_existing_seed scans filenames for the seed
+# and skips. Upstream defaults this false (seed from time_ns), which makes a
+# resume impossible.
+#
+# CAVEAT recorded rather than hidden: a skip still CONSUMES a loop iteration
+# against max_trajectories, so a late restart can exhaust the budget on skips
+# alone, and the substring match is loose (seed 1234 matches a file containing
+# 12345). The wrapper does not retry a container, so neither bites today.
+pregenerate_seeds: true
+
+# The hub bounds the run; these are set per job by run_pipeline.py from the
+# adapter's validated inputs and are listed here only so the file is complete.
+# max_trajectories: set per job (1-40)
+# max_passing_designs: set per job
+
+# Write trajectory plots: they are cheap, and they are the only artefact that
+# shows a customer WHY a trajectory failed rather than just that it did.
+save_design_trajectory_plots: true
+save_design_animations: false

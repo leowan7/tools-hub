@@ -183,6 +183,17 @@ CONTRACT_VERSION = "2.0.0"
 # docs/VALIDATION-LOG.md real observations + docs/PRODUCT-PLAN.md pricing.
 
 PRESET_CAPS: Dict[tuple[str, str], int] = {
+    # Germinal epitope-targeted antibody design: slug "germinal" ->
+    # ``ranomics-germinal-prod``. ONE preset, ``vhh``
+    # (tools/germinal/__init__.py::validate refuses anything else), so there is no
+    # second row to add until scFv lands.
+    #
+    # 21600 s = 6 h, and it MUST equal _MAX_SESSION_S in
+    # tools/germinal/modal_app.py: that is the Modal function timeout, so a cap
+    # above it would promise runtime the platform kills first. Derived from the
+    # 40-trajectory cap at ~480 s a trajectory, not measured -- no Germinal run
+    # has executed on this account as of 2026-12-16.
+    ("germinal", "vhh"):           21600,
     # Atomic primitives.
     # D1 MPNN: slug "mpnn" matches the tools-hub adapter; the Modal app
     # is named ``ranomics-mpnn-prod`` per the ``ranomics-<slug>-prod``

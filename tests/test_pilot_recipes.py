@@ -846,9 +846,13 @@ class TestHotspotDeflection:
         client = flask_app.test_client()
         pilots = _pilots(slugs)
         carded = {s for s in slugs if pilots[s] and self._carded(client, s)}
+        # germinal joins the required arm: its preflight rule sets
+        # hotspots_required=True and its validate() refuses an empty list, so
+        # it qualifies on the "preflight requires hotspots" half of the set
+        # rather than on any wording in its about panel.
         assert carded == {
-            "bindcraft", "boltzgen", "iggm", "pxdesign", "rfantibody",
-            "rfd4", "rfdiffusion",
+            "bindcraft", "boltzgen", "germinal", "iggm", "pxdesign",
+            "rfantibody", "rfd4", "rfdiffusion",
         }, sorted(carded)
         for slug in slugs:
             expected = bool(pilots[slug]) and (

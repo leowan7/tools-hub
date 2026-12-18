@@ -727,6 +727,74 @@ TOOL_SPECS: Mapping[str, ToolSpec] = {
         # ``worst_case_scales_with_param`` stays False.
         worst_case_gpu_seconds=2700.0,
     ),
+    "germinal": ToolSpec(
+        slug="germinal",
+        # The GPU its container requests. Must equal the ``_GPU`` literal in
+        # tools/germinal/modal_app.py;
+        # test_wallet_gpu_class_matches_container in
+        # tests/test_gpu_class_drift.py pins this field to that one, and that
+        # file fails closed for a container directory with no spec -- which is
+        # why this entry lands with the container, not after it.
+        gpu_class="A100-80GB",
+        # 2940 s = the 10-trajectory baseline, and NOT a measurement. It is
+        # shared/pdb_preflight_rules.py::_GERMINAL's envelope evaluated at its
+        # own anchor: runtime_base_min 45.0 + runtime_fixed_min 4.0, i.e.
+        # (45 + 4) x 60 = 2940 s for runtime_baseline_designs 10. The 45 min
+        # is upstream's 2-8 min per-trajectory range (quoted at
+        # docs/scoping/GERMINAL-SCOPE-2026-12-16.md:73, for a 130
+        # residue target on an H100 80GB) taken at its midpoint and moved to
+        # the 120 aa anchor; the 4 min is the cold start plus trajectory 1's
+        # JAX compile, which the cached ``germinal_design._af_model`` makes a
+        # once-per-run cost rather than a per-trajectory one.
+        #
+        # EVERY NUMBER HERE IS UPSTREAM'S OR OURS BY JUDGMENT. No Germinal run
+        # has executed on this infrastructure, so nothing below is measured.
+        # Rung 3 of the ladder in
+        # docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 5.3 is what
+        # replaces the midpoint with a figure; until it runs, the quote is an
+        # estimate carrying upstream's own spread of 4x between the fast and
+        # slow ends of its range (2-8 min per trajectory).
+        expected_gpu_seconds=2940.0,
+        designs_per_run_baseline=10,
+        # TRAJECTORIES, under the key six other adapters already stamp.
+        # tools/germinal/__init__.py::build_payload writes ``num_designs`` =
+        # max_trajectories. Trajectories are the right thing to scale on
+        # because they are the only BOUNDED quantity: upstream's loop stops on
+        # whichever of max_trajectories / max_passing_designs comes first, and
+        # accepted designs are an outcome, not an input. A run that accepts
+        # zero designs is a legitimate result of this method
+        # (upstream quotes roughly one passing design per GPU hour), so
+        # billing accepted designs would mean billing nothing for real GPU
+        # work. Section 7 of the scoping document records that reasoning;
+        # question 4 of its section 9 is Leo confirming it.
+        #
+        # ``_effective_scaling_value`` falls back to
+        # ``designs_per_run_baseline`` when the key is ABSENT, without
+        # raising, so if the adapter stopped stamping it every run of every
+        # size would silently price as ten trajectories.
+        scaling_param="num_designs",
+        # $8.00: the point estimate above is 2940 x 0.001028 x 1.70 = $5.14 to
+        # the customer at the A100-80GB rate in shared/wallet.py, and the 1.5x
+        # cushion ``cushioned_hold_usd`` applies is $7.71. $8.00 sits just
+        # above that, so a default-size run holds its own cushioned estimate
+        # rather than clamping early.
+        base_hard_cap_usd=Decimal("8.00"),
+        # $50.00 bounds a PRICING BUG, not a run. One container is physically
+        # capped at _MAX_SESSION_S = 21600 s, which is
+        # 21600 x 0.001028 x 1.70 = $37.75 of marked-up compute, so $50 sits
+        # above physical and can never clip a legitimate charge.
+        absolute_cap_usd=Decimal("50.00"),
+        # Deliberately UNSET, unlike rfd4 and opendde. Those price a fixed
+        # container budget, so flooring their hold at a full session is
+        # correct. Germinal scales on trajectories, and a 4-trajectory pilot
+        # must not hold the $37.75 a 40-trajectory run could reach -- that
+        # would make the cheapest rung of the ladder the most expensive thing
+        # to start, which is the opposite of what the ladder is for. The cost
+        # of leaving it unset is that a job which hangs to the 6 h ceiling can
+        # bill above its hold; the container's own timeout plus the
+        # heartbeat reaper is what bounds that, not this field.
+        worst_case_gpu_seconds=None,
+    ),
 }
 
 

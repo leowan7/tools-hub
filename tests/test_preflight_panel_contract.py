@@ -691,6 +691,13 @@ _PANEL_HOTSPOT_FORMS = {
     # name. Its preset slug is "binder_design", not "pilot".
     "rfd4":        {"preset": "binder_design", "binder_length_min": "55",
                     "binder_length_max": "65", "num_designs": "2"},
+    # germinal refuses a second target chain the same way rfd4 does, one layer
+    # before hotspots are parsed (tools/germinal/__init__.py::validate), so it
+    # is the second row whose adapter can refuse the two-chain target the
+    # multi-chain tests below hand it. Binder length is NOT a field: the VHH
+    # preset pins it to the template's 131 residues, because the CDR and
+    # framework lengths must sum to exactly that.
+    "germinal":    {"preset": "vhh", "num_designs": "2"},
 }
 
 
@@ -966,23 +973,36 @@ def test_what_each_adapter_does_with_a_chain_prefixed_hotspot(slug):
     form.update({"target_chain": "A B", "hotspot_residues": "A5,B7"})
     inputs, err = mod.validate(form, {})
 
-    if slug == "rfd4":
-        # REFUSES THE TARGET, NOT THE PREFIX, and the difference is why this
-        # cannot join the reject branch below: rfd4 is single-chain by
-        # construction (tools/rfd4/__init__.py::validate, mirroring
-        # tools/rfd4/run_pipeline.py::resolve_target_chain), so a two-chain
-        # form never gets as far as the hotspot field. Asserted on the
-        # refusal's own wording so that a future multi-chain rfd4 lands here
-        # rather than passing by falling into a wider branch.
+    # THESE REFUSE THE TARGET, NOT THE PREFIX, and the difference is why they
+    # cannot join the reject branch below: both are single-chain by
+    # construction, so a two-chain form never gets as far as the hotspot
+    # field. rfd4: tools/rfd4/__init__.py::validate, mirroring
+    # tools/rfd4/run_pipeline.py::resolve_target_chain. germinal:
+    # tools/germinal/__init__.py::validate, because upstream's multi-chain
+    # path scores the wrong interface in silence rather than failing (the
+    # three hardcodings are listed at tests/test_pdb_preflight.py's
+    # _SINGLE_CHAIN_TOOLS). Asserted on the refusal's own wording so that
+    # either tool going multi-chain lands here rather than passing by falling
+    # into a wider branch.
+    #
+    # They differ in what they emit once the target is single-chain, so each
+    # pins its own: rfd4 KEEPS the prefix because its container prepends
+    # nothing, germinal STRIPS it to bare ints. That split is the whole reason
+    # this test reads the emission rather than just the error.
+    SINGLE_CHAIN_PREFIX_STRIPPERS = {"germinal": [5]}
+    SINGLE_CHAIN_PREFIX_KEEPERS = {"rfd4": ["A5"]}
+    if slug in SINGLE_CHAIN_PREFIX_KEEPERS or slug in SINGLE_CHAIN_PREFIX_STRIPPERS:
         assert err is not None and "one target chain" in err, (
-            f"rfd4 accepted a two-chain target: err={err!r}"
+            f"{slug} accepted a two-chain target: err={err!r}"
         )
         form.update({"target_chain": "A", "hotspot_residues": "A5"})
         inputs, err = mod.validate(form, {})
-        assert err is None, f"rfd4 rejected its own single chain: {err}"
-        assert inputs.get("hotspot_residues") == ["A5"], (
-            f"rfd4 emitted {inputs.get('hotspot_residues')!r} for a prefixed "
-            f"single-chain field"
+        assert err is None, f"{slug} rejected its own single chain: {err}"
+        expected = {**SINGLE_CHAIN_PREFIX_KEEPERS,
+                    **SINGLE_CHAIN_PREFIX_STRIPPERS}[slug]
+        assert inputs.get("hotspot_residues") == expected, (
+            f"{slug} emitted {inputs.get('hotspot_residues')!r} for a "
+            f"prefixed single-chain field, expected {expected!r}"
         )
         return
 

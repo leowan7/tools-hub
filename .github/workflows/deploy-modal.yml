@@ -13,6 +13,7 @@ name: Deploy Modal apps
 #   - proteina         (tools/proteina/modal_app.py)
 #   - opendde          (tools/opendde/modal_app.py)
 #   - rfd4             (tools/rfd4/modal_app.py)
+#   - germinal         (tools/germinal/modal_app.py)
 #
 # Prerequisites:
 #   - Repository secrets MODAL_TOKEN_ID and MODAL_TOKEN_SECRET are set.
@@ -28,6 +29,18 @@ name: Deploy Modal apps
 #     seeds it, and it is idempotent, but it does not need running again.
 #     Nothing in this repo enforces or can check any of that -- no test here
 #     reaches the Modal account.
+#   - germinal only: this job needs NO Volume (everything it loads is baked
+#     into the image), but its build is the longest in the matrix -- it
+#     installs torch, jax and chai and downloads the AlphaFold-2 parameter set,
+#     which upstream documents at ~5.3 GB.
+#     tools/germinal/modal_app.py's module docstring carries the provenance
+#     and says plainly that the tar this image pulls has not been measured. A cached deploy is still seconds; a real rebuild is not.
+#     It is also a LICENCE FORK of upstream germinal: the image patches out
+#     PyRosetta and IgLM and asserts at build time that neither is importable,
+#     so a build failure in that layer is a licence failure and must not be
+#     worked around by relaxing the assertion. See
+#     tools/germinal/Dockerfile.modal and section 3 of
+#     docs/scoping/GERMINAL-SCOPE-2026-12-16.md.
 #
 #     Standing risk, NOT a merge prerequisite: nothing stops the Volume being
 #     deleted -- the scope doc line above says to delete it if RFD4 is dropped
@@ -153,6 +166,17 @@ on:
       - 'static/example/BPTI.fasta'      # af2
       - 'static/example/ubiquitin.fasta' # colabfold, esmfold
       - 'static/example/1HEW.pdb'        # mpnn
+      #
+      # The ONE local file any modal_app.py mounts from outside tools/: germinal
+      # mounts shared/pipeline_normalize.py beside its run_pipeline.py, because
+      # the wrapper crops, cleans and RENUMBERS the customer's target with the
+      # same function shared/pdb_preflight.py previews to them before they pay.
+      # Two copies of that function would be two answers to "which residue is
+      # your 241", so the live file is mounted -- and a mounted file that fires
+      # no trigger is the silent staleness the static/ entries above exist to
+      # prevent. Editing it redeploys all eleven apps; the other ten rebuild
+      # identically, which is the matrix's shape, not a cost this entry adds.
+      - 'shared/pipeline_normalize.py'
       - '.github/workflows/deploy-modal.yml'
   workflow_dispatch:
 
@@ -181,6 +205,7 @@ jobs:
           - proteina
           - opendde
           - rfd4
+          - germinal
 
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}

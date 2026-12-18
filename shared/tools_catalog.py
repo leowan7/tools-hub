@@ -100,6 +100,7 @@ _TOOL_CATEGORIES: dict[str, str] = {
     "iggm": "Make new binders for my target",
     "proteina": "Make new binders for my target",
     "rfd4": "Make new binders for my target",
+    "germinal": "Make new binders for my target",
     "mpnn": "Choose sequences for a structure I already have",
     "af2": "Predict or check a 3D structure",
     "colabfold": "Predict or check a 3D structure",

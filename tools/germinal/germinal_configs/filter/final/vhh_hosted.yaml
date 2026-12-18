@@ -1,0 +1,74 @@
+# @package filter.final
+#
+# Germinal's final filter set, as this fork can actually evaluate it.
+#
+# EVERY DELETION BELOW IS A METRIC THIS IMAGE CANNOT MEASURE. Leaving one in
+# would not be conservative -- germinal's evaluate_filters fails a None metric
+# CLOSED and reports a missing one as False, so an un-evaluable filter rejects
+# every design silently. An inert filter is worse still: it passes every design
+# while reading as an enforced threshold.
+#
+# Kept from upstream's final/vhh.yaml (thresholds UNCHANGED from upstream,
+# which means they are AF3-calibrated and this fork cofolds with chai --
+# upstream says so itself, and section 3A of
+# docs/scoping/GERMINAL-SCOPE-2026-12-16.md records that they are re-checked on
+# rung 3 before anything is sold on them):
+clashes:
+  value: 1
+  operator: '<'
+sc_rmsd:
+  value: 6.0
+  operator: '<'
+binder_near_hotspot:
+  value: true
+  operator: '=='
+cdr3_hotspot_contacts:
+  value: 0
+  operator: '>'
+percent_interface_cdr:
+  value: 0.5
+  operator: '>='
+interface_shape_comp:
+  value: 0.6
+  operator: '>='
+surface_hydrophobicity:
+  value: 0.4
+  operator: '<='
+interface_hydrophobicity:
+  value: 45
+  operator: '>='
+external_plddt:
+  value: 0.87
+  operator: '>'
+external_iptm:
+  value: 0.74
+  operator: '>'
+external_ptm:
+  value: 0.84
+  operator: '>'
+external_pae:
+  value: 7.5
+  operator: '<'
+
+# DELETED, with the reason for each:
+#
+#   interface_hbonds: >= 3
+#     The replacement returns a HARDCODED 5 for this
+#     (pr_alternative_utils.py:577, whose own comment reads "passes >= 3 (active
+#     filter)"). The gate would pass every design for ever. Deleted rather than
+#     retuned: there is no number to tune, because nothing is measured. An
+#     H-bond count needs hydrogens a predicted structure does not carry.
+#
+#   pdockq2: > 0.23
+#     Never computed on the chai backend. run_structure_prediction initialises
+#     ipsae = None and chai's branch never sets it, so pDockQ2 stays None and
+#     fails closed -- which is why upstream's own shipped multi-chain example
+#     can never accept a design. The ipsae CLI is reachable only from the af3
+#     and protenix paths. See section 2 of the scope document.
+#
+# NOT ADDED, though the metrics exist: binder_score, interface_packstat,
+# interface_dG, interface_dG_SASA_ratio, interface_hbond_percentage and
+# interface_delta_unsat_hbonds(_percentage) are all constants in the
+# replacement (SYNTHETIC_INTERFACE_KEYS in germinal_pyrosetta_shim.py). Upstream
+# does not gate on them either; they are listed here so nobody "completes the
+# set" later by reading build_filter_metrics and assuming they are measured.
