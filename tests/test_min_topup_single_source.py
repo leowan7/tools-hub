@@ -16,6 +16,7 @@ still promises a signup credit, which new accounts stopped receiving on
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import subprocess
 from pathlib import Path
@@ -154,13 +155,16 @@ def _python_sources():
             yield path
 
 
+@functools.lru_cache(maxsize=1)
 def _parsed_sources():
+    parsed = []
     for path in _python_sources():
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (SyntaxError, UnicodeDecodeError):  # pragma: no cover
             continue
-        yield path.relative_to(REPO_ROOT).as_posix(), tree
+        parsed.append((path.relative_to(REPO_ROOT).as_posix(), tree))
+    return tuple(parsed)
 
 
 def _fold(node):

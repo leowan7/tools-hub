@@ -20,12 +20,13 @@ pinned to real upstream output rather than a hand-written CIF.
 from __future__ import annotations
 
 import csv
+import functools
 import io
 import json
 import math
 import re
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -61,14 +62,15 @@ def rfd4_registered():
     return adapter
 
 
-def _probe_cifs() -> dict[str, str]:
+@functools.lru_cache(maxsize=1)
+def _probe_cifs() -> MappingProxyType[str, str]:
     """Every design CIF the committed rung-4 run wrote, keyed by file stem."""
     files = json.loads(PROBE.read_text())["files"]
-    return {
+    return MappingProxyType({
         Path(path).stem: text
         for path, text in files.items()
         if path.endswith("_generated.cif")
-    }
+    })
 
 
 def _example() -> dict:
