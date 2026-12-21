@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-paper_citation: str = "Boyd & Guns, Escalante Bio (Zenodo 10.5281/zenodo.23193038)"
+paper_citation: str = "Boyd & Guns, Escalante Bio, 2026 (Zenodo 10.5281/zenodo.23193038)"
 paper_url: str = "https://doi.org/10.5281/zenodo.23193038"
 github_url: str = "https://github.com/escalante-bio/mosaic"
 comparison_one_liner: str = (

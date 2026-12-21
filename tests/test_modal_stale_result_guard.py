@@ -188,6 +188,7 @@ _EXPECTED_TOOLS = frozenset(
         "esmfold2_design",
         "germinal",
         "iggm",
+        "mosaic",
         "mpnn",
         "opendde",
         "proteina",

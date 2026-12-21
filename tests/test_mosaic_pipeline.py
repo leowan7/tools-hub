@@ -312,8 +312,7 @@ class TestRawArchiveContract:
             f.write_text("payload", encoding="utf-8")
 
         archive_path = tmp_path / "raw_archive.tgz"
-        ok = mp._ship_raw(work_dir, dest=str(archive_path))
-        assert ok is True
+        assert mp._ship_raw(work_dir, dest=str(archive_path)) is None
         assert archive_path.is_file()
 
         with tarfile.open(archive_path, "r:gz") as tf:
@@ -327,7 +326,7 @@ class TestRawArchiveContract:
         work_dir.mkdir()
         (work_dir / "config_used.json").write_text("{}", encoding="utf-8")
         inside_dest = work_dir / "raw_archive.tgz"
-        assert mp._ship_raw(work_dir, dest=str(inside_dest)) is False
+        assert mp._ship_raw(work_dir, dest=str(inside_dest)) is None
         assert not inside_dest.exists()
 
     def test_stash_raw_sanitizes_job_id_and_returns_volume_keys(self, tmp_path, monkeypatch):

@@ -163,13 +163,13 @@ def _fail(
     sys.exit(1)
 
 
-def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
+def _ship_raw(work_dir: Path, dest: str | None = None) -> None:
     """Tar the COMPLETE work tree to ``dest`` before the work dir is destroyed.
 
-    Unconditional, best-effort, never raises. Refuses to write inside
-    ``work_dir`` (which would be self-referential) and removes any partial
-    archive on failure so ``modal_app.py`` never parks a truncated tarball.
-    Returns True if the archive was created successfully, False otherwise.
+    Unconditional, best-effort, never raises, always returns ``None``. Refuses
+    to write inside ``work_dir`` (which would be self-referential) and removes
+    any partial archive on failure so ``modal_app.py`` never parks a truncated
+    tarball.
     """
     dst: str | None = None
     try:
@@ -178,7 +178,7 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
         src = os.path.abspath(str(work_dir))
         if not os.path.isdir(src):
             logger.warning("[raw] no work dir to archive: %s", src)
-            return False
+            return
         dst = os.path.abspath(dest)
         if dst == src or dst.startswith(src + os.sep):
             logger.warning(
@@ -186,7 +186,7 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
                 dst,
                 src,
             )
-            return False
+            return
         with tarfile.open(dst, "w:gz") as tf:
             tf.add(src, arcname=os.path.basename(src.rstrip(os.sep)) or "work")
         logger.info(
@@ -195,7 +195,6 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
             dst,
             os.path.getsize(dst) / 1e6,
         )
-        return True
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[raw] capture failed (non-fatal): %s: %s", type(exc).__name__, exc
@@ -205,7 +204,6 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
                 os.remove(dst)
         except OSError:
             pass
-        return False
 
 
 # ===========================================================================
@@ -1628,7 +1626,7 @@ def main() -> None:
         logger.info("Mosaic run COMPLETED: %d designs in %d s", len(results), runtime_s)
     finally:
         # Mandatory complete raw data capture — always archives the entire work_dir.
-        _ship_raw(work_dir, RAW_ARCHIVE_PATH)
+        _ship_raw(work_dir)
 
 
 if __name__ == "__main__":

@@ -39,7 +39,10 @@ def test_every_image_is_discovered():
     # on an image, not on a deploy, so rfd4 is in scope from the moment the
     # Dockerfile exists -- and so is germinal, the eleventh, added 2026-12-16
     # (docs/scoping/GERMINAL-SCOPE-2026-12-16.md).
-    assert len(_IMAGE_FILES) == 11, [str(p) for p in _IMAGE_FILES]
+    # Twelve: the ten tools/*/Dockerfile.modal files (including rfd4, germinal,
+    # and mosaic) plus esmfold2_design's modal_app.py (no Dockerfile — it builds
+    # via modal.Image.micromamba).
+    assert len(_IMAGE_FILES) == 12, [str(p) for p in _IMAGE_FILES]
 
 
 @pytest.mark.parametrize("path", _IMAGE_FILES, ids=lambda p: p.parent.name)

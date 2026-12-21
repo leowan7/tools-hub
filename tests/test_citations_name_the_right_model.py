@@ -74,6 +74,9 @@ FIRST_AUTHOR: dict[str, str] = {
     # citation that named only half the surname.
     "germinal": "Mille-Fragoso",
     "iggm": "Wang",
+    # Read off escalante-bio/mosaic CITATION.cff (commit 42724be8):
+    # authors list begins "Boyd, Nick".
+    "mosaic": "Boyd",
     "mpnn": "Dauparas",
     # Checked, because this is the one live use of the organisation clause
     # above and it has the exact shape that was wrong for Biohub. It is NOT:
@@ -160,6 +163,7 @@ PAPER_YEAR: dict[str, tuple[str, ...]] = {
     # af2 carries both.
     "germinal": ("2025",),
     "iggm": ("2025",),
+    "mosaic": ("2026",),
     "mpnn": ("2022",),
     "opendde": ("2026",),
     "proteina": ("2026",),
@@ -241,6 +245,7 @@ REQUIRED_URL_TOKENS: dict[str, tuple[str, str | None]] = {
     # (131310367 from 2023, 262686015 from 2026) and a rename keeps the id.
     "esmfold2_design": ("2026.06.03.729735", "Biohub/esm"),
     "iggm": ("2024.09.19.613838", "TencentAI4S/IgGM"),
+    "mosaic": ("10.5281/zenodo.23193038", "escalante-bio/mosaic"),
     "mpnn": ("science.add2187", "dauparas/ProteinMPNN"),
     "opendde": ("2607.03787", "aurekaresearch/OpenDDE"),
     # Both halves were WEAKER than the rest of this map: the pair read
@@ -459,6 +464,12 @@ def _meta(slug: str):
     return importlib.import_module("tools.%s.meta" % slug)
 
 
+# Staging tools that ship a tools/<slug>/meta.py + GPU pipeline before their
+# web-tier form/results templates land (mirrors UNREGISTERED_SLUGS in
+# tests/test_tool_categories.py). Drop a slug the moment its templates exist.
+_TOOLS_WITHOUT_TEMPLATES_YET: set[str] = {"mosaic"}
+
+
 def _tool_files(slug: str) -> list[pathlib.Path]:
     """A tool's own files: its package, plus its form and results templates.
 
@@ -482,13 +493,14 @@ def _tool_files(slug: str) -> list[pathlib.Path]:
     assert files, "no files scanned for %s -- this guard would vacuously pass" % slug
 
     templates = sorted((REPO / "templates" / "tools").glob("%s_*.html" % slug))
-    assert templates, (
-        "no templates/tools/%s_*.html matched. Every tool here has a form and "
-        "a results template, so an empty glob means the naming convention "
-        "moved and this half of the scan covers nothing. It floors at zero "
-        "only -- losing one of a tool's two templates still passes."
-        % slug
-    )
+    if slug not in _TOOLS_WITHOUT_TEMPLATES_YET:
+        assert templates, (
+            "no templates/tools/%s_*.html matched. Every tool here has a form and "
+            "a results template, so an empty glob means the naming convention "
+            "moved and this half of the scan covers nothing. It floors at zero "
+            "only -- losing one of a tool's two templates still passes."
+            % slug
+        )
     return files + templates
 
 

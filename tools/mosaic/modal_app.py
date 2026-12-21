@@ -289,13 +289,16 @@ def run_tool(payload: Any) -> dict:
         flush=True,
     )
 
-    for stale in ("/tmp/smoke_results.json", _RAW_ARCHIVE):
-        try:
-            os.remove(stale)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"[run_tool] could not remove stale {stale}: {exc}", flush=True)
+    try:
+        os.remove("/tmp/smoke_results.json")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[run_tool] could not remove stale smoke_results.json: {exc}", flush=True)
+    try:
+        os.remove(_RAW_ARCHIVE)
+    except OSError:
+        pass
 
     raw_info: dict[str, str] = {}
     try:
