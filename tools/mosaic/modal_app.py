@@ -409,6 +409,7 @@ def check() -> dict:
     if errors:
         report["status"] = "FAILED"
         report["errors"] = errors
+    print(json.dumps(report, indent=2), flush=True)
     return report
 
 
