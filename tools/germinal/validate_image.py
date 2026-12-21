@@ -60,8 +60,11 @@ for fn in ("score_interface", "pr_relax", "find_nearby_residues_from_pdb",
            "get_sap_score"):
     assert hasattr(shim, fn), f"shim is missing {fn}"
 
-# 6. The replacement stack itself.
-import openmm, freesasa, Bio  # noqa: F401
+# 6. The replacement stack itself. pdbfixer is in this list because it is the
+#    one member installed from a git SHA rather than from the index, so the
+#    install step resolving is NOT evidence that it imports. Without this the
+#    first thing to exercise it would be openmm_relax inside a paid run.
+import openmm, freesasa, Bio, pdbfixer  # noqa: F401
 
 # 7. AF2 params must be where the CWD-relative loader will look.
 assert os.path.isdir("params"), "params/ missing from the repo root"

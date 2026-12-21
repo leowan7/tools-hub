@@ -149,7 +149,62 @@ RUN python -m pip install \
 # FreeBindCraft's replacement stack. openmm replaces FastRelax, freesasa and
 # biopython replace the SASA and interface analysis, pdbfixer is what
 # openmm_relax uses to add hydrogens.
-RUN python -m pip install "openmm==8.2.0" "pdbfixer==1.10" "freesasa==2.2.1"
+#
+# pdbfixer comes from a GIT SHA, which is what upstream itself pins: at
+# FreeBindCraft 5a469149aae943139b47ac9c61eb1f8818c4a939,
+# installation/linux-cuda12-requirements.txt:115 reads
+# pdbfixer @ git+https://github.com/openmm/pdbfixer.git@5e658a4f...
+# This line previously read "pdbfixer==1.10", which is not a release that has
+# ever existed: pdbfixer has had exactly ONE PyPI release in its history,
+# 1.12.0. The build could not resolve it and died on this step. 1.10 was not
+# invented, which is the reusable part: pdbfixer DOES carry a git tag v1.10
+# (c83d125f4), and v1.11 and v1.8.1 besides. A git tag was read as a PyPI
+# version for a project that publishes only one version to PyPI. Check that a
+# version you are about to pin exists ON THE INDEX, not just in the history.
+#
+# PyPI's 1.12.0 is NOT a substitute for that SHA. The SHA is one commit ahead
+# of it -- "Fix position of added OXT atom (#347)" -- and that commit changes
+# pdbfixer/pdbfixer.py:717 from
+#     newPositions.append((atomPositions['O']+2*v)*unit.nanometer)
+# to the same line with -2*v, read at both refs. openmm_relax
+# (functions/pr_alternative_utils.py::openmm_relax in the FreeBindCraft tree)
+# calls findMissingAtoms then addMissingAtoms on every structure it relaxes,
+# and that seeds OXT on any chain terminus lacking one, so the PyPI release
+# would place that atom on the wrong side of the carboxylate and relax from a
+# different structure than upstream's own environment does. Both setup.py files
+# report __version__ = '1.12.0', so the version string cannot tell them apart.
+# A SHA is also the only form of this pin that cannot drift: a ceiling such as
+# "pdbfixer<2" would let a rebuild swap the code under openmm_relax with no
+# diff in this repo, and designs either side of that rebuild would not be
+# comparable. git is installed at the apt layer above for the FreeBindCraft
+# clone and is what resolves this.
+#
+# install_requires at that SHA is numpy and openmm >= 8.2 (plus legacy-cgi on
+# 3.13+, and this image is Python 3.10), so openmm does NOT move with it.
+#
+# WE DIVERGE FROM UPSTREAM ON openmm IN TWO WAYS, AND NEITHER IS RECORDED AS A
+# DECISION. That same requirements file pins openmm[cuda12]==8.6.1 and
+# openmm-cuda-12==8.6.1 at :106-107, which differs from the bare openmm==8.2.0
+# below both in version (four minor versions behind) and in platform support:
+# base `pip install openmm` ships only CPU/Reference/OpenCL platforms (no CUDA
+# plugin), and this image installs no OpenCL ICD (`ocl-icd-libopencl1` /
+# `nvidia.icd`), even though germinal_pyrosetta_shim.py calls
+# `openmm_relax_subprocess(..., use_gpu_relax=True)`. Nothing in this repo gives
+# a reason for bare 8.2.0: not the scope document, not a comment, and
+# `git log -S` finds it arriving with the germinal integration itself rather
+# than from any earlier decision. Python 3.10 does NOT force 8.2.0, because
+# openmm 8.6.1 publishes a cp310 wheel. The only thing holding 8.2.0 in place
+# is that pdbfixer at the SHA above needs openmm >= 8.2, which it satisfies.
+#
+# So treat this as an OPEN QUESTION, not a decision. If the point of this stack
+# is to relax the way upstream's environment relaxes (and on GPU), both the
+# four-minor-version gap and the missing `[cuda12]` extra are wider divergences
+# than the OXT atom fixed above. Moving openmm is its own change with its own
+# build and is deliberately NOT part of this one. freesasa==2.2.1 is upstream's
+# own pin (:36), unchanged.
+RUN python -m pip install "openmm==8.2.0" \
+        "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@5e658a4fb8d2b90d65ca8408c845cbf104ce7099" \
+        "freesasa==2.2.1"
 
 # certifi at or above requirements.txt's floor, which exists because of the
 # eMudhra key compromise of October 2026: of the four emSign roots, only G1 is

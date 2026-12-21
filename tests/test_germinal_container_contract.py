@@ -455,3 +455,128 @@ class TestThePurchasedRunSize:
         job_spec = self._job_spec(_MAX_TRAJECTORIES, 1)
         assert pipeline.parse_bounded_int(
             job_spec, "max_trajectories", 4, 1, 40) == _MAX_TRAJECTORIES
+
+
+def _check_pdbfixer_dockerfile_pin(dockerfile_text: str, expected_sha: str) -> None:
+    """Assert active Dockerfile lines install pdbfixer ONLY from ``expected_sha``."""
+    import re
+
+    active_lines = [
+        line for line in dockerfile_text.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    active_text = "\n".join(active_lines)
+    pin_re = re.compile(
+        r"pdbfixer\s*@\s*git\+https://github\.com/openmm/pdbfixer\.git@"
+        r"([0-9a-f]{40})(?=['\"\s\\]|$)"
+    )
+    matches = list(pin_re.finditer(active_text))
+    assert len(matches) == 1, (
+        "tools/germinal/Dockerfile.modal must contain exactly one full 40-char "
+        f"git-SHA pdbfixer install specifier; found {len(matches)}"
+    )
+    actual_sha = matches[0].group(1)
+    assert actual_sha == expected_sha, (
+        f"pdbfixer SHA drifted to {actual_sha}; expected {expected_sha}"
+    )
+    # Remove the single verified git-SHA specifier and reject any other
+    # reference to pdbfixer on active lines (e.g. a trailing `pdbfixer<2`,
+    # `pdbfixer == 1.12.0`, `pdbfixer>=1.12`, or bare `pdbfixer`).
+    start, end = matches[0].span()
+    remainder = active_text[:start] + active_text[end:]
+    assert not re.search(r"\bpdbfixer\b", remainder, re.IGNORECASE), (
+        "found an unexpected or overriding pdbfixer specifier outside the "
+        "single pinned git-SHA install in tools/germinal/Dockerfile.modal"
+    )
+
+
+def _top_level_imports(source: str) -> set[str]:
+    """Return top-level module names imported unconditionally at module scope.
+
+    Inspects only ``tree.body`` rather than ``ast.walk(tree)`` so an import
+    hidden inside ``try ... except ImportError: pass``, ``if False:``, or an
+    uncalled function cannot satisfy the build-time validation check.
+    """
+    import ast
+
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    return imported
+
+
+class TestReplacementStackPins:
+    """Guard the Dockerfile replacement-stack pins and build-time import check.
+
+    ``pdbfixer==1.10`` does not exist on PyPI (only 1.12.0 was ever published)
+    and broke every ``Deploy germinal`` run on main. Upstream FreeBindCraft
+    (pinned at ``5a469149aae943139b47ac9c61eb1f8818c4a939``) installs pdbfixer
+    from a git commit one commit ahead of 1.12.0 carrying the OXT atom fix.
+    """
+
+    _EXPECTED_PDBFIXER_SHA = "5e658a4fb8d2b90d65ca8408c845cbf104ce7099"
+
+    def test_dockerfile_pins_pdbfixer_to_upstream_git_sha(self):
+        dockerfile = (_REPO / "tools" / "germinal" / "Dockerfile.modal").read_text(
+            encoding="utf-8"
+        )
+        _check_pdbfixer_dockerfile_pin(dockerfile, self._EXPECTED_PDBFIXER_SHA)
+
+    @pytest.mark.parametrize(
+        "bad_dockerfile",
+        [
+            # Original broken PyPI tag pin
+            'RUN python -m pip install "openmm==8.2.0" "pdbfixer==1.10"',
+            # Malformed >40-hex SHA suffix
+            f'RUN pip install "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@{_EXPECTED_PDBFIXER_SHA}deadbeef"',
+            # Floating ceiling overriding an earlier valid pin
+            (
+                f'RUN pip install "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@{_EXPECTED_PDBFIXER_SHA}"\n'
+                'RUN pip install "pdbfixer<2"\n'
+            ),
+            # Spaced PyPI pin overriding an earlier valid pin
+            (
+                f'RUN pip install "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@{_EXPECTED_PDBFIXER_SHA}"\n'
+                'RUN pip install "pdbfixer == 1.12.0"\n'
+            ),
+            # Bare unpinned reinstall
+            (
+                f'RUN pip install "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@{_EXPECTED_PDBFIXER_SHA}"\n'
+                "RUN pip install pdbfixer\n"
+            ),
+        ],
+    )
+    def test_dockerfile_pin_guard_rejects_bypasses(self, bad_dockerfile):
+        with pytest.raises(AssertionError):
+            _check_pdbfixer_dockerfile_pin(
+                bad_dockerfile, self._EXPECTED_PDBFIXER_SHA
+            )
+
+    def test_validate_image_imports_replacement_stack_including_pdbfixer(self):
+        source = (_REPO / "tools" / "germinal" / "validate_image.py").read_text(
+            encoding="utf-8"
+        )
+        imported = _top_level_imports(source)
+        required = {"openmm", "freesasa", "Bio", "pdbfixer"}
+        missing = required - imported
+        assert not missing, (
+            f"tools/germinal/validate_image.py must unconditionally import "
+            f"{sorted(required)} at module scope; missing {sorted(missing)}"
+        )
+
+    @pytest.mark.parametrize(
+        "guarded_source",
+        [
+            "try:\n    import pdbfixer\nexcept ImportError:\n    pass\n",
+            "if False:\n    import pdbfixer\n",
+            "def _unused():\n    import pdbfixer\n",
+        ],
+    )
+    def test_validate_image_import_guard_rejects_conditional_or_dead_imports(
+        self, guarded_source
+    ):
+        assert "pdbfixer" not in _top_level_imports(guarded_source)
