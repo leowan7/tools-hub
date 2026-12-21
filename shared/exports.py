@@ -969,6 +969,28 @@ def candidate_table(
     return leading, all_score_keys, rows
 
 
+_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_NUMERIC_RE = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _csv_safe_cell(value):  # noqa: ANN001, ANN202
+    """Neutralize spreadsheet formula leaders on non-numeric string cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    if _CSV_NUMERIC_RE.fullmatch(value):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in _CSV_FORMULA_LEADERS or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
+        return "'" + value
+    return value
+
+
+def _csv_safe_row(row: dict) -> dict:
+    return {k: _csv_safe_cell(v) for k, v in row.items()}
+
+
 def candidates_to_csv(
     candidates, *, fetch_bytes: Optional[Callable[[str, str], Optional[bytes]]] = None,
     default_job_id: Optional[str] = None, target_chain: Optional[str] = None,
@@ -1005,7 +1027,7 @@ def candidates_to_csv(
         extrasaction="ignore",
     )
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(_csv_safe_row(r) for r in rows)
     return buf.getvalue()
 
 
@@ -1036,7 +1058,7 @@ def sequences_to_csv(sequences) -> str:
         out["rank"] = i + 1
         seq = row.get("seq")
         out["sequence"] = seq if isinstance(seq, str) else ""
-        writer.writerow(out)
+        writer.writerow(_csv_safe_row(out))
     return buf.getvalue()
 
 

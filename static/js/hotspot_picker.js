@@ -186,20 +186,24 @@
     this.viewerEl.style.display = 'block';
 
     if (!this.stage) {
+      this.viewerEl.innerHTML = '';
       this.stage = new NGL.Stage(this.viewerEl, {
         backgroundColor: '#0D1520',
       });
-      window.addEventListener('resize', function () {
-        if (self.stage) self.stage.handleResize();
-      });
-      // Defensive: also handle container resize (responsive layouts,
-      // panels collapsing). ResizeObserver is supported in all modern
-      // browsers; degrade silently if missing.
-      if (typeof ResizeObserver !== 'undefined') {
-        var ro = new ResizeObserver(function () {
+      if (!this._resizeBound) {
+        this._resizeBound = true;
+        window.addEventListener('resize', function () {
           if (self.stage) self.stage.handleResize();
         });
-        ro.observe(this.viewerEl);
+        // Defensive: also handle container resize (responsive layouts,
+        // panels collapsing). ResizeObserver is supported in all modern
+        // browsers; degrade silently if missing.
+        if (typeof ResizeObserver !== 'undefined') {
+          var ro = new ResizeObserver(function () {
+            if (self.stage) self.stage.handleResize();
+          });
+          ro.observe(this.viewerEl);
+        }
       }
     } else if (this.component) {
       this.stage.removeComponent(this.component);
@@ -231,22 +235,35 @@
       comp.autoView(self._chainSel());
 
       // Click handler — map picked atom back to (chain, resno) and
-      // toggle that residue number in the hotspot input.
-      self.stage.signals.clicked.add(function (pickingProxy) {
-        if (!pickingProxy) return;
-        var atom = pickingProxy.atom || (pickingProxy.closestBondAtom && pickingProxy.closestBondAtom());
-        if (!atom) return;
-        var chain = atom.chainname || atom.chainid;
-        var expected = self._chains();
-        if (expected.length && chain && expected.indexOf(chain) === -1) {
-          return;
-        }
-        self._toggleResidue(atom.resno, chain);
-      });
+      // toggle that residue number in the hotspot input. Bound once per
+      // stage instance so uploading a second PDB does not double-toggle.
+      if (!self._clickBound) {
+        self._clickBound = true;
+        self.stage.signals.clicked.add(function (pickingProxy) {
+          if (!pickingProxy) return;
+          var atom = pickingProxy.atom || (pickingProxy.closestBondAtom && pickingProxy.closestBondAtom());
+          if (!atom) return;
+          var chain = atom.chainname || atom.chainid;
+          var expected = self._chains();
+          if (expected.length && chain && expected.indexOf(chain) === -1) {
+            return;
+          }
+          self._toggleResidue(atom.resno, chain);
+        });
+      }
 
       self._refreshHotspotRepr();
     }).catch(function (err) {
       console.error('[hotspot_picker] NGL load failed:', err);
+      if (self.stage && typeof self.stage.dispose === 'function') {
+        try { self.stage.dispose(); } catch (_) {}
+      }
+      self.stage = null;
+      self.component = null;
+      self.cartoonRepr = null;
+      self.surfaceRepr = null;
+      self.hotspotRepr = null;
+      self._clickBound = false;
       self.viewerEl.innerHTML =
         '<div class="hotspot-viewer-error">Could not parse this ' +
         'structure. Typed hotspot entry still works.</div>';

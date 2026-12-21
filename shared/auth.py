@@ -21,12 +21,21 @@ Requires these environment variables:
 
 import logging
 import os
+import secrets
 import time
 from dataclasses import dataclass
 from functools import wraps
 from typing import Optional
 
-from flask import current_app, redirect, render_template, request, session, url_for
+from flask import (
+    current_app,
+    has_app_context,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from werkzeug.exceptions import HTTPException
 from werkzeug.routing import RequestRedirect
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -59,6 +68,28 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+# Process-stable fallback secret for local dev / offline tests when neither
+# SESSION_SECRET_KEY nor current_app.config["SECRET_KEY"] is set. Never use a
+# static, guessable string literal.
+_PROCESS_FALLBACK_SECRET: str = secrets.token_hex(32)
+
+
+def _timing_secret() -> str:
+    """Return the signing key for signup/reset timing tokens."""
+    env_secret = (os.environ.get("SESSION_SECRET_KEY") or "").strip()
+    if env_secret:
+        return env_secret
+    if has_app_context():
+        app_secret = current_app.config.get("SECRET_KEY")
+        if isinstance(app_secret, bytes):
+            decoded = app_secret.decode("latin-1").strip()
+            if decoded:
+                return decoded
+        elif isinstance(app_secret, str) and app_secret.strip():
+            return app_secret.strip()
+    return _PROCESS_FALLBACK_SECRET
+
+
 def _signup_serializer() -> URLSafeTimedSerializer:
     """Return a serializer keyed on the Flask session secret.
 
@@ -66,8 +97,7 @@ def _signup_serializer() -> URLSafeTimedSerializer:
     helper does not crash without env vars; in production
     SESSION_SECRET_KEY is always set.
     """
-    secret = os.environ.get("SESSION_SECRET_KEY", "dev-only-insecure-key")
-    return URLSafeTimedSerializer(secret, salt=SIGNUP_TOKEN_SALT)
+    return URLSafeTimedSerializer(_timing_secret(), salt=SIGNUP_TOKEN_SALT)
 
 
 def issue_signup_token() -> str:
@@ -106,8 +136,7 @@ def consume_signup_token(token: str) -> Optional[int]:
 
 def _reset_serializer() -> URLSafeTimedSerializer:
     """Return a serializer keyed on the Flask session secret, reset salt."""
-    secret = os.environ.get("SESSION_SECRET_KEY", "dev-only-insecure-key")
-    return URLSafeTimedSerializer(secret, salt=RESET_TOKEN_SALT)
+    return URLSafeTimedSerializer(_timing_secret(), salt=RESET_TOKEN_SALT)
 
 
 def issue_reset_token() -> str:
@@ -336,7 +365,7 @@ def verify_login(email: str, password: str) -> tuple:
         ):
             return False, "Invalid email or password.", None
         logger.warning("Supabase login error: %s", exc)
-        return False, f"Login failed: {msg}", None
+        return False, "Login failed. Please try again.", None
 
 
 # Keys are the reason codes the Supabase Auth server's checkPasswordStrength
@@ -529,7 +558,7 @@ def register_user(
         logger.warning("Supabase sign-up error: %s", exc)
         return SignupResult(
             success=False,
-            error_message=f"Registration failed: {msg}",
+            error_message="Registration failed. Please try again.",
             rejection_reason=None,
             failure_code="auth_error",
             classification=classification.value,
@@ -604,20 +633,41 @@ def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN0
     from httpx import QueryParams  # noqa: PLC0415
 
     target = email.strip().lower()
-    page = 1
-    while True:
-        response = client.auth.admin._request(
-            "GET",
-            "admin/users",
-            query=QueryParams(filter=target, page=page, per_page=_FILTER_PAGE),
+    req_fn = getattr(getattr(getattr(client, "auth", None), "admin", None), "_request", None)
+    if callable(req_fn):
+        page = 1
+        while True:
+            response = req_fn(
+                "GET",
+                "admin/users",
+                query=QueryParams(filter=target, page=page, per_page=_FILTER_PAGE),
+            )
+            users = response.json().get("users") or []
+            for user in users:
+                if (user.get("email") or "").lower() == target:
+                    return user
+            if len(users) < _FILTER_PAGE:
+                return None
+            page += 1
+
+    # Fallback when a client double (or future supabase-py release) exposes
+    # only the public list_users() interface without private _request.
+    from shared.credits import list_all_auth_users  # noqa: PLC0415
+
+    for user in list_all_auth_users(client):
+        candidate = getattr(user, "email", None) or (
+            user.get("email") if isinstance(user, dict) else None
         )
-        users = response.json().get("users") or []
-        for user in users:
-            if (user.get("email") or "").lower() == target:
+        if candidate and candidate.lower() == target:
+            if isinstance(user, dict):
                 return user
-        if len(users) < _FILTER_PAGE:
-            return None
-        page += 1
+            return {
+                "id": getattr(user, "id", None),
+                "email": candidate,
+                "app_metadata": getattr(user, "app_metadata", None) or {},
+                "banned_until": getattr(user, "banned_until", None),
+            }
+    return None
 
 
 def register_google_user(
@@ -831,7 +881,7 @@ def update_password(
         if "same" in msg.lower() and "password" in msg.lower():
             return False, "New password must differ from your old password."
         logger.warning("Supabase update_user error during reset: %s", exc)
-        return False, f"Password update failed: {msg}"
+        return False, "Password update failed. Please try again."
 
 
 def _login_next() -> str:

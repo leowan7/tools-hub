@@ -30,13 +30,13 @@
     </p>
   </div>
 
-  {% if request.args.get('topup_success') %}
+  {% if request.args.get('topup_success') or request.args.get('topup') == 'success' %}
     <div class="success-box" style="margin-bottom: 1rem;">
       Top up confirmed. Your balance has been updated.
     </div>
   {% endif %}
 
-  {% if request.args.get('topup_cancelled') %}
+  {% if request.args.get('topup_cancelled') or request.args.get('topup') == 'cancelled' %}
     <div class="error-box" style="margin-bottom: 1rem;">
       Checkout cancelled. Your wallet balance was not changed.
     </div>

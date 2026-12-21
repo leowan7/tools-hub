@@ -947,6 +947,77 @@ def index():
 # Upload + fetch + example
 # ---------------------------------------------------------------------------
 
+_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_NUMERIC_RE = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_FILENAME_SAFE_CHAIN_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _csv_safe_cell(value: str) -> str:
+    """Neutralize spreadsheet formula leaders while preserving signed numbers."""
+    if not value:
+        return value
+    if _CSV_NUMERIC_RE.fullmatch(value):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in _CSV_FORMULA_LEADERS or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
+        return "'" + value
+    return value
+
+
+def _sanitize_csv_bytes(raw: bytes) -> bytes:
+    """Re-serialize CSV bytes with formula neutralization at download time.
+
+    On-disk Scout CSVs stay untouched so chain_id lookups and tests see exact
+    parser values; neutralization happens strictly on the HTTP download wire.
+    """
+    try:
+        text = raw.decode("utf-8", errors="replace")
+        reader = csv_module.reader(io.StringIO(text))
+        out = io.StringIO()
+        writer = csv_module.writer(out)
+        for row in reader:
+            writer.writerow([_csv_safe_cell(cell) for cell in row])
+        return out.getvalue().encode("utf-8")
+    except csv_module.Error:
+        return raw
+
+
+def _save_bounded_upload(uploaded_file, save_path: Path, job_dir: Path) -> "tuple[dict, int] | None":
+    """Stream-write ``uploaded_file`` into ``save_path``, aborting once past cap.
+
+    Closes the destination handle before removing ``job_dir`` so cleanup works
+    reliably on Windows as well as POSIX.
+    """
+    cap = MAX_UPLOAD_BYTES if _signed_in_owner_key() else ANON_MAX_UPLOAD_BYTES
+    stream = getattr(uploaded_file, "stream", None)
+    if stream is None:
+        uploaded_file.save(str(save_path))
+        return _reject_oversized(save_path, job_dir)
+    total = 0
+    over_cap = False
+    with save_path.open("wb") as fh:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                over_cap = True
+                break
+            fh.write(chunk)
+    if over_cap:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return {
+            "error": (
+                f"That structure exceeds the {cap // (1024 * 1024)} MB limit. "
+                "Upload a single chain or complex rather than a full asymmetric unit."
+            )
+        }, 413
+    return None
+
+
 @scout_bp.route("/upload", methods=["POST"])
 @anon_rate_limit(
     "scout_intake",
@@ -978,9 +1049,7 @@ def upload():
     job_id, job_dir = create_job_dir(_current_owner_key(mint=True))
 
     save_path = job_dir / f"input{suffix}"
-    uploaded_file.save(str(save_path))
-
-    oversized = _reject_oversized(save_path, job_dir)
+    oversized = _save_bounded_upload(uploaded_file, save_path, job_dir)
     if oversized is not None:
         return jsonify(oversized[0]), oversized[1]
 
@@ -1020,6 +1089,13 @@ def fetch_pdb():
 
     if not pdb_id or not re.match(r"^[A-Z0-9]{4}$", pdb_id):
         return jsonify({"error": "Please enter a valid 4-character PDB ID."}), 400
+
+    # Check anonymous capacity BEFORE hitting RCSB so full-capacity callers do
+    # not trigger unbounded upstream downloads.
+    cleanup_old_jobs()
+    capacity_error = _anon_capacity_error()
+    if capacity_error is not None:
+        return jsonify(capacity_error[0]), capacity_error[1]
 
     download_urls = [
         (f"https://files.rcsb.org/download/{pdb_id}.pdb", ".pdb"),
@@ -1529,7 +1605,13 @@ def download(job_id):
         csv_path = fallback_path
     if not csv_path.exists():
         return jsonify({"error": "Results not found. Please run analysis first."}), 404
-    return send_file(str(csv_path), as_attachment=True, download_name=download_name)
+    safe_bytes = _sanitize_csv_bytes(csv_path.read_bytes())
+    return send_file(
+        io.BytesIO(safe_bytes),
+        as_attachment=True,
+        download_name=download_name,
+        mimetype="text/csv",
+    )
 
 
 @scout_bp.route("/progress", methods=["GET"])
@@ -2167,13 +2249,15 @@ def feasibility_download(job_id):
     # werkzeug's _str_header_value raises on a CR or LF, so dropping this
     # gate is a 500, not a stale filename. Gate pinned by
     # test_a_corrupt_chain_stamp_does_not_500.
-    suffix = (
-        f"_chain{feasibility_chain}"
+    clean_chain = (
+        _FILENAME_SAFE_CHAIN_RE.sub("", feasibility_chain)
         if feasibility_chain and _valid_chain(feasibility_chain)
         else ""
     )
+    suffix = f"_chain{clean_chain}" if clean_chain else ""
+    safe_payload = _sanitize_csv_bytes(payload)
     return send_file(
-        io.BytesIO(payload),
+        io.BytesIO(safe_payload),
         as_attachment=True,
         download_name=f"feasibility_{job_id[:8]}{suffix}.csv",
         mimetype="text/csv",
@@ -2257,7 +2341,11 @@ def handoff_to_tool():
         # distinguishable from an expired run of your own. Pinned by
         # tests/test_scout_access_control.py::TestHandoffAccessControl.
         return jsonify({"error": "Scout job not found"}), 404
-    input_pdb = job_dir / "input.pdb"
+    input_pdb = _find_input_file(job_dir)
+    if input_pdb is None:
+        return _handoff_failed(
+            "stage_failed", scout_job_id, scout_epitope_id or "", target_chain
+        )
 
     hotspots: list[int] = []
     if hotspots_raw:

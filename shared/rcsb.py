@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Optional
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -64,6 +65,27 @@ class EntryTooLarge(Exception):
     pass
 
 
+_RCSB_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_RCSB_MAX_REDIRECTS = 3
+
+
+def _is_allowed_rcsb_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "files.rcsb.org" and not host.endswith(".rcsb.org"):
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return True
+
+
 def fetch_entry(pdb_id: str, size_cap: int) -> Optional[tuple[bytes, str]]:
     """Download ``pdb_id`` as .pdb, falling back to .cif.
 
@@ -71,25 +93,44 @@ def fetch_entry(pdb_id: str, size_cap: int) -> Optional[tuple[bytes, str]]:
     ``EntryTooLarge`` past ``size_cap`` bytes; the body is streamed so an
     oversized entry is never read whole.
     """
-    pdb_id = pdb_id.upper()
+    pdb_id = (pdb_id or "").strip().upper()
+    if not PDB_ID_RE.match(pdb_id):
+        return None
     for ext in (".pdb", ".cif"):
         url = f"https://files.rcsb.org/download/{pdb_id}{ext}"
         try:
-            with requests.get(url, timeout=30, stream=True) as resp:
-                if resp.status_code != 200:
-                    continue
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_content(65536):
-                    total += len(chunk)
-                    if total > size_cap:
-                        raise EntryTooLarge(pdb_id)
-                    chunks.append(chunk)
+            current = url
+            chunks: list[bytes] = []
+            total = 0
+            fetched = False
+            for _ in range(_RCSB_MAX_REDIRECTS + 1):
+                if not _is_allowed_rcsb_url(current):
+                    logger.warning("RCSB download refused redirect to %r", current)
+                    break
+                with requests.get(
+                    current, timeout=30, stream=True, allow_redirects=False
+                ) as resp:
+                    if resp.status_code in _RCSB_REDIRECT_STATUSES:
+                        headers = getattr(resp, "headers", None) or {}
+                        loc = headers.get("Location") or headers.get("location")
+                        if not isinstance(loc, str) or not loc.strip():
+                            break
+                        current = urljoin(current, loc.strip())
+                        continue
+                    if resp.status_code != 200:
+                        break
+                    for chunk in resp.iter_content(65536):
+                        total += len(chunk)
+                        if total > size_cap:
+                            raise EntryTooLarge(pdb_id)
+                        chunks.append(chunk)
+                    fetched = True
+                    break
         except EntryTooLarge:
             raise
         except Exception:  # noqa: BLE001
             logger.warning("RCSB download failed: %s", url, exc_info=True)
             continue
-        if total:
+        if fetched and total:
             return b"".join(chunks), f"{pdb_id}{ext}"
     return None
