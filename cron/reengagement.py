@@ -55,6 +55,27 @@ UTM_SOURCE: str = "email"
 UTM_MEDIUM: str = "reengagement"
 UTM_CAMPAIGN: str = "14d"
 
+# Chunk size for PostgREST `.in_("user_id", ...)` filters (~3.7 KB per query).
+_IN_CHUNK: int = 100
+
+
+def _parse_ts(val) -> Optional[datetime]:  # noqa: ANN001
+    """Parse a datetime or ISO-8601 string into a UTC-aware datetime."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
 @dataclass
 class Candidate:
     """One user that qualifies for the sweep, with their suggested tools."""
@@ -88,18 +109,28 @@ def find_candidates(
     if client is None:
         raise RuntimeError("reengagement: no service client")
 
-    # 1. Wallets with positive balance. Cheap filter to do first because
-    #    most users in the cohort will not qualify.
+    # 1. Wallets with positive balance. Paginated so cohorts past PostgREST's
+    #    1,000-row default response cap are never silently truncated.
+    rows: list[dict] = []
     funded_user_ids: list[str] = []
     try:
-        rows = (
-            client.table("user_wallets")
-            .select("user_id,balance_usd")
-            .gt("balance_usd", 0)
-            .execute()
-            .data
-            or []
-        )
+        offset = 0
+        page_size = 1000
+        while True:
+            page = (
+                client.table("user_wallets")
+                .select("user_id,balance_usd")
+                .gt("balance_usd", 0)
+                .order("user_id")
+                .range(offset, offset + page_size - 1)
+                .execute()
+                .data
+                or []
+            )
+            rows.extend(page)
+            if len(page) < page_size:
+                break
+            offset += page_size
         funded_user_ids = [
             r["user_id"] for r in rows if r.get("user_id")
         ]
@@ -118,41 +149,51 @@ def find_candidates(
 
     # 2. Pull every tool_jobs row for those users. We need both the
     #    latest created_at (inactivity gate) and the set of tools they
-    #    have already tried (suggestion picker).
+    #    have already tried (suggestion picker). Chunk user_ids so
+    #    PostgREST `.in_()` stays well under URL length limits.
     last_job_at: dict[str, str] = {}
+    last_job_dt: dict[str, Optional[datetime]] = {}
     tools_tried: dict[str, set[str]] = {}
     try:
         # Supabase JS/PY clients cap returned rows at 1000 per request.
-        # Page until we have everything for the funded cohort.
-        offset = 0
+        # Page each chunk until we have everything for the funded cohort.
         page_size = 1000
-        while True:
-            batch = (
-                client.table("tool_jobs")
-                .select("user_id,tool,created_at")
-                .in_("user_id", funded_user_ids)
-                .order("created_at", desc=True)
-                .range(offset, offset + page_size - 1)
-                .execute()
-                .data
-                or []
-            )
-            if not batch:
-                break
-            for j in batch:
-                uid = j.get("user_id")
-                if not uid:
-                    continue
-                created = j.get("created_at") or ""
-                last_job_at.setdefault(uid, "")
-                if created > last_job_at[uid]:
-                    last_job_at[uid] = created
-                tool = j.get("tool") or ""
-                if tool:
-                    tools_tried.setdefault(uid, set()).add(tool)
-            if len(batch) < page_size:
-                break
-            offset += page_size
+        for i in range(0, len(funded_user_ids), _IN_CHUNK):
+            chunk = funded_user_ids[i:i + _IN_CHUNK]
+            offset = 0
+            while True:
+                batch = (
+                    client.table("tool_jobs")
+                    .select("user_id,tool,created_at")
+                    .in_("user_id", chunk)
+                    .order("created_at", desc=True)
+                    .range(offset, offset + page_size - 1)
+                    .execute()
+                    .data
+                    or []
+                )
+                if not batch:
+                    break
+                for j in batch:
+                    uid = j.get("user_id")
+                    if not uid:
+                        continue
+                    created = j.get("created_at") or ""
+                    created_dt = _parse_ts(created)
+                    last_job_at.setdefault(uid, "")
+                    last_job_dt.setdefault(uid, None)
+                    prev_dt = last_job_dt[uid]
+                    if created_dt is not None and (prev_dt is None or created_dt > prev_dt):
+                        last_job_dt[uid] = created_dt
+                        last_job_at[uid] = created_dt.isoformat()
+                    elif prev_dt is None and created and str(created) > last_job_at[uid]:
+                        last_job_at[uid] = str(created)
+                    tool = j.get("tool") or ""
+                    if tool:
+                        tools_tried.setdefault(uid, set()).add(tool)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
     except Exception:
         logger.warning(
             "reengagement: tool_jobs query failed", exc_info=True,
@@ -177,15 +218,21 @@ def find_candidates(
             if uid not in funded:
                 continue
             if uid in last_job_at:
-                if not last_job_at[uid] or last_job_at[uid] >= inactivity_iso:
+                dt = last_job_dt.get(uid)
+                if dt is not None:
+                    if dt >= inactivity_cutoff:
+                        continue
+                elif not last_job_at[uid] or last_job_at[uid] >= inactivity_iso:
                     continue
             else:
                 created = getattr(u, "created_at", None) or (
                     u.get("created_at") if isinstance(u, dict) else None
                 )
-                if isinstance(created, datetime):
-                    created = created.isoformat()
-                if not created or str(created) >= inactivity_iso:
+                created_dt = _parse_ts(created)
+                if created_dt is not None:
+                    if created_dt >= inactivity_cutoff:
+                        continue
+                elif not created or str(created) >= inactivity_iso:
                     continue
             inactive_user_ids.add(uid)
             email = getattr(u, "email", None) or (
@@ -215,7 +262,11 @@ def find_candidates(
         last_sent = ""
         if isinstance(meta, dict):
             last_sent = str(meta.get("reengagement_email_sent_at") or "")
-        if last_sent and last_sent > cooldown_iso:
+        last_sent_dt = _parse_ts(last_sent)
+        if last_sent_dt is not None:
+            if last_sent_dt > cooldown_cutoff:
+                continue
+        elif last_sent and last_sent > cooldown_iso:
             continue
         if not _email_pref_enabled(meta, "marketing_email", default=True):
             continue
@@ -371,8 +422,10 @@ def send_reengagement() -> dict:
             summary["errors"] += 1
             continue
         # Stamp only on confirmed send to avoid skipping a user whose
-        # email actually failed to go out.
-        _stamp_reengagement(cand.user_id, now_iso)
+        # email actually failed to go out. Count a failed stamp as an error
+        # so alerting surfaces repeat-send risk instead of exiting 0 silently.
+        if not _stamp_reengagement(cand.user_id, now_iso):
+            summary["errors"] += 1
         summary["sent"] += 1
     if (summary["invalid_recipients"] >= 2 and not summary["sent"]
             and not summary["errors"]):

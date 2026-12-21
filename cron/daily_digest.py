@@ -45,8 +45,33 @@ from flask import render_template
 logger = logging.getLogger(__name__)
 
 _LEDGER_PAGE = 1000
+_IN_CHUNK = 100
 _PAYMENT_KINDS = ("topup", "auto_reload")
 _SPEND_KINDS = ("hold", "hold_release", "charge", "run_debit")
+
+
+def _parse_ts(val: Any) -> Optional[datetime]:
+    """Parse a datetime or ISO-8601 string into a UTC-aware datetime.
+
+    GoTrue's Python SDK exposes ``User.created_at`` as a ``datetime`` object,
+    whose ``str()`` uses a space separator (``"YYYY-MM-DD HH:MM:SS+00:00"``).
+    Comparing that lexically against ``datetime.isoformat()`` (which uses
+    ``"T"``) fails on every same-day timestamp because ``' ' < 'T'``.
+    """
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 _COMMERCIAL_WORDS = re.compile(
     r"\b(?:drug|antigen|therapeutic|target|company)|药|抗原|治疗|靶|公司",
@@ -281,13 +306,21 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
             meta = getattr(u, "user_metadata", None)
             if meta is None and isinstance(u, dict):
                 meta = u.get("user_metadata")
-            if (isinstance(meta, dict) and not _is_internal(email)
-                    and str(meta.get("abandoned_cart_email_sent_at") or "") >= window_start_iso):
+            cart_dt = (
+                _parse_ts(meta.get("abandoned_cart_email_sent_at"))
+                if isinstance(meta, dict)
+                else None
+            )
+            if cart_dt is not None and not _is_internal(email) and cart_dt >= start:
                 payload.abandoned_cart_sent += 1
+            created_dt = _parse_ts(created)
             if _is_internal(email):
                 internal_ids.add(uid)
-            elif created and str(created) >= window_start_iso:
-                auth_in_window[uid] = {"email": email, "created_at": str(created)}
+            elif created_dt is not None and created_dt >= start:
+                auth_in_window[uid] = {
+                    "email": email,
+                    "created_at": created_dt.isoformat(),
+                }
     except Exception:
         payload.internal_filter_ok = False
         logger.warning("digest: auth admin.list_users failed", exc_info=True)
@@ -499,19 +532,23 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
     payload.pricing_viewers = len(pricing_viewers)
 
     # --- 5. Who's hot ------------------------------------------------------
-    # Pull profile data for active users not already loaded.
+    # Pull profile data for active users not already loaded (chunked to stay
+    # well under PostgREST URL length limits on large cohorts).
     if active_user_ids:
         try:
-            extra_profiles = (
-                client.table("user_profiles")
-                .select("*")
-                .in_("user_id", list(active_user_ids))
-                .execute()
-                .data
-                or []
-            )
-            for p in extra_profiles:
-                profile_by_id.setdefault(p["user_id"], p)
+            uid_list = list(active_user_ids)
+            for i in range(0, len(uid_list), _IN_CHUNK):
+                chunk = uid_list[i:i + _IN_CHUNK]
+                extra_profiles = (
+                    client.table("user_profiles")
+                    .select("*")
+                    .in_("user_id", chunk)
+                    .execute()
+                    .data
+                    or []
+                )
+                for p in extra_profiles:
+                    profile_by_id.setdefault(p["user_id"], p)
         except Exception:
             logger.warning("digest: active-user profile fetch failed", exc_info=True)
 
@@ -737,18 +774,23 @@ def _fold_email_events(payload, client, since_iso, internal_ids,
     }
     first_send: dict = {}
     for r in cart.values():
-        uid, ts = r.get("user_id"), str(r.get("event_at") or "")
-        if uid and (uid not in first_send or ts < first_send[uid]):
-            first_send[uid] = ts
+        uid = r.get("user_id")
+        ts_dt = _parse_ts(r.get("event_at"))
+        if uid and ts_dt is not None and (uid not in first_send or ts_dt < first_send[uid]):
+            first_send[uid] = ts_dt
 
     def _after(rows_):
         if rows_ is None:
             return None
-        return len({
-            r.get("user_id") for r in rows_
-            if r.get("user_id") in first_send
-            and str(r.get("created_at") or "") > first_send[r.get("user_id")]
-        })
+        matched = set()
+        for r in rows_:
+            uid = r.get("user_id")
+            if uid not in first_send:
+                continue
+            created_dt = _parse_ts(r.get("created_at"))
+            if created_dt is not None and created_dt > first_send[uid]:
+                matched.add(uid)
+        return len(matched)
 
     payload.cart_topped_up = _after(payment_rows)
     payload.cart_ran_job = _after(run_rows)

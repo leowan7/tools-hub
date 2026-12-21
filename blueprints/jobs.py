@@ -1987,13 +1987,17 @@ def job_candidate_pdb(job_id: str, filename: str):
     the right filename on save.
     """
     import base64  # noqa: PLC0415
+    import posixpath  # noqa: PLC0415
     from flask import Response  # noqa: PLC0415
+    from shared.storage import _safe_filename  # noqa: PLC0415
     ctx = load_user_context()
     if ctx is None:
         return redirect(url_for("auth.login"))
     job = get_job(job_id, user_id=ctx.user_id)
     if job is None:
         return render_template("404.html"), 404
+
+    safe_download_name = _safe_filename(posixpath.basename(filename) or filename)
 
     # Path 1: tool-outputs Storage.
     try:
@@ -2016,7 +2020,7 @@ def job_candidate_pdb(job_id: str, filename: str):
                 mimetype="chemical/x-pdb",
                 headers={
                     "Content-Disposition": (
-                        f'attachment; filename="{filename}"'
+                        f'attachment; filename="{safe_download_name}"'
                     )
                 },
             )
@@ -2029,7 +2033,6 @@ def job_candidate_pdb(job_id: str, filename: str):
     # Path 2: inline pdb_content_b64 fallback (legacy / boltzgen path).
     # Compare on basename so a pdb_key of "designs/design_0.pdb" matches
     # a request URL of either "designs/design_0.pdb" or "design_0.pdb".
-    import posixpath  # noqa: PLC0415
     target_basename = posixpath.basename(filename) or filename
     # page_ordered_records, not candidate_records: an ESMFold single fold
     # keeps its structure at the result root, and only page_ordered_records
@@ -2070,7 +2073,7 @@ def job_candidate_pdb(job_id: str, filename: str):
             mimetype="chemical/x-pdb",
             headers={
                 "Content-Disposition": (
-                    f'attachment; filename="{filename}"'
+                    f'attachment; filename="{safe_download_name}"'
                 )
             },
         )

@@ -56,23 +56,31 @@ def _fibonacci_hemisphere(n: int, center_of_mass: np.ndarray, centroid: np.ndarr
         outward = outward / outward_norm
 
     golden_ratio = (1 + np.sqrt(5)) / 2
-    indices = np.arange(n)
-    theta = np.arccos(1 - 2 * (indices + 0.5) / (2 * n))
-    phi = 2 * np.pi * indices / golden_ratio
+    indices = np.arange(n, dtype=float)
+    # Uniformly distribute n points over the +Z northern hemisphere (z in (0, 1))
+    # and rotate +Z onto the patch's outward unit vector so accessibility scoring
+    # is rotationally invariant for any epitope orientation (including -Z).
+    z = 1.0 - (indices + 0.5) / n
+    r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    phi = 2.0 * np.pi * indices / golden_ratio
+    local_dirs = np.column_stack([r * np.cos(phi), r * np.sin(phi), z])
 
-    directions = np.column_stack([
-        np.sin(theta) * np.cos(phi),
-        np.sin(theta) * np.sin(phi),
-        np.cos(theta),
+    cz = float(outward[2])
+    if cz >= 1.0 - 1e-12:
+        return local_dirs
+    if cz <= -1.0 + 1e-12:
+        return np.column_stack([local_dirs[:, 0], -local_dirs[:, 1], -local_dirs[:, 2]])
+
+    # Rodrigues rotation mapping (0, 0, 1) -> outward:
+    # k = z_hat x outward = (-uy, ux, 0); R = I + K + K^2 / (1 + cz).
+    ux, uy = float(outward[0]), float(outward[1])
+    K = np.array([
+        [0.0, 0.0, ux],
+        [0.0, 0.0, uy],
+        [-ux, -uy, 0.0],
     ])
-
-    dots = directions @ outward
-    hemisphere = directions[dots > 0]
-
-    if len(hemisphere) == 0:
-        return directions[:max(1, n // 4)]
-
-    return hemisphere
+    R = np.eye(3) + K + (K @ K) / (1.0 + cz)
+    return local_dirs @ R.T
 
 
 def score_approach_cone(

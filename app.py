@@ -377,7 +377,9 @@ def create_app() -> Flask:
         if (
             not expected
             or not submitted
-            or not _hmac.compare_digest(str(expected), str(submitted))
+            or not _hmac.compare_digest(
+                str(expected).encode("utf-8"), str(submitted).encode("utf-8")
+            )
         ):
             logger.warning(
                 "CSRF validation failed: path=%s endpoint=%s "
@@ -389,6 +391,18 @@ def create_app() -> Flask:
             )
             abort(403, description="CSRF token missing or invalid.")
         return None
+
+    @flask_app.after_request
+    def _security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Referrer-Policy", "strict-origin-when-cross-origin"
+        )
+        path = request.path or ""
+        if path.startswith("/account/api-keys") or path == "/reset-password":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     # GPU label sync: best-effort refresh of TOOL_RULES.gpu from Modal-side
     # metadata. Today this is a stub that always falls back to the hardcoded

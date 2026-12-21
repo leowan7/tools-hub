@@ -279,29 +279,21 @@ def process_reset_request(
         return drop
 
     # ----- Layer 4: existence -----------------------------------------------
-    # user_profiles has no email column (keyed by user_id → auth.users.id),
-    # so we resolve via the admin auth list. Same pattern used by
-    # shared.credits._resolve_user_id and several other call sites.
+    # Look up the single address via GoTrue's filtered admin endpoint rather
+    # than paginating all auth.users on every unauthenticated POST.
     if supabase_admin_client is None:
         return drop
     try:
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
-
-        users = list_all_auth_users(supabase_admin_client)
-        target = email.lower()
-        for user in users:
-            candidate = getattr(user, "email", None) or (
-                user.get("email") if isinstance(user, dict) else None
+        user = find_auth_user_by_email(supabase_admin_client, email)
+        if user is not None:
+            return ResetResult(
+                ok=True,
+                error_message=None,
+                should_send_email=True,
             )
-            if candidate and candidate.lower() == target:
-                return ResetResult(
-                    ok=True,
-                    error_message=None,
-                    should_send_email=True,
-                )
     except Exception:
         logger.warning(
-            "process_reset_request: auth admin.list_users failed",
+            "process_reset_request: auth user lookup failed",
             exc_info=True,
         )
         return drop

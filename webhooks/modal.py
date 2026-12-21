@@ -115,6 +115,13 @@ def register_modal_webhooks(flask_app: Flask) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _const_eq(a: Any, b: Any) -> bool:
+    """Constant-time UTF-8 string comparison safe against None/empty/non-ASCII."""
+    if not a or not b or not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def _handle_result(job_id: str, job_token: str) -> Any:
     """Apply a terminal status update from a Kendrew pipeline POST."""
     payload = request.get_json(silent=True) or {}
@@ -125,7 +132,7 @@ def _handle_result(job_id: str, job_token: str) -> Any:
         logger.warning("Modal webhook: unknown job id %s", job_id)
         return Response("unknown job", status=404)
 
-    if not hmac.compare_digest(job.job_token, job_token):
+    if not _const_eq(job.job_token, job_token):
         logger.warning(
             "Modal webhook: token mismatch for job %s", job_id
         )
@@ -313,6 +320,13 @@ def _handle_heartbeat() -> Any:
     if job is None:
         return jsonify({"status": "ignored", "reason": "unknown job"}), 200
 
+    # Never mutate inputs._progress / _partial_candidates or run the monitor on
+    # a job that has already reached a terminal state (succeeded, failed,
+    # timeout, cancelled). Stops late or spoofed heartbeats from mutating
+    # finished or refunded jobs.
+    if job.status in TERMINAL_STATUSES:
+        return jsonify({"status": "ignored", "reason": "already_terminal"}), 200
+
     # The first heartbeat (no ``inputs._progress`` yet) stamps started_at,
     # also on a row a status poll already moved to running: the poll reports
     # running for a call still queued or booting
@@ -333,9 +347,7 @@ def _handle_heartbeat() -> Any:
     # (shared/jobs.py::billed_gpu_seconds), so it is token-gated the same way.
     stored_token = job.job_token or ""
     token = str(body.get("job_token") or "")
-    # An empty stored token must never match: hmac.compare_digest("", "")
-    # returns True, so guard it explicitly before the constant-time check.
-    token_ok = bool(stored_token) and hmac.compare_digest(stored_token, token)
+    token_ok = _const_eq(stored_token, token)
     seed = str(body.get("seed") or "")
     seed = seed if token_ok and _SEED_NAME.match(seed) else None
     new_candidate = body.get("new_candidate")
@@ -356,13 +368,13 @@ def _handle_heartbeat() -> Any:
 
     # Persist the latest stage string (and any verified new candidate) in
     # the inputs jsonb so the status page can render a progress line and
-    # stream candidates as they complete. We avoid a dedicated column to
-    # keep the schema small; the jsonb append is cheap.
+    # stream candidates as they complete. Bound stage length and counts so an
+    # untrusted heartbeat body cannot bloat tool_jobs.inputs jsonb.
     _append_heartbeat_state(
         job_id=job_id,
-        stage=str(body.get("stage") or ""),
-        designs_completed=_safe_int(body.get("designs_completed")),
-        designs_total=_safe_int(body.get("designs_total")),
+        stage=str(body.get("stage") or "")[:200],
+        designs_completed=max(0, min(_safe_int(body.get("designs_completed")), 1_000_000)),
+        designs_total=max(0, min(_safe_int(body.get("designs_total")), 1_000_000)),
         new_candidate=new_candidate,
         seed=seed,
     )
@@ -685,10 +697,11 @@ def _append_heartbeat_state(
         except Exception:
             return None
 
+    cas_filter_failed = False
     for _ in range(_HB_CAS_MAX_RETRIES):
         current_inputs = _read_inputs()
         if current_inputs is None:
-            break  # read failed — drop to the best-effort fallback write
+            return
         old_version = current_inputs.get("_hb_version")
         old_version = old_version if isinstance(old_version, int) else None
         merged = _hb_merge_inputs(
@@ -712,21 +725,28 @@ def _append_heartbeat_state(
                 query = query.eq("inputs->>_hb_version", str(old_version))
             resp = query.execute()
         except Exception:
-            # jsonb filter unsupported / transient error — stop CASing and
-            # fall back to the unconditional write below.
+            # jsonb filter unsupported — fall back to plain write below.
             logger.debug(
                 "Heartbeat CAS update failed for %s; falling back", job_id,
                 exc_info=True,
             )
+            cas_filter_failed = True
             break
         if len(getattr(resp, "data", None) or []) > 0:
             return  # won the race
         # Lost the race: a sibling heartbeat wrote between our read and
         # write. Loop to re-read and re-merge onto the fresher row.
 
-    # Fallback: retries exhausted, read failed, or CAS unavailable. A plain
-    # merge write keeps progress advancing (last-writer-wins, exactly the
-    # pre-fix behaviour).
+    if not cas_filter_failed:
+        # Exhausted CAS retries under contention: drop this best-effort
+        # heartbeat rather than unconditionally overwriting sibling updates.
+        logger.warning(
+            "Heartbeat CAS retries exhausted for %s; dropping stale write",
+            job_id,
+        )
+        return
+
+    # Fallback ONLY when the jsonb CAS filter itself is unsupported.
     current_inputs = _read_inputs() or {}
     merged = _hb_merge_inputs(
         current_inputs,

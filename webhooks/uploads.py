@@ -42,7 +42,7 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, request
 
-from shared.jobs import get_job
+from shared.jobs import TERMINAL_STATUSES, get_job
 from shared.storage import StorageError, presigned_output_put_url
 
 logger = logging.getLogger(__name__)
@@ -70,9 +70,23 @@ def _handle(job_id: str, job_token: str) -> Any:
         logger.warning("upload-urls: unknown job id %s", job_id)
         return Response("unknown job", status=404)
 
-    if not hmac.compare_digest(job.job_token, job_token):
+    if (
+        not job.job_token
+        or not isinstance(job.job_token, str)
+        or not hmac.compare_digest(
+            job.job_token.encode("utf-8"), str(job_token).encode("utf-8")
+        )
+    ):
         logger.warning("upload-urls: token mismatch for job %s", job_id)
         return Response("forbidden", status=403)
+
+    if getattr(job, "status", None) in TERMINAL_STATUSES:
+        logger.warning(
+            "upload-urls: refusing mint on terminal job %s (status=%s)",
+            job_id,
+            job.status,
+        )
+        return jsonify({"error": "job already terminal"}), 409
 
     payload = request.get_json(silent=True) or {}
     filenames = payload.get("filenames")

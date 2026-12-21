@@ -288,7 +288,24 @@
         }
       }
 
+      // Explicit allowlist of pricing/scaling inputs sent to the read-only
+      // estimate endpoint. Never forward CSRF tokens, uploaded structures,
+      // or proprietary protein/ligand sequences in GET query strings.
+      var ESTIMATE_KEYS = {
+        preset: 1,
+        num_designs: 1,
+        budget: 1,
+        n_designs_total: 1,
+        num_seq_per_target: 1,
+        num_samples: 1,
+        n_seeds: 1,
+        total_passes: 1,
+        max_trajectories: 1,
+      };
+      var reqSeq = 0;
+
       function fetchEstimate() {
+        var mySeq = ++reqSeq;
         var numbers = form.querySelectorAll('input[type="number"]');
         for (var i = 0; i < numbers.length; i++) {
           var n = numbers[i];
@@ -301,7 +318,7 @@
         params.set('tool', toolSlug);
         var fd = new FormData(form);
         fd.forEach(function (value, key) {
-          if (key === 'target_pdb' || key === 'csrf_token') return;
+          if (!Object.prototype.hasOwnProperty.call(ESTIMATE_KEYS, key)) return;
           if (typeof value === 'string') params.set(key, value);
         });
         fetch(endpoint + '?' + params.toString(), {
@@ -312,6 +329,7 @@
           if (!resp.ok) return null;
           return resp.json();
         }).then(function (data) {
+          if (mySeq !== reqSeq) return;
           applyState(data);
         }).catch(function () {
           // Network error — leave the panel showing its last known state.

@@ -315,7 +315,12 @@ def _wallet(user_id: str) -> Optional[dict]:
 
 
 def _create_wallet(client, user_id: str) -> Optional[dict]:
-    """Insert a fresh wallet row at a $0 balance and send the welcome email."""
+    """Insert a fresh wallet row at a $0 balance and send the welcome email.
+
+    Race-safe: if a concurrent first request already inserted the wallet row
+    (PK violation 23505), re-read and return the existing row without sending
+    a duplicate welcome email.
+    """
     try:
         response = (
             client.table("user_wallets")
@@ -334,10 +339,18 @@ def _create_wallet(client, user_id: str) -> Optional[dict]:
         )
         data = getattr(response, "data", None) or []
         if not data:
+            existing = _wallet(user_id)
+            if existing is not None:
+                return existing
             logger.error("_create_wallet: empty insert response.")
             return None
         wallet = data[0]
     except Exception:
+        # Concurrent first requests can race into PK violation on user_id.
+        # Re-read before treating the insert failure as an error.
+        existing = _wallet(user_id)
+        if existing is not None:
+            return existing
         logger.error(
             "Could not create wallet row for %s", user_id, exc_info=True
         )
