@@ -512,11 +512,15 @@ def _unisolated(items, app_fixtures, cache=None, early_fixtures=frozenset()):
 _SHARED_TMP_MARKERS = (
     'Path("tmp")',
     "Path('tmp')",
+    '/ "tmp"',
+    "/ 'tmp'",
     "def reap_jobs",
     '"/scout/example"',
     "'/scout/example'",
     '"/scout/upload"',
     "'/scout/upload'",
+    '"/scout/fetch-pdb"',
+    "'/scout/fetch-pdb'",
 )
 
 

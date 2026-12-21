@@ -519,8 +519,10 @@ def _text_files() -> tuple[tuple[pathlib.Path, pathlib.Path], ...]:
             if d not in _SKIP_DIRS and not (is_repo_root and d == "tests")
         ]
         for fname in filenames:
+            if fname in _SKIP_DIRS:
+                continue
             path = root_path / fname
-            if path.suffix.lower() in _SKIP_SUFFIXES:
+            if path.suffix.lower() in _SKIP_SUFFIXES or not path.is_file():
                 continue
             out.append((path, path.relative_to(REPO)))
     return tuple(out)

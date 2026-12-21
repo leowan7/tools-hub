@@ -71,12 +71,13 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
-      # requirements-dev.txt = requirements.txt + pytest. The full runtime set is
-      # installed deliberately so CI imports what prod imports. Note freesasa
-      # publishes no manylinux wheel at all, so it compiles from source here;
-      # ubuntu-latest ships a compiler (as Railway does via nixPkgs = ["gcc"],
-      # which is how prod builds the same sdist today), and the pip cache keeps
-      # that cost to the first run on a given dependency set.
+      # requirements-dev.txt = requirements.txt + pytest, pytest-xdist, PyYAML.
+      # The full runtime set is installed deliberately so CI imports what prod
+      # imports. Note freesasa publishes no manylinux wheel at all, so it
+      # compiles from source here; ubuntu-latest ships a compiler (as Railway
+      # does via nixPkgs = ["gcc"], which is how prod builds the same sdist
+      # today), and the pip cache keeps that cost to the first run on a given
+      # dependency set.
       - name: Install dependencies
         run: |
           set -euo pipefail
