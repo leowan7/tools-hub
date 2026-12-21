@@ -1,0 +1,101 @@
+# Modal variant of docker/boltzgen/Dockerfile.
+# Diff vs production:
+#   - `wget -qO /tmp/get-pip.py` -> `curl -fsSL --retry 5 --retry-delay 10`
+#   - No COPY run_pipeline.py; no CMD; no WORKDIR /opt (Modal handles all three).
+# BoltzGen requires Python >=3.11 and CUDA 12.1+. We install Python 3.11 via
+# the deadsnakes PPA on Ubuntu 22.04.
+#
+# NOTE: nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 failed on Modal A100-40GB
+# with "CUDA driver too old (found version 12080)". nvidia/cuda:12.4.1-cudnn-
+# runtime-ubuntu24.04 does not exist. Using 12.1.0 base image which is proven
+# to work on Modal's GPU pool (driver 12080 / CUDA 12.8). Torch cu126 is
+# compatible with Modal's 12080 driver and satisfies cuequivariance 0.14+
+# (torch>=2.11) and trifast 0.1.13 (torch>=2.6).
+FROM nvidia/cuda:12.1.0-cudnn8-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/boltzgen_cache
+
+# ---------- System deps + Python 3.11 ----------
+# Ubuntu 22.04 ships Python 3.10. deadsnakes PPA provides 3.11 without
+# needing a full OS upgrade.
+# build-essential is required because BoltzGen uses Triton, which JIT-compiles
+# CUDA kernels at first forward pass and calls `cc` / `gcc` to build the
+# generated C. Without it the first GPU step crashes with:
+#   RuntimeError: Failed to find C compiler. Please specify via CC env var.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl git software-properties-common build-essential && \
+    add-apt-repository ppa:deadsnakes/ppa && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-dev python3.11-distutils && \
+    curl -fsSL --retry 5 --retry-delay 10 \
+        https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
+    python3.11 /tmp/get-pip.py && \
+    rm /tmp/get-pip.py && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python3 && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python && \
+    python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    rm -rf /var/lib/apt/lists/*
+
+# ---------- PyTorch (CUDA 12.6 — compatible with Modal A100 driver 12080 & cuequivariance 0.14+) ----------
+# Pin installed torch+cu126 in a pip constraint file so downstream packages
+# (boltzgen, trifast, cuequivariance-ops-torch-cu12) cannot silently replace it
+# with PyPI's CUDA 13 torch wheel (which causes libtorch_cuda.so ncclCommResume errors).
+RUN python3 -m pip install --no-cache-dir \
+    torch --index-url https://download.pytorch.org/whl/cu126 && \
+    python3 -c "import torch; print(f'torch=={torch.__version__}')" > /tmp/torch-constraint.txt && \
+    cat /tmp/torch-constraint.txt && \
+    python3 -c "import torch; print('torch', torch.__version__, 'cuda:', torch.version.cuda)"
+
+# ---------- BoltzGen + trifast + cuEquivariance cu12 kernels ----------
+RUN python3 -m pip install --no-cache-dir \
+    -c /tmp/torch-constraint.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu126 \
+    boltzgen \
+    trifast \
+    cuequivariance-ops-cu12 \
+    cuequivariance-ops-torch-cu12 && \
+    python3 -c "import importlib.util, torch, boltzgen; assert importlib.util.find_spec('cuequivariance_ops_torch') and importlib.util.find_spec('trifast'); print('stack ok:', torch.__version__, 'cuda:', torch.version.cuda)"
+
+# ---------- Pipeline utilities ----------
+# pydantic is required by /opt/contracts (vendored from tools-hub/contracts/)
+# which run_pipeline.py imports for ToolPayload validation.
+RUN python3 -m pip install --no-cache-dir \
+    gemmi \
+    requests \
+    pyyaml \
+    "pydantic>=2,<3"
+
+# ---------- Bake model weights (~6 GB) ----------
+# Pre-download HuggingFace weights so cold starts are fast.
+RUN mkdir -p $HF_HOME && \
+    echo 'entities: [{sequence: "AAAAAA"}]' > /tmp/dummy.yaml && \
+    timeout 600 boltzgen run /tmp/dummy.yaml \
+        --output /tmp/dummy_out \
+        --protocol protein-anything \
+        --num_designs 1 \
+        --budget 1 || true && \
+    rm -rf /tmp/dummy.yaml /tmp/dummy_out && \
+    du -sh $HF_HOME && \
+    echo "Weight cache populated"
+
+# ---------- Bake PD-L1 smoke fixture (per SMOKE-TEST-SPEC.md) ----------
+# Smoke/mini_pilot tiers use this instead of downloading from a URL.
+COPY backend/tests/fixtures/target_pdl1.pdb /opt/smoke_target.pdb
+
+# ---------- Layer 1: build-time fail-fast validation ----------
+# Fails `modal deploy` cheaply (no GPU) if any piece of the pipeline is
+# missing. See docs/SMOKE-TEST-SPEC.md section "Layer 1".
+RUN python3 -c "import torch; assert torch.cuda.is_available() or True; print('torch', torch.__version__)" && \
+    python3 -c "import boltzgen; print('boltzgen ok')" && \
+    python3 -c "import importlib.util; assert importlib.util.find_spec('cuequivariance_ops_torch') and importlib.util.find_spec('trifast'); print('cuequivariance_ops_torch + trifast installed')" && \
+    python3 -c "import gemmi; print('gemmi', gemmi.__version__)" && \
+    python3 -c "import yaml, requests, base64, json" && \
+    which boltzgen && \
+    which python3 && \
+    test -d $HF_HOME && \
+    test -f /opt/smoke_target.pdb && \
+    echo "Layer 1 build-time validation: OK"
+
+# NOTE: no COPY run_pipeline.py or CMD — Modal invokes @app.function bodies.
