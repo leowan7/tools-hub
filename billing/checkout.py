@@ -228,31 +228,57 @@ def _product_id() -> Optional[str]:
 
 
 def _configure_stripe_http(stripe_mod) -> None:
-    """Bound the Stripe HTTP client (15s timeout, 1 network retry).
+    """Bound the Stripe HTTP client (15s socket timeout, 1 network retry).
 
     Prevents a slow/stale Stripe connection from pinning a gunicorn worker on
     request or webhook paths (same wedge class as the 2026-06-10 Supabase
-    incident). The SDK default is an ~80s socket timeout + 2 network retries;
-    15s is generous for Stripe API calls and sits well under the gunicorn
-    timeout floor so a worker is never force-killed mid-call. Best-effort and
-    version-guarded: the http-client module is ``stripe.http_client`` on older
-    SDKs and ``stripe._http_client`` on newer ones. Reuses an existing
-    ``RequestsClient`` already configured at ``timeout=15`` to preserve
-    thread-local connection pools.
+    incident). The SDK default is an ~80s socket timeout + 2 network retries
+    (3 attempts); ``timeout=15`` (15s connect/read per socket phase) with
+    ``max_network_retries=1`` (at most 2 attempts per API call) substantially
+    reduces single-call hang exposure relative to gunicorn's 120s default
+    timeout (though multi-call webhook paths or long ``Retry-After`` delays
+    can still approach the 60s gunicorn floor).
+
+    Best-effort and SDK-version-guarded: resolves ``RequestsClient`` from
+    top-level ``stripe.RequestsClient`` first (the lazy-loaded public API in
+    ``stripe>=12..15+``), then legacy ``stripe.http_client`` / private
+    ``stripe._http_client`` attributes, and finally ``importlib`` for the real
+    ``stripe`` module. Logs a warning if no ``RequestsClient`` can be found.
+    Reuses an existing ``RequestsClient`` already configured at ``timeout=15``
+    to preserve thread-local connection pools.
     """
     try:
         stripe_mod.max_network_retries = 1
-        http_client_mod = getattr(stripe_mod, "http_client", None) or getattr(
-            stripe_mod, "_http_client", None
-        )
-        requests_client = getattr(http_client_mod, "RequestsClient", None)
-        if requests_client is not None:
-            existing = getattr(stripe_mod, "default_http_client", None)
-            if not (
-                isinstance(existing, requests_client)
-                and getattr(existing, "_timeout", None) == 15
-            ):
-                stripe_mod.default_http_client = requests_client(timeout=15)
+        requests_client = getattr(stripe_mod, "RequestsClient", None)
+        if requests_client is None:
+            http_client_mod = getattr(stripe_mod, "http_client", None) or getattr(
+                stripe_mod, "_http_client", None
+            )
+            requests_client = getattr(http_client_mod, "RequestsClient", None)
+        if (
+            requests_client is None
+            and getattr(stripe_mod, "__name__", None) == "stripe"
+        ):
+            import importlib  # noqa: PLC0415
+
+            try:
+                http_client_mod = importlib.import_module("stripe._http_client")
+                requests_client = getattr(
+                    http_client_mod, "RequestsClient", None
+                )
+            except Exception:
+                requests_client = None
+        if requests_client is None:
+            logger.warning(
+                "Could not locate stripe RequestsClient; using SDK default HTTP timeouts."
+            )
+            return
+        existing = getattr(stripe_mod, "default_http_client", None)
+        if not (
+            isinstance(existing, requests_client)
+            and getattr(existing, "_timeout", None) == 15
+        ):
+            stripe_mod.default_http_client = requests_client(timeout=15)
     except Exception:  # pragma: no cover - SDK shape guard
         logger.warning(
             "Could not bound the Stripe HTTP client; using SDK defaults.",

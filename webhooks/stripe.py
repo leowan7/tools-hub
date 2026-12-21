@@ -55,7 +55,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from flask import Flask, Response, jsonify, request
@@ -196,9 +196,9 @@ def _amount_from_minor(value: Any) -> Decimal:
     """Convert Stripe's integer minor units (cents) into a Decimal USD."""
     try:
         cents = int(value)
-    except (TypeError, ValueError, OverflowError):
+        return (Decimal(cents) / Decimal("100")).quantize(Decimal("0.01"))
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
         return Decimal("0")
-    return (Decimal(cents) / Decimal("100")).quantize(Decimal("0.01"))
 
 
 def _user_id_from_metadata(obj: dict) -> Optional[str]:

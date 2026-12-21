@@ -201,12 +201,19 @@ def tick_campaigns() -> dict:
 
     # Group active campaigns by owner: a user's concurrent campaigns share the
     # round-robin over their common wallet; users are independent of each other.
+    # Deduplicate across offset pages in case concurrent inserts shift a
+    # boundary row onto the next page.
     by_user: dict = {}
+    seen_campaigns: set[str] = set()
     for row in rows:
         campaign_id = row.get("id")
         if not campaign_id:
             continue
-        by_user.setdefault(row.get("user_id"), []).append(str(campaign_id))
+        cid = str(campaign_id)
+        if cid in seen_campaigns:
+            continue
+        seen_campaigns.add(cid)
+        by_user.setdefault(row.get("user_id"), []).append(cid)
 
     # Terminalise finished in-flight children FIRST. Atomic-pattern campaign
     # tools (proteina / iggm) return their result inline and post no terminal

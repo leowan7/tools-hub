@@ -35,7 +35,8 @@ def _load_module_from_path(name: str, path: Path) -> ModuleType:
 
 
 class TestStripeHttpAndWebhookHardening:
-    def test_configure_stripe_http_bounds_timeout_and_preserves_pool(self):
+    def test_configure_stripe_http_bounds_timeout_and_preserves_pool(self, caplog, monkeypatch):
+        import stripe as real_stripe
         from billing.checkout import _configure_stripe_http
 
         created: list[int] = []
@@ -45,43 +46,100 @@ class TestStripeHttpAndWebhookHardening:
                 self._timeout = timeout
                 created.append(timeout)
 
-        fake_stripe = SimpleNamespace(
+        # 1. Modern stripe>=12..15+ top-level stripe.RequestsClient shape (no http_client/_http_client).
+        v15_stripe = SimpleNamespace(
             max_network_retries=2,
-            http_client=SimpleNamespace(RequestsClient=_FakeRequestsClient),
+            RequestsClient=_FakeRequestsClient,
             default_http_client=None,
         )
-
-        _configure_stripe_http(fake_stripe)
-        assert fake_stripe.max_network_retries == 1
-        first_client = fake_stripe.default_http_client
-        assert isinstance(first_client, _FakeRequestsClient)
-        assert first_client._timeout == 15
+        _configure_stripe_http(v15_stripe)
+        assert v15_stripe.max_network_retries == 1
+        first_v15 = v15_stripe.default_http_client
+        assert isinstance(first_v15, _FakeRequestsClient) and first_v15._timeout == 15
+        # Second call reuses existing 15s client (connection pool preserved).
+        _configure_stripe_http(v15_stripe)
+        assert v15_stripe.default_http_client is first_v15
         assert created == [15]
 
-        # Second call reuses the existing 15s client to keep connection pools.
-        _configure_stripe_http(fake_stripe)
-        assert fake_stripe.default_http_client is first_client
-        assert created == [15]
-
-        # A client with a different timeout is replaced.
-        fake_stripe.default_http_client = _FakeRequestsClient(timeout=80)
-        _configure_stripe_http(fake_stripe)
-        assert fake_stripe.default_http_client._timeout == 15
+        # 2. Legacy stripe.http_client.RequestsClient shape + replacement on wrong timeout.
+        legacy_stripe = SimpleNamespace(
+            max_network_retries=2,
+            http_client=SimpleNamespace(RequestsClient=_FakeRequestsClient),
+            default_http_client=_FakeRequestsClient(timeout=80),
+        )
+        _configure_stripe_http(legacy_stripe)
+        assert legacy_stripe.default_http_client._timeout == 15
         assert created == [15, 80, 15]
 
-    def test_webhook_configured_stripe_applies_bounded_http_client(self, monkeypatch):
+        # 3. Missing RequestsClient logs a warning rather than silently no-oping.
+        bare_stripe = SimpleNamespace(max_network_retries=2, default_http_client=None)
+        with caplog.at_level("WARNING", logger="billing.checkout"):
+            _configure_stripe_http(bare_stripe)
+        assert bare_stripe.default_http_client is None
+        assert "Could not locate stripe RequestsClient" in caplog.text
+
+        # 4. Integration with the real installed stripe module (restored cleanly via monkeypatch).
+        monkeypatch.setattr(real_stripe, "max_network_retries", real_stripe.max_network_retries)
+        monkeypatch.setattr(real_stripe, "default_http_client", real_stripe.default_http_client)
+        real_stripe.default_http_client = None
+        _configure_stripe_http(real_stripe)
+        assert real_stripe.max_network_retries == 1
+        assert real_stripe.default_http_client is not None
+        assert getattr(real_stripe.default_http_client, "_timeout", None) == 15
+
+    def test_webhook_direct_stripe_calls_route_through_configured_stripe(self, monkeypatch):
+        import stripe as real_stripe
         from webhooks import stripe as stripe_webhook
 
+        monkeypatch.setattr(real_stripe, "api_key", real_stripe.api_key)
+        monkeypatch.setattr(real_stripe, "max_network_retries", real_stripe.max_network_retries)
+        monkeypatch.setattr(real_stripe, "default_http_client", real_stripe.default_http_client)
         monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_bounded")
-        configured_with: list[object] = []
 
-        def _fake_configure(mod):
-            configured_with.append(mod)
-
-        with patch("billing.checkout._configure_stripe_http", _fake_configure):
-            mod = stripe_webhook._configured_stripe()
-        assert configured_with == [mod]
+        mod = stripe_webhook._configured_stripe()
+        assert mod is real_stripe
         assert mod.api_key == "sk_test_bounded"
+        assert mod.max_network_retries == 1
+        assert getattr(mod.default_http_client, "_timeout", None) == 15
+
+        # Verify all 3 direct Stripe webhook call sites invoke _configured_stripe().
+        fake_stripe = SimpleNamespace(
+            PaymentIntent=SimpleNamespace(
+                retrieve=MagicMock(return_value={"id": "pi_1", "payment_method": "pm_1", "metadata": {}})
+            ),
+            checkout=SimpleNamespace(
+                Session=SimpleNamespace(
+                    list=MagicMock(return_value={"data": [{"metadata": {"user_id": "u-disp"}}]})
+                )
+            ),
+            Charge=SimpleNamespace(
+                retrieve=MagicMock(return_value={"id": "ch_1", "payment_intent": "pi_1", "metadata": {}})
+            ),
+        )
+        with patch.object(
+            stripe_webhook, "_configured_stripe", return_value=fake_stripe
+        ) as cfg_fn, patch.object(
+            stripe_webhook, "get_service_client", return_value=MagicMock()
+        ), patch.object(
+            stripe_webhook, "freeze_wallet_on_dispute", return_value=True
+        ):
+            stripe_webhook._persist_payment_method_from_session(
+                {"metadata": {"save_pm": "true"}, "customer": "cus_1"},
+                "pi_1",
+                "u-1",
+            )
+            assert cfg_fn.call_count == 1
+
+            uid = stripe_webhook._user_id_from_charge({"id": "ch_1", "payment_intent": "pi_1", "metadata": {}})
+            assert uid == "u-disp"
+            assert cfg_fn.call_count == 2
+
+            res = stripe_webhook._apply_charge_dispute_created(
+                {"id": "evt_d1", "data": {"object": {"id": "dp_1", "charge": "ch_1"}}}
+            )
+            assert res["status"] == "ok" and res["user_id"] == "u-disp"
+            # Called once for Charge.retrieve and once inside _user_id_from_charge.
+            assert cfg_fn.call_count == 4
 
     @pytest.mark.parametrize("payment_status", [None, "no_payment_required", "unpaid"])
     def test_checkout_webhook_rejects_non_paid_status(self, payment_status):
@@ -169,11 +227,45 @@ class TestStripeHttpAndWebhookHardening:
         assert result == {"status": "skipped", "reason": "non_positive_amount"}
         top_up.assert_not_called()
 
-    def test_amount_from_minor_handles_overflow_float(self):
+    def test_checkout_webhook_falls_back_to_amount_total_when_subtotal_missing(self):
+        from webhooks import stripe as stripe_webhook
+
+        evt = {
+            "id": "evt_total_fallback",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_test_tot",
+                    "payment_status": "paid",
+                    "amount_subtotal": None,
+                    "amount_total": 2000,
+                    "payment_intent": "pi_tot_1",
+                    "metadata": {
+                        "user_id": "00000000-0000-0000-0000-000000000aaa",
+                        "kind": "topup",
+                    },
+                }
+            },
+        }
+        with patch.object(
+            stripe_webhook, "top_up_wallet", return_value={"balance_usd": 20.0}
+        ) as top_up, patch.object(
+            stripe_webhook, "_persist_payment_method_from_session"
+        ), patch.object(
+            stripe_webhook, "_send_email_safe"
+        ), patch(
+            "shared.events.emit"
+        ):
+            result = stripe_webhook._apply_checkout_session_completed(evt)
+        assert result["status"] == "ok"
+        assert top_up.call_args.kwargs["amount_usd"] == Decimal("20.00")
+
+    def test_amount_from_minor_handles_overflow_and_huge_values(self):
         from webhooks.stripe import _amount_from_minor
 
         assert _amount_from_minor(float("inf")) == Decimal("0")
         assert _amount_from_minor(float("nan")) == Decimal("0")
+        assert _amount_from_minor("9" * 40) == Decimal("0")
 
 
 class TestCheckoutCustomerReuse:
@@ -272,6 +364,35 @@ class TestCheckoutCustomerReuse:
         assert "customer_update" not in calls[1]
         assert calls[1]["customer_email"] == "u@example.com"
         assert calls[1]["customer_creation"] == "always"
+
+    def test_stale_customer_retry_without_save_pm_omits_customer_creation(self, monkeypatch):
+        import billing.checkout as checkout
+
+        class InvalidRequestError(Exception):
+            pass
+
+        def _effect(attempt, _kwargs):
+            if attempt == 1:
+                return InvalidRequestError("No such customer: 'cus_stale_nosave'")
+            return {"id": "cs_retry_nosave", "url": "https://checkout.stripe.com/nosave"}
+
+        fake, calls = self._fake_stripe(_effect)
+        monkeypatch.setattr(checkout, "_stripe_client", lambda: fake)
+        sess, err = checkout.create_topup_session(
+            "u-1",
+            "u@example.com",
+            Decimal("20"),
+            save_payment_method=False,
+            stripe_customer_id="cus_stale_nosave",
+            product_id="prod_1",
+            base_url="https://tools.example.com",
+        )
+        assert err is None and sess is not None and sess["id"] == "cs_retry_nosave"
+        assert len(calls) == 2
+        assert "customer" not in calls[1]
+        assert "customer_update" not in calls[1]
+        assert "customer_creation" not in calls[1]
+        assert calls[1]["customer_email"] == "u@example.com"
 
     def test_stale_customer_retry_failure_returns_error_tuple(self, monkeypatch):
         import billing.checkout as checkout
@@ -518,13 +639,16 @@ class TestForkSafeWebhookScheduler:
 
         fake_sched = MagicMock()
         fake_sched.running = True
-        with patch("apscheduler.schedulers.background.BackgroundScheduler", return_value=fake_sched):
-            assert wh.start_webhook_sweep_scheduler() is True
-            assert wh.start_webhook_sweep_scheduler() is True  # idempotent
-            fake_sched.start.assert_called_once()
+        try:
+            with patch("apscheduler.schedulers.background.BackgroundScheduler", return_value=fake_sched):
+                assert wh.start_webhook_sweep_scheduler() is True
+                assert wh.start_webhook_sweep_scheduler() is True  # idempotent
+                fake_sched.start.assert_called_once()
+                wh.stop_webhook_sweep_scheduler()
+                fake_sched.shutdown.assert_called_once_with(wait=False)
+            assert wh._webhook_scheduler is None
+        finally:
             wh.stop_webhook_sweep_scheduler()
-            fake_sched.shutdown.assert_called_once_with(wait=False)
-        assert wh._webhook_scheduler is None
 
     def test_gunicorn_post_fork_single_leader_sighup_and_windows_guards(
         self, monkeypatch, tmp_path
@@ -588,57 +712,63 @@ class TestForkSafeWebhookScheduler:
 
         fake_fcntl = SimpleNamespace(flock=_fake_flock, LOCK_EX=2, LOCK_NB=4)
 
-        with patch.object(builtins, "open", _tracked_open):
-            # 3a. Failed scheduler start closes fd and releases the path lock.
-            with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
-                "shared.webhooks.start_webhook_sweep_scheduler", return_value=False
-            ):
-                gconf.post_fork(server, worker)
-            assert gconf._SWEEP_LOCK_FILE is None
-            assert held_paths == set()
+        gconf_reload = None
+        try:
+            with patch.object(builtins, "open", _tracked_open):
+                # 3a. Failed scheduler start closes fd and releases the path lock.
+                with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
+                    "shared.webhooks.start_webhook_sweep_scheduler", return_value=False
+                ):
+                    gconf.post_fork(server, worker)
+                assert gconf._SWEEP_LOCK_FILE is None
+                assert held_paths == set()
 
-            # 3b. Winning worker keeps fd open and starts scheduler.
-            with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
-                "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
-            ) as start_win:
-                gconf.post_fork(server, worker)
-            assert start_win.call_count == 1
-            assert gconf._SWEEP_LOCK_FILE is not None
-            leader_lock = gconf._sweep_lock_path(server)
-            assert leader_lock.exists()
+                # 3b. Winning worker keeps fd open and starts scheduler.
+                with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
+                    "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
+                ) as start_win:
+                    gconf.post_fork(server, worker)
+                assert start_win.call_count == 1
+                assert gconf._SWEEP_LOCK_FILE is not None
+                leader_lock = gconf._sweep_lock_path(server)
+                assert leader_lock.exists()
 
-            # 3c. Second worker in same generation loses flock and does NOT start scheduler.
-            gconf2 = _load_module_from_path("gunicorn_conf_peer", REPO_ROOT / "gunicorn.conf.py")
-            gconf2._SWEEP_LOCK_GEN = gconf._SWEEP_LOCK_GEN
-            with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
-                "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
-            ) as start_lose:
-                gconf2.post_fork(server, SimpleNamespace(pid=42426))
-            start_lose.assert_not_called()
-            assert gconf2._SWEEP_LOCK_FILE is None
+                # 3c. Second worker in same generation loses flock and does NOT start scheduler.
+                gconf2 = _load_module_from_path("gunicorn_conf_peer", REPO_ROOT / "gunicorn.conf.py")
+                gconf2._SWEEP_LOCK_GEN = gconf._SWEEP_LOCK_GEN
+                with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
+                    "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
+                ) as start_lose:
+                    gconf2.post_fork(server, SimpleNamespace(pid=42426))
+                start_lose.assert_not_called()
+                assert gconf2._SWEEP_LOCK_FILE is None
 
-            # 3d. SIGHUP reload mints a fresh _SWEEP_LOCK_GEN so new generation elects a leader.
-            gconf_reload = _load_module_from_path("gunicorn_conf_reload", REPO_ROOT / "gunicorn.conf.py")
-            assert gconf_reload._SWEEP_LOCK_GEN != gconf._SWEEP_LOCK_GEN
-            with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
-                "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
-            ) as start_reload:
-                gconf_reload.post_fork(server, SimpleNamespace(pid=42427))
-            assert start_reload.call_count == 1
-            assert gconf_reload._SWEEP_LOCK_FILE is not None
+                # 3d. SIGHUP reload mints a fresh _SWEEP_LOCK_GEN so new generation elects a leader.
+                gconf_reload = _load_module_from_path("gunicorn_conf_reload", REPO_ROOT / "gunicorn.conf.py")
+                assert gconf_reload._SWEEP_LOCK_GEN != gconf._SWEEP_LOCK_GEN
+                with patch.dict(sys.modules, {"fcntl": fake_fcntl}), patch(
+                    "shared.webhooks.start_webhook_sweep_scheduler", return_value=True
+                ) as start_reload:
+                    gconf_reload.post_fork(server, SimpleNamespace(pid=42427))
+                assert start_reload.call_count == 1
+                assert gconf_reload._SWEEP_LOCK_FILE is not None
 
-            # 3e. Non-leader / master ESRCH worker_exit is a safe no-op.
-            with patch("shared.webhooks.stop_webhook_sweep_scheduler") as stop_noop:
-                gconf2.worker_exit(server, worker)
-            stop_noop.assert_not_called()
+                # 3e. Non-leader / master ESRCH worker_exit is a safe no-op.
+                with patch("shared.webhooks.stop_webhook_sweep_scheduler") as stop_noop:
+                    gconf2.worker_exit(server, worker)
+                stop_noop.assert_not_called()
 
-            # 3f. Leader worker_exit stops scheduler and closes fd without unlinking lockfile.
-            with patch("shared.webhooks.stop_webhook_sweep_scheduler") as stop_win:
-                gconf.worker_exit(server, worker)
-                gconf_reload.worker_exit(server, worker)
-            assert stop_win.call_count == 2
-            assert gconf._SWEEP_LOCK_FILE is None
-            assert leader_lock.exists()
+                # 3f. Leader worker_exit stops scheduler and closes fd without unlinking lockfile.
+                with patch("shared.webhooks.stop_webhook_sweep_scheduler") as stop_win:
+                    gconf.worker_exit(server, worker)
+                    gconf_reload.worker_exit(server, worker)
+                assert stop_win.call_count == 2
+                assert gconf._SWEEP_LOCK_FILE is None
+                assert leader_lock.exists()
+        finally:
+            gconf._close_sweep_lock_file()
+            if gconf_reload is not None:
+                gconf_reload._close_sweep_lock_file()
 
         # 3g. on_exit cleans up all generation lockfiles for server.pid only.
         other_master_lock = tmp_path / "ranomics-webhook-sweep-99999-abc123.lock"
@@ -690,6 +820,35 @@ class TestStorageAndCronHardening:
         assert len(batch_errors) == 1
         assert "transient 503" in batch_errors[0]
 
+    def test_purge_old_and_user_propagate_storage_delete_batch_errors(self):
+        from cron import purge_old_storage as mod
+        from shared.storage import OUTPUT_BUCKET
+        from tests.test_data_retention import U1, _FakeClient, _iso
+
+        client = _FakeClient({OUTPUT_BUCKET: {f"{U1}/j1/a.pdb": _iso(90)}})
+        orig_from = client.storage.from_
+
+        def _failing_from(bucket_name):
+            b = orig_from(bucket_name)
+
+            def _boom(_paths):
+                raise RuntimeError("storage 500")
+
+            b.remove = _boom
+            return b
+
+        client.storage.from_ = _failing_from
+
+        old_summary = mod.purge_old_storage(
+            dry_run=False, buckets=(OUTPUT_BUCKET,), client=client
+        )
+        assert old_summary["total_deleted"] == 0
+        assert any("storage 500" in e for e in old_summary["errors"])
+
+        user_summary = mod.purge_user_objects(U1, dry_run=False, client=client)
+        assert user_summary["buckets"][OUTPUT_BUCKET]["deleted"] == 0
+        assert any("storage 500" in e for e in user_summary["errors"])
+
     def test_purge_user_paginates_lab_campaigns_and_surfaces_overrun(self, monkeypatch):
         from cron import purge_old_storage as mod
         from tests.test_data_retention import U1, _FakeClient
@@ -715,8 +874,10 @@ class TestStorageAndCronHardening:
         in_flight_ranges: list[tuple[int, int]] = []
         rows_since_orders: list[list[str]] = []
 
-        # Build 125 users: first 10 have 505 in-flight jobs total (triggers multi-page in_flight),
-        # remaining 115 have $0 wallets and are active candidates.
+        # Build 125 users: first 9 appear on page 0 of in-flight jobs (500 rows),
+        # and u-009 appears EXCLUSIVELY on page 1 (rows 500..504) so dropping
+        # page 1 would fail the candidate count assertion directly. u-124 has a
+        # topup in chunk 2 to prove chunked topups filtering works past chunk 0.
         user_ids = [f"u-{i:03d}" for i in range(125)]
         events_data = [
             {
@@ -730,9 +891,14 @@ class TestStorageAndCronHardening:
             for i, uid in enumerate(user_ids)
         ]
         in_flight_rows = [
-            {"id": f"job-{i:04d}", "user_id": user_ids[i % 10], "status": "running"}
-            for i in range(505)
+            {"id": f"job-{i:04d}", "user_id": user_ids[i % 9], "status": "running"}
+            for i in range(500)
+        ] + [
+            {"id": f"job-{500 + i:04d}", "user_id": "u-009", "status": "running"}
+            for i in range(5)
         ]
+        recent_topup = (now - timedelta(minutes=30)).isoformat()
+        topups_rows = [{"id": "tx-124", "user_id": "u-124", "created_at": recent_topup}]
 
         class _Q:
             def __init__(self, table):
@@ -790,6 +956,9 @@ class TestStorageAndCronHardening:
                     in_flight_ranges.append(self._range)
                     chunk = set(self._in.get("user_id", []))
                     rows = [r for r in in_flight_rows if r["user_id"] in chunk]
+                elif self.table == "wallet_transactions":
+                    chunk = set(self._in.get("user_id", []))
+                    rows = [r for r in topups_rows if r["user_id"] in chunk]
                 else:
                     rows = []
                 if self._range is not None:
@@ -813,14 +982,36 @@ class TestStorageAndCronHardening:
         ):
             cands = ac.find_candidates(now=now)
 
-        # 125 users minus 10 in-flight = 115 candidates.
-        assert len(cands) == 115
+        # 125 users minus 10 in-flight (including page-1-only u-009) minus u-124 (chunk-2 topup) = 114.
+        assert len(cands) == 114
+        cand_ids = {c.user_id for c in cands}
+        assert "u-009" not in cand_ids and "u-124" not in cand_ids
         # Every .in_("user_id", ...) was chunked <= _ID_CHUNK (100).
         assert seen_in_sizes and all(n <= ac._ID_CHUNK for _, n in seen_in_sizes)
         # First chunk of in-flight jobs paged past 500 (ranges (0, 499) and (500, 999)).
         assert (0, 499) in in_flight_ranges and (500, 999) in in_flight_ranges
         # _rows_since tie-breaks with .order("created_at").order("id").
         assert ["created_at", "id"] in rows_since_orders
+
+        # Short-circuit when all users are skipped (frozen wallets -> zero wallet_transactions queries).
+        queried_tables: list[str] = []
+
+        class _FrozenQ(_Q):
+            def execute(self):
+                queried_tables.append(self.table)
+                if self.table == "user_wallets":
+                    chunk = set(self._in.get("user_id", []))
+                    return SimpleNamespace(
+                        data=[{"user_id": uid, "balance_usd": 0, "wallet_frozen": True} for uid in chunk]
+                    )
+                if self.table == "tool_jobs" and "status" in self._in:
+                    return SimpleNamespace(data=[])
+                return super().execute()
+
+        frozen_client = SimpleNamespace(table=lambda name: _FrozenQ(name), auth=fake_client.auth)
+        with patch("shared.credits.get_service_client", return_value=frozen_client):
+            assert ac.find_candidates(now=now) == []
+        assert "wallet_transactions" not in queried_tables
 
         # Fail closed on in_flight page-budget overrun.
         monkeypatch.setattr(ac, "_MAX_IN_FLIGHT_PAGES", 1)
@@ -910,9 +1101,64 @@ class TestStorageAndCronHardening:
 
 class TestPruneRawVolumes:
     def test_tools_list_covers_all_18_raw_volumes(self):
+        import ast
+
         mod = _load_module_from_path("prune_raw_volumes_test", REPO_ROOT / "scripts/prune_raw_volumes.py")
-        for expected in ("opendde", "rfd4", "germinal", "mosaic", "boltzgen-turbo"):
-            assert expected in mod.TOOLS
+
+        def _eval_str(node: ast.AST, env: dict[str, str]) -> str | None:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value
+            if isinstance(node, ast.Name) and node.id in env:
+                return env[node.id]
+            if isinstance(node, ast.JoinedStr):
+                parts: list[str] = []
+                for val in node.values:
+                    if isinstance(val, ast.FormattedValue):
+                        sub = _eval_str(val.value, env)
+                    else:
+                        sub = _eval_str(val, env)
+                    if sub is None:
+                        return None
+                    parts.append(sub)
+                return "".join(parts)
+            return None
+
+        # Dynamically evaluate _RAW_VOLUME across every Modal app file so adding
+        # a new tool without updating scripts/prune_raw_volumes.py fails CI.
+        discovered: set[str] = set()
+        modal_files = list((REPO_ROOT / "tools").glob("*/modal_app.py")) + list(
+            (REPO_ROOT / "infrastructure" / "modal").glob("*_app.py")
+        )
+        for path in modal_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            env: dict[str, str] = {}
+            for stmt in tree.body:
+                target_name = None
+                val_node = None
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    target_name, val_node = stmt.targets[0].id, stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    target_name, val_node = stmt.target.id, stmt.value
+                if target_name is not None and val_node is not None:
+                    val = _eval_str(val_node, env)
+                    if val is not None:
+                        env[target_name] = val
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "from_name"
+                    and node.args
+                ):
+                    vol_name = _eval_str(node.args[0], env)
+                    if vol_name and vol_name.startswith("ranomics-") and vol_name.endswith("-raw"):
+                        discovered.add(vol_name[len("ranomics-"):-len("-raw")])
+
+        assert discovered == set(mod.TOOLS), (
+            f"scripts/prune_raw_volumes.py TOOLS drifted from Modal apps: "
+            f"missing={sorted(discovered - set(mod.TOOLS))} "
+            f"extra={sorted(set(mod.TOOLS) - discovered)}"
+        )
         assert len(mod.TOOLS) == 18
 
     @pytest.mark.parametrize("bad_days", [0, -5, 6])
@@ -954,14 +1200,20 @@ class TestPruneRawVolumes:
                 committed.append(self.name)
                 raise RuntimeError("commit is container-only")
 
+        def _from_name(name):
+            if name == "ranomics-lookup-err-raw":
+                raise ValueError("invalid volume name")
+            return _FakeVol(name)
+
         fake_modal = SimpleNamespace(
             exception=SimpleNamespace(NotFoundError=_NotFoundError),
-            Volume=SimpleNamespace(from_name=lambda name: _FakeVol(name)),
+            Volume=SimpleNamespace(from_name=_from_name),
         )
 
         with patch.dict(sys.modules, {"modal": fake_modal}):
-            # Uncreated volume + healthy delete -> exit 0, never calls commit().
+            # Allowed --days 7 boundary + uncreated volume + healthy delete -> exit 0, never commits.
             rc_ok = mod.main([
+                "--days", "7",
                 "--apply",
                 "--volume", "ranomics-uncreated-raw",
                 "--volume", "ranomics-ok-raw",
@@ -969,6 +1221,10 @@ class TestPruneRawVolumes:
             assert rc_ok == 0
             assert removed == ["ranomics-ok-raw:old.tar.gz"]
             assert committed == []
+
+            # Non-NotFoundError on from_name -> exit 1.
+            rc_lookup_err = mod.main(["--volume", "ranomics-lookup-err-raw"])
+            assert rc_lookup_err == 1
 
             # Real list error -> exit 1.
             rc_list_err = mod.main(["--volume", "ranomics-broken-raw"])

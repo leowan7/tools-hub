@@ -461,7 +461,9 @@ def _campaign_ids_for_user(user_id: str, client) -> list[str]:
         )
         ids.extend(r["id"] for r in rows if r.get("id"))
         if len(rows) < _CAMPAIGN_PAGE_SIZE:
-            return ids
+            # Deduplicate in order in case concurrent inserts shift an offset
+            # boundary row onto the next page.
+            return list(dict.fromkeys(ids))
         start += _CAMPAIGN_PAGE_SIZE
     raise RuntimeError(
         f"lab_campaigns lookup for {user_id} exceeded {_MAX_CAMPAIGN_PAGES} pages"

@@ -234,7 +234,7 @@ _SWEEP_LOCK_FILE = None
 
 
 def _sweep_lock_path(server) -> Path:  # noqa: ANN001
-    pid = getattr(server, "pid", None) or os.getpid()
+    pid = getattr(server, "pid", None) or os.getppid()
     return (
         Path(tempfile.gettempdir())
         / f"ranomics-webhook-sweep-{pid}-{_SWEEP_LOCK_GEN}.lock"

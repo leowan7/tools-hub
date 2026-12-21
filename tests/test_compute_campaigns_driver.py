@@ -125,18 +125,17 @@ class _Query:
             return _Result(matched)
         matched = [r for r in rows if self._match(r)]
         for col, desc in reversed(self._orders):
+            non_null = [r for r in matched if r.get(col) is not None]
+            nulls = [r for r in matched if r.get(col) is None]
             try:
-                matched = sorted(
-                    matched,
-                    key=lambda r, c=col: (r.get(c) is None, r.get(c)),
-                    reverse=desc,
+                non_null = sorted(
+                    non_null, key=lambda r, c=col: r.get(c), reverse=desc
                 )
             except TypeError:
-                matched = sorted(
-                    matched,
-                    key=lambda r, c=col: (r.get(c) is None, str(r.get(c))),
-                    reverse=desc,
+                non_null = sorted(
+                    non_null, key=lambda r, c=col: str(r.get(c)), reverse=desc
                 )
+            matched = (nulls + non_null) if desc else (non_null + nulls)
         if self._range is not None:
             start, end = self._range
             matched = matched[start:end + 1]
