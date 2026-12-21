@@ -448,13 +448,11 @@ def _resolve_addrinfo_bounded(host: str, timeout: float) -> list:
         )
     exc = box.get("error")
     if isinstance(exc, socket.gaierror):
-        raise UnsafeWebhookURLError(
-            f"webhook_url host could not be resolved: {exc}"
-        )
+        logger.warning("webhook_url DNS lookup failed for %s: %s", host, exc)
+        raise UnsafeWebhookURLError("webhook_url host could not be resolved")
     if exc is not None:
-        raise UnsafeWebhookURLError(
-            f"webhook_url host resolution failed: {exc}"
-        )
+        logger.warning("webhook_url host resolution failed for %s: %s", host, exc)
+        raise UnsafeWebhookURLError("webhook_url host resolution failed")
     return box.get("addrinfo") or []
 
 
@@ -468,7 +466,8 @@ def _resolve_and_validate_webhook_url(url: str) -> tuple[str, list[str]]:
         parsed = _urllib3_parse_url(url)
         port = parsed.port
     except (LocationParseError, ValueError) as exc:
-        raise UnsafeWebhookURLError(f"webhook_url is not a valid URL: {exc}") from exc
+        logger.warning("webhook_url failed URL parsing: %s", exc)
+        raise UnsafeWebhookURLError("webhook_url is not a valid URL") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme != "https":
         raise UnsafeWebhookURLError(
@@ -536,8 +535,13 @@ def _resolve_and_validate_webhook_url(url: str) -> tuple[str, list[str]]:
     for entry in addrinfo:
         addr = entry[4][0]
         if _is_private_or_special_ip(addr):
+            logger.warning(
+                "webhook_url host %s resolved to private or special-use IP %s",
+                host,
+                addr,
+            )
             raise UnsafeWebhookURLError(
-                f"webhook_url host resolves to a private IP ({addr})"
+                "webhook_url host resolves to a private or special-use IP"
             )
         if addr in seen:
             continue

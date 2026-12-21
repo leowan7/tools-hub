@@ -152,6 +152,7 @@ def test_auth_errors_do_not_reflect_raw_upstream_exceptions(monkeypatch):
         )
     )
     assert not res.success
+    assert res.failure_code == "auth_error"
     assert "internal-supabase-secret-leak" not in res.error_message
 
     ok_u, msg_u = auth_mod.update_password("at", "rt", "StrongPassword123!")
@@ -214,9 +215,25 @@ def test_webhook_validator_rejects_malformed_ports_and_backslashes_before_dns(
 
     dns_hits = []
     monkeypatch.setattr(wh.socket, "getaddrinfo", lambda *a, **kw: dns_hits.append(a))
-    with pytest.raises(wh.UnsafeWebhookURLError):
+    with pytest.raises(wh.UnsafeWebhookURLError) as exc_info:
         wh.validate_webhook_url_safe(bad_url)
+    assert "LocationParseError" not in str(exc_info.value)
     assert not dns_hits
+
+
+def test_webhook_validator_does_not_leak_resolved_internal_ip(monkeypatch):
+    import socket as _socket
+    from shared import webhooks as wh
+
+    monkeypatch.setattr(
+        wh.socket,
+        "getaddrinfo",
+        lambda host, port, **_kw: [(_socket.AF_INET, 0, 0, "", ("10.99.88.77", 0))],
+    )
+    with pytest.raises(wh.UnsafeWebhookURLError) as exc_info:
+        wh.validate_webhook_url_safe("https://internal.railway.internal/hook")
+    assert "10.99.88.77" not in str(exc_info.value)
+    assert "private or special-use IP" in str(exc_info.value)
 
 
 def test_webhook_session_rejects_http_and_ignores_env_proxies():
