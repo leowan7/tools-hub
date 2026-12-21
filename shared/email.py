@@ -1254,10 +1254,10 @@ def send_campaign_status_email(*, campaign, user_email: str, prev_status: str) -
 
     text_body = (
         f"Project update: {status_label}\n\n"
-        f"Your scoping request for {campaign.target_name} has moved to {status_label}.\n"
+        f"Your scoping request for {campaign.target_name or ''} has moved to {status_label}.\n"
         f"{note_text}\n"
         f"View project: {campaign_url}\n\n"
-        "Ranomics Tools — tools.ranomics.com"
+        "Ranomics Tools. tools.ranomics.com"
     )
 
     if not api_key:
