@@ -68,16 +68,25 @@ RUN python3 -m pip install --no-cache-dir \
     "pydantic>=2,<3"
 
 # ---------- Bake model weights (~6 GB) ----------
-# Pre-download HuggingFace weights so cold starts are fast.
+# Pre-download HuggingFace weights so cold starts skip the ~2-3 min download.
+# Upstream dummy YAML (`entities: [{sequence: "AAAAAA"}]`) failed schema parsing
+# before checkpoints were fetched, leaving only mols.zip (374M). Use
+# `boltzgen download all` (falling back to `boltzgen configure` on a valid spec)
+# and assert that checkpoint files are actually present in $HF_HOME.
 RUN mkdir -p $HF_HOME && \
-    echo 'entities: [{sequence: "AAAAAA"}]' > /tmp/dummy.yaml && \
-    timeout 600 boltzgen run /tmp/dummy.yaml \
-        --output /tmp/dummy_out \
-        --protocol protein-anything \
-        --num_designs 1 \
-        --budget 1 || true && \
-    rm -rf /tmp/dummy.yaml /tmp/dummy_out && \
+    (boltzgen download all || ( \
+        printf 'entities:\n  - protein:\n      id: A\n      sequence: 10\n  - protein:\n      id: B\n      sequence: AAAAAA\n' > /tmp/dummy.yaml && \
+        timeout 600 boltzgen configure /tmp/dummy.yaml \
+            --output /tmp/dummy_out \
+            --protocol protein-anything \
+            --num_designs 1 \
+            --budget 1 && \
+        rm -rf /tmp/dummy.yaml /tmp/dummy_out \
+    )) && \
     du -sh $HF_HOME && \
+    CKPT_COUNT=$(find $HF_HOME -name "*.ckpt" | wc -l) && \
+    echo "Baked checkpoints: $CKPT_COUNT" && \
+    test "$CKPT_COUNT" -ge 3 && \
     echo "Weight cache populated"
 
 # ---------- Bake PD-L1 smoke fixture (per SMOKE-TEST-SPEC.md) ----------
