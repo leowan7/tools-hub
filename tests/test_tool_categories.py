@@ -55,7 +55,7 @@ KNOWN_LOGIN_WALLED_ROUTES = {"/scout/", "/developability"}
 # the gap it covers. Empty today -- rfd4, its only ever entry, registered
 # in the commit that added its README row, and both consumers below are
 # written to hold on an empty set.
-UNREGISTERED_SLUGS: set[str] = set()
+UNREGISTERED_SLUGS: set[str] = {"mosaic"}
 
 # Matches the href of a tool-catalog card on either page. The homepage
 # uses ``home-catalog-card``, /tools uses ``catalog-card``; both put the

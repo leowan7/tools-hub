@@ -1,0 +1,1635 @@
+"""Modal entrypoint for Mosaic differentiable minibinder design.
+
+Supports two design modes using a 100% MIT code + weights stack
+(``escalante-bio/mosaic`` + Boltz-2 via ``jfold`` + SolubleMPNN):
+
+- **Mode A (``single_target``):** Epitope-targeted minibinder hallucination
+  against a target PDB/mmCIF chain and verified hotspot residues.
+- **Mode B (``contrastive``):** Paralog-selective negative design. Adds a
+  counter-target (paralog) structure into the same differentiable JAX loss so
+  every gradient step simultaneously maximizes on-target binding (contacts,
+  ipTM, low PAE) and penalizes off-target binding on the counter-target.
+
+Complete raw data capture is mandatory: ``main()`` wraps the entire run in a
+``finally:`` block that tars the complete work tree (all structures ``.cif`` /
+``.pdb``, full LxL PAE ``.npz`` + ``.json``, confidence JSONs, per-step loss
+trajectories, PSSMs, and ``config_used.json``) to ``/tmp/raw_archive.tgz`` for
+``modal_app.py`` to park on the ``ranomics-mosaic-raw`` Volume. Nothing is
+filtered or dropped inside the container.
+
+JAX / Mosaic / Gemmi are imported lazily inside GPU-execution functions so the
+payload validator, PDB/mmCIF residue-identity hotspot verifier, contrastive
+loss planner, and raw archive helpers can be unit-tested offline without GPU
+packages installed.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import math
+import os
+import re
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+import requests
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stderr,
+)
+logger = logging.getLogger("mosaic_pipeline")
+
+SMOKE_RESULTS_PATH = "/tmp/smoke_results.json"
+RAW_ARCHIVE_PATH = "/tmp/raw_archive.tgz"
+DEFAULT_BOLTZ2_CKPT_PATH = "/root/.boltz/boltz2_conf.ckpt"
+
+# Provenance metadata recorded verbatim in config_used.json.
+MOSAIC_REPO_COMMIT = "42724be8d00d0e15ccefdd611142fdc4e870ab9f"
+MOSAIC_LICENCE = "MIT"
+BOLTZ2_WEIGHTS_LICENCE = "MIT"
+SOLUBLE_MPNN_LICENCE = "MIT"
+
+# Input contract bounds
+BINDER_LENGTH_MIN = 20
+BINDER_LENGTH_MAX = 300
+MIN_NUM_DESIGNS = 1
+MAX_NUM_DESIGNS = 64
+MAX_HOTSPOTS = 64
+MIN_NEGATIVE_WEIGHT = 0.0
+MAX_NEGATIVE_WEIGHT = 5.0
+DEFAULT_NEGATIVE_WEIGHT = 0.75
+
+_AA3TO1: dict[str, str] = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M",
+}
+_AA1TO3: dict[str, str] = {v: k for k, v in _AA3TO1.items() if k != "MSE"}
+_TOKENS = "ARNDCQEGHILKMFPSTWYV"
+
+# Matches optional chain prefix, optional 1- or 3-letter residue name, and
+# integer author residue number with optional insertion code.
+# Examples: "54", "A54", "A:54", "L54", "LEU54", "A:L54", "A:LEU54", "A:54A"
+_HOTSPOT_RE = re.compile(
+    r"^(?:(?P<chain>[A-Za-z0-9])(?::)?)?"
+    r"(?:(?P<res3>[A-Za-z]{3})|(?P<res1>[A-Za-z]))?"
+    r"(?P<resseq>-?\d+)(?P<icode>[A-Za-z])?$"
+)
+
+
+# ===========================================================================
+# Data structures
+# ===========================================================================
+
+
+@dataclasses.dataclass(frozen=True)
+class ResidueInfo:
+    """One polymer residue parsed from a PDB or mmCIF structure."""
+
+    chain: str
+    author_resseq: int
+    icode: str
+    resname_3: str
+    resname_1: str
+    seq_index_0based: int
+
+
+@dataclasses.dataclass(frozen=True)
+class HotspotSpec:
+    """One parsed hotspot request prior to structure verification."""
+
+    author_resseq: int
+    chain: str | None = None
+    expected_resname_1: str | None = None
+    icode: str = ""
+    raw: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class ResolvedHotspot:
+    """A hotspot verified against the uploaded target/counter-target structure."""
+
+    chain: str
+    author_resseq: int
+    icode: str
+    resname_3: str
+    resname_1: str
+    target_seq_idx_0based: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+# ===========================================================================
+# Result writer, fail-fast, and raw work-tree archiving
+# ===========================================================================
+
+
+def _write_result(payload: dict[str, Any]) -> None:
+    try:
+        with open(SMOKE_RESULTS_PATH, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, default=str)
+    except OSError as exc:
+        logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
+
+
+def _fail(
+    bucket: str,
+    check: str,
+    detail: str,
+    runtime_seconds: int | None = None,
+) -> None:
+    logger.error("pipeline FAILED at %s/%s: %s", bucket, check, detail)
+    payload: dict[str, Any] = {
+        "status": "FAILED",
+        "error": {"bucket": bucket, "check": check, "detail": detail},
+        "tier": os.environ.get("JOB_TIER", ""),
+        "provider_job_id": os.environ.get("JOB_ID", ""),
+    }
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = runtime_seconds
+    _write_result(payload)
+    sys.exit(1)
+
+
+def _ship_raw(work_dir: Path, dest: str | None = None) -> bool:
+    """Tar the COMPLETE work tree to ``dest`` before the work dir is destroyed.
+
+    Unconditional, best-effort, never raises. Refuses to write inside
+    ``work_dir`` (which would be self-referential) and removes any partial
+    archive on failure so ``modal_app.py`` never parks a truncated tarball.
+    Returns True if the archive was created successfully, False otherwise.
+    """
+    dst: str | None = None
+    try:
+        if dest is None:
+            dest = RAW_ARCHIVE_PATH
+        src = os.path.abspath(str(work_dir))
+        if not os.path.isdir(src):
+            logger.warning("[raw] no work dir to archive: %s", src)
+            return False
+        dst = os.path.abspath(dest)
+        if dst == src or dst.startswith(src + os.sep):
+            logger.warning(
+                "[raw] refusing to archive: dest %s is inside work_dir %s",
+                dst,
+                src,
+            )
+            return False
+        with tarfile.open(dst, "w:gz") as tf:
+            tf.add(src, arcname=os.path.basename(src.rstrip(os.sep)) or "work")
+        logger.info(
+            "[raw] archived %s -> %s (%.2f MB)",
+            src,
+            dst,
+            os.path.getsize(dst) / 1e6,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[raw] capture failed (non-fatal): %s: %s", type(exc).__name__, exc
+        )
+        try:
+            if dst is not None and os.path.exists(dst):
+                os.remove(dst)
+        except OSError:
+            pass
+        return False
+
+
+# ===========================================================================
+# Heartbeat + upload helpers
+# ===========================================================================
+
+
+def _heartbeat_url(webhook_url: str) -> str:
+    parsed = urlparse(webhook_url)
+    return urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+
+
+def send_heartbeat(
+    webhook_url: str,
+    job_id: str,
+    stage: str,
+    designs_completed: int = 0,
+    designs_total: int = 0,
+    new_candidate: dict[str, Any] | None = None,
+) -> None:
+    if not webhook_url:
+        return
+    body: dict[str, Any] = {
+        "job_id": job_id,
+        "stage": stage,
+        "designs_completed": int(designs_completed),
+        "designs_total": int(designs_total),
+    }
+    if isinstance(new_candidate, dict):
+        body["new_candidate"] = new_candidate
+        body["job_token"] = os.environ.get("JOB_TOKEN", "")
+    try:
+        resp = requests.post(_heartbeat_url(webhook_url), json=body, timeout=10)
+        logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Heartbeat failed (%s): %s", stage, exc)
+
+
+def request_upload_urls(
+    upload_endpoint: str, job_token: str, filenames: list[str]
+) -> dict[str, str]:
+    resp = requests.post(
+        upload_endpoint,
+        json={"filenames": filenames},
+        headers={"Authorization": f"Bearer {job_token}"},
+        timeout=30,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"upload_urls request failed: HTTP {resp.status_code} {resp.text[:200]}"
+        )
+    return resp.json()["urls"]
+
+
+def upload_file(url: str, data: bytes, content_type: str) -> None:
+    resp = requests.put(
+        url, data=data, headers={"Content-Type": content_type}, timeout=120
+    )
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(
+            f"upload failed: HTTP {resp.status_code} {resp.text[:200]}"
+        )
+
+
+# ===========================================================================
+# Pure-Python PDB / mmCIF chain residue extraction (offline-testable)
+# ===========================================================================
+
+
+def _tokenize_cif_line(line: str) -> list[str]:
+    tokens: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i].isspace():
+            i += 1
+            continue
+        if line[i] == "#":
+            break
+        if line[i] in "'\"":
+            quote = line[i]
+            i += 1
+            start = i
+            while i < n:
+                if line[i] == quote and (i + 1 >= n or line[i + 1].isspace()):
+                    break
+                i += 1
+            tokens.append(line[start:i])
+            i += 1
+            continue
+        start = i
+        while i < n and not line[i].isspace():
+            i += 1
+        tokens.append(line[start:i])
+    return tokens
+
+
+def _extract_residues_from_pdb(text: str, chain_id: str) -> list[ResidueInfo]:
+    """Extract ordered polymer CA residues for ``chain_id`` from PDB text.
+
+    Preserves the file's exact author residue numbering (``resseq``, ``icode``)
+    and never renumbers or silently offsets.
+    """
+    seen: set[tuple[int, str]] = set()
+    residues: list[ResidueInfo] = []
+    for line in text.splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        rec = line[:6]
+        if rec not in ("ATOM  ", "HETATM"):
+            continue
+        if len(line) < 27:
+            continue
+        atom_name = line[12:16].strip()
+        if atom_name != "CA":
+            continue
+        resname = line[17:20].strip().upper()
+        if rec == "HETATM" and resname != "MSE":
+            continue
+        ch = line[21:22].strip()
+        if ch != chain_id:
+            continue
+        resseq_str = line[22:26].strip()
+        icode = line[26:27].strip()
+        try:
+            resseq = int(resseq_str)
+        except ValueError as exc:
+            raise ValueError(
+                f"Non-integer PDB residue number {resseq_str!r} in chain {chain_id}"
+            ) from exc
+        key = (resseq, icode)
+        if key in seen:
+            continue
+        seen.add(key)
+        aa1 = _AA3TO1.get(resname, "X")
+        residues.append(
+            ResidueInfo(
+                chain=chain_id,
+                author_resseq=resseq,
+                icode=icode,
+                resname_3=resname,
+                resname_1=aa1,
+                seq_index_0based=len(residues),
+            )
+        )
+    return residues
+
+
+def _extract_residues_from_cif(text: str, chain_id: str) -> list[ResidueInfo]:
+    """Extract ordered polymer CA residues for ``chain_id`` from mmCIF text."""
+    lines = text.splitlines()
+    i = 0
+    rows: list[dict[str, str]] = []
+    while i < len(lines):
+        if lines[i].strip().lower() != "loop_":
+            i += 1
+            continue
+        tags: list[str] = []
+        j = i + 1
+        while j < len(lines) and lines[j].strip().startswith("_"):
+            tags.append(lines[j].strip().split()[0])
+            j += 1
+        if not any(t.startswith("_atom_site.") for t in tags):
+            i = j
+            continue
+        fields = [t.split(".", 1)[1] for t in tags]
+        tokens: list[str] = []
+        while j < len(lines):
+            s = lines[j].strip()
+            if not s or s.startswith("#"):
+                j += 1
+                continue
+            low = s.lower()
+            if s.startswith("_") or low == "loop_" or low.startswith("data_"):
+                break
+            tokens.extend(_tokenize_cif_line(lines[j]))
+            j += 1
+        if not tokens or len(tokens) % len(fields) != 0:
+            raise ValueError(
+                f"Malformed _atom_site loop: {len(tokens)} values for {len(fields)} columns"
+            )
+        rows = [
+            dict(zip(fields, tokens[k : k + len(fields)]))
+            for k in range(0, len(tokens), len(fields))
+        ]
+        break
+
+    if not rows:
+        raise ValueError("No _atom_site loop found in mmCIF structure")
+
+    seen: set[tuple[int, str]] = set()
+    residues: list[ResidueInfo] = []
+    first_model: str | None = None
+    for row in rows:
+        model_num = row.get("pdbx_PDB_model_num", "1")
+        if first_model is None:
+            first_model = model_num
+        elif model_num != first_model:
+            continue
+        if row.get("label_atom_id", "").strip() != "CA":
+            continue
+        label_seq = row.get("label_seq_id", "")
+        if label_seq in ("", ".", "?"):
+            continue
+        ch = row.get("auth_asym_id") or row.get("label_asym_id", "")
+        if ch != chain_id:
+            continue
+        raw_auth = row.get("auth_seq_id", "")
+        if raw_auth in ("", ".", "?"):
+            raw_auth = label_seq
+        try:
+            resseq = int(raw_auth)
+        except ValueError as exc:
+            raise ValueError(
+                f"Non-integer mmCIF auth_seq_id {raw_auth!r} in chain {chain_id}"
+            ) from exc
+        icode = row.get("pdbx_PDB_ins_code", "")
+        if icode in (".", "?"):
+            icode = ""
+        key = (resseq, icode)
+        if key in seen:
+            continue
+        seen.add(key)
+        resname = row.get("label_comp_id", "UNK").strip().upper()
+        aa1 = _AA3TO1.get(resname, "X")
+        residues.append(
+            ResidueInfo(
+                chain=chain_id,
+                author_resseq=resseq,
+                icode=icode,
+                resname_3=resname,
+                resname_1=aa1,
+                seq_index_0based=len(residues),
+            )
+        )
+    return residues
+
+
+def extract_chain_residues(structure_path: Path, chain_id: str) -> list[ResidueInfo]:
+    """Read a PDB or mmCIF file and return ordered polymer residues for ``chain_id``."""
+    text = structure_path.read_text(encoding="utf-8", errors="replace")
+    is_cif = "_atom_site." in text or any(
+        line.lstrip().lower().startswith("data_") for line in text.splitlines()[:40]
+    )
+    residues = (
+        _extract_residues_from_cif(text, chain_id)
+        if is_cif
+        else _extract_residues_from_pdb(text, chain_id)
+    )
+    if not residues:
+        raise ValueError(
+            f"Chain {chain_id!r} not found or contains no polymer CA residues in "
+            f"{structure_path.name}"
+        )
+    return residues
+
+
+# ===========================================================================
+# Hotspot parsing + residue-identity verification (never silently offsets)
+# ===========================================================================
+
+
+def _normalize_resname_to_1(resname: str) -> str:
+    r = resname.strip().upper()
+    if len(r) == 1 and r in _TOKENS:
+        return r
+    if len(r) == 3 and r in _AA3TO1:
+        return _AA3TO1[r]
+    raise ValueError(f"Unknown amino acid residue identity: {resname!r}")
+
+
+def parse_hotspot_specs(raw_hotspots: Any) -> list[HotspotSpec]:
+    """Parse ``hotspot_residues`` into structured ``HotspotSpec`` objects.
+
+    Accepted input forms:
+    - ``None`` or empty list/string -> ``[]``
+    - List of ints: ``[54, 57, 58]``
+    - Comma/whitespace-separated string: ``"54, 57, 58"`` or ``"A54,A57"`` or
+      ``"A:L54,A:LEU57"``
+    - List of strings: ``["A54", "A:57", "L58", "A:LEU61"]``
+    - List of dicts: ``[{"resseq": 54, "chain": "A", "resname": "LEU"}]``
+    """
+    if raw_hotspots is None:
+        return []
+    if isinstance(raw_hotspots, str):
+        stripped = raw_hotspots.strip()
+        if not stripped:
+            return []
+        items: list[Any] = [tok for tok in re.split(r"[,\s]+", stripped) if tok]
+    elif isinstance(raw_hotspots, (list, tuple)):
+        items = list(raw_hotspots)
+    else:
+        raise ValueError(
+            f"hotspot_residues must be a list or comma-separated string, got {type(raw_hotspots).__name__}"
+        )
+
+    if len(items) > MAX_HOTSPOTS:
+        raise ValueError(
+            f"Too many hotspot_residues ({len(items)} > max {MAX_HOTSPOTS})"
+        )
+
+    specs: list[HotspotSpec] = []
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError(f"Invalid hotspot entry (bool): {item!r}")
+        if isinstance(item, int):
+            specs.append(HotspotSpec(author_resseq=item, raw=str(item)))
+            continue
+        if isinstance(item, dict):
+            if "resseq" not in item:
+                raise ValueError(f"Hotspot dict missing 'resseq': {item!r}")
+            resseq_val = item["resseq"]
+            if isinstance(resseq_val, bool) or not isinstance(resseq_val, int):
+                raise ValueError(f"Hotspot dict 'resseq' must be int: {item!r}")
+            ch = item.get("chain")
+            if ch is not None:
+                ch = str(ch).strip() or None
+            exp_aa = (
+                _normalize_resname_to_1(str(item["resname"]))
+                if item.get("resname") is not None
+                else None
+            )
+            icode = str(item.get("icode", "")).strip()
+            specs.append(
+                HotspotSpec(
+                    author_resseq=resseq_val,
+                    chain=ch,
+                    expected_resname_1=exp_aa,
+                    icode=icode,
+                    raw=json.dumps(item, sort_keys=True),
+                )
+            )
+            continue
+        if isinstance(item, str):
+            tok = item.strip()
+            if not tok:
+                continue
+            # Handle bare integer string first
+            if re.fullmatch(r"-?\d+", tok):
+                specs.append(HotspotSpec(author_resseq=int(tok), raw=tok))
+                continue
+            # Disambiguate "A54" (chain A, res 54) vs "L54" (Leu 54) vs "A:L54":
+            # If there is an explicit colon, the left side is strictly the chain.
+            if ":" in tok:
+                chain_part, rest = tok.split(":", 1)
+                chain_part = chain_part.strip()
+                rest = rest.strip()
+                if not chain_part or len(chain_part) != 1:
+                    raise ValueError(f"Invalid chain qualifier in hotspot {tok!r}")
+                m = re.fullmatch(
+                    r"(?:(?P<res3>[A-Za-z]{3})|(?P<res1>[A-Za-z]))?(?P<resseq>-?\d+)(?P<icode>[A-Za-z])?",
+                    rest,
+                )
+                if not m:
+                    raise ValueError(f"Unparseable hotspot token: {tok!r}")
+                exp_aa = None
+                if m.group("res3"):
+                    exp_aa = _normalize_resname_to_1(m.group("res3"))
+                elif m.group("res1"):
+                    exp_aa = _normalize_resname_to_1(m.group("res1"))
+                specs.append(
+                    HotspotSpec(
+                        author_resseq=int(m.group("resseq")),
+                        chain=chain_part,
+                        expected_resname_1=exp_aa,
+                        icode=m.group("icode") or "",
+                        raw=tok,
+                    )
+                )
+                continue
+
+            # No colon:
+            # - 3-letter prefix (e.g. "LEU54") -> residue identity, no chain
+            # - 1-letter prefix + 3-letter prefix (e.g. "ALEU54") -> chain + res3
+            # - 1-letter prefix + int (e.g. "A54") -> chain qualifier (standard PDB convention)
+            m_ch_res3 = re.fullmatch(
+                r"(?P<chain>[A-Za-z0-9])(?P<res3>[A-Za-z]{3})(?P<resseq>-?\d+)(?P<icode>[A-Za-z])?",
+                tok,
+            )
+            if m_ch_res3 and m_ch_res3.group("res3").upper() in _AA3TO1:
+                specs.append(
+                    HotspotSpec(
+                        author_resseq=int(m_ch_res3.group("resseq")),
+                        chain=m_ch_res3.group("chain"),
+                        expected_resname_1=_normalize_resname_to_1(m_ch_res3.group("res3")),
+                        icode=m_ch_res3.group("icode") or "",
+                        raw=tok,
+                    )
+                )
+                continue
+
+            m_res3 = re.fullmatch(
+                r"(?P<res3>[A-Za-z]{3})(?P<resseq>-?\d+)(?P<icode>[A-Za-z])?",
+                tok,
+            )
+            if m_res3 and m_res3.group("res3").upper() in _AA3TO1:
+                specs.append(
+                    HotspotSpec(
+                        author_resseq=int(m_res3.group("resseq")),
+                        chain=None,
+                        expected_resname_1=_normalize_resname_to_1(m_res3.group("res3")),
+                        icode=m_res3.group("icode") or "",
+                        raw=tok,
+                    )
+                )
+                continue
+
+            m_ch = re.fullmatch(
+                r"(?P<chain>[A-Za-z0-9])(?P<resseq>-?\d+)(?P<icode>[A-Za-z])?",
+                tok,
+            )
+            if m_ch:
+                specs.append(
+                    HotspotSpec(
+                        author_resseq=int(m_ch.group("resseq")),
+                        chain=m_ch.group("chain"),
+                        expected_resname_1=None,
+                        icode=m_ch.group("icode") or "",
+                        raw=tok,
+                    )
+                )
+                continue
+
+            raise ValueError(f"Unparseable hotspot token: {tok!r}")
+
+        raise ValueError(
+            f"Unsupported hotspot entry type {type(item).__name__}: {item!r}"
+        )
+
+    return specs
+
+
+def resolve_and_verify_hotspots(
+    specs: list[HotspotSpec],
+    target_chain: str,
+    chain_residues: list[ResidueInfo],
+    expected_identities: dict[int | str, str] | None = None,
+) -> list[ResolvedHotspot]:
+    """Verify every hotspot against the structure's author numbering & residue identity.
+
+    NEVER silently offsets ``author_resseq`` (e.g., never assumes ``index = resseq - 1``).
+    Instead maps each author ``(resseq, icode)`` directly to the residue's actual
+    0-based index in ``chain_residues`` (which is what Mosaic's
+    ``sp.BinderTargetContact(epitope_idx=...)`` consumes).
+
+    Raises ``ValueError`` on:
+    - Chain qualifier mismatch against ``target_chain``
+    - Missing author residue number in ``chain_residues``
+    - Residue identity mismatch (from inline spec like ``A:L54`` / ``LEU54`` or
+      from ``expected_identities`` mapping)
+    - Duplicate resolved hotspot positions
+    """
+    if not chain_residues:
+        raise ValueError(f"No residues provided for chain {target_chain!r}")
+
+    by_key: dict[tuple[int, str], ResidueInfo] = {
+        (r.author_resseq, r.icode): r for r in chain_residues
+    }
+    norm_identities: dict[int, str] = {}
+    if expected_identities:
+        for k, v in expected_identities.items():
+            norm_identities[int(k)] = _normalize_resname_to_1(str(v))
+
+    avail_nums = [r.author_resseq for r in chain_residues]
+    avail_range = f"{min(avail_nums)}..{max(avail_nums)} ({len(chain_residues)} residues)"
+
+    resolved: list[ResolvedHotspot] = []
+    seen_indices: set[int] = set()
+
+    for spec in specs:
+        if spec.chain is not None and spec.chain != target_chain:
+            raise ValueError(
+                f"Hotspot {spec.raw!r} specifies chain {spec.chain!r}, "
+                f"which does not match target_chain {target_chain!r}"
+            )
+        key = (spec.author_resseq, spec.icode)
+        if key not in by_key:
+            raise ValueError(
+                f"Hotspot {spec.raw!r} (author residue {spec.author_resseq}{spec.icode}) "
+                f"not found on chain {target_chain!r} (available author range: {avail_range}). "
+                "Refusing to silently offset numbering."
+            )
+        res = by_key[key]
+
+        exp_aa = spec.expected_resname_1
+        if spec.author_resseq in norm_identities:
+            dict_aa = norm_identities[spec.author_resseq]
+            if exp_aa is not None and exp_aa != dict_aa:
+                raise ValueError(
+                    f"Conflicting expected identities for residue {spec.author_resseq}: "
+                    f"spec={exp_aa!r} vs hotspot_identities={dict_aa!r}"
+                )
+            exp_aa = dict_aa
+
+        if exp_aa is not None and res.resname_1 != exp_aa:
+            raise ValueError(
+                f"Hotspot residue identity mismatch at {target_chain}:{spec.author_resseq}{spec.icode}: "
+                f"expected {exp_aa} ({_AA1TO3.get(exp_aa, exp_aa)}), "
+                f"but structure has {res.resname_1} ({res.resname_3}). "
+                "Check PDB numbering offset before running."
+            )
+
+        if res.seq_index_0based in seen_indices:
+            raise ValueError(
+                f"Duplicate hotspot residue {target_chain}:{spec.author_resseq}{spec.icode}"
+            )
+        seen_indices.add(res.seq_index_0based)
+        resolved.append(
+            ResolvedHotspot(
+                chain=res.chain,
+                author_resseq=res.author_resseq,
+                icode=res.icode,
+                resname_3=res.resname_3,
+                resname_1=res.resname_1,
+                target_seq_idx_0based=res.seq_index_0based,
+            )
+        )
+
+    return resolved
+
+
+# ===========================================================================
+# Payload validation & contrastive loss configuration assembly
+# ===========================================================================
+
+
+def _parse_binder_length(raw: Any) -> tuple[int, int]:
+    if isinstance(raw, bool):
+        raise ValueError("binder_length must be an int or [min, max], not bool")
+    if isinstance(raw, int):
+        lo = hi = raw
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in raw):
+            raise ValueError(f"binder_length range entries must be ints, got {raw!r}")
+        lo, hi = int(raw[0]), int(raw[1])
+    else:
+        raise ValueError(
+            f"binder_length must be an int or [min, max] pair, got {raw!r}"
+        )
+    if lo < BINDER_LENGTH_MIN or hi > BINDER_LENGTH_MAX or lo > hi:
+        raise ValueError(
+            f"binder_length [{lo}, {hi}] out of bounds "
+            f"[{BINDER_LENGTH_MIN}, {BINDER_LENGTH_MAX}] or min > max"
+        )
+    return (lo, hi)
+
+
+def _require_explicit_int_seed(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"seed must be an explicit integer (not None/bool/str/float), got {raw!r}"
+        )
+    if raw < 0 or raw > 2**31 - 1:
+        raise ValueError(f"seed must be in [0, 2^31 - 1], got {raw}")
+    return raw
+
+
+def _float_param(params: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    val = params.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{key} must be numeric, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f) or f < lo or f > hi:
+        raise ValueError(f"{key}={f} out of allowed range [{lo}, {hi}]")
+    return f
+
+
+def _int_param(params: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    val = params.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{key} must be an integer, got {val!r}")
+    if val < lo or val > hi:
+        raise ValueError(f"{key}={val} out of allowed range [{lo}, {hi}]")
+    return val
+
+
+def validate_job_spec(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a Mosaic Modal payload / ``job_spec``.
+
+    Supports both Mode A (single-target epitope-targeted minibinder
+    hallucination) and Mode B (paralog-selective contrastive negative design).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Payload must be a JSON object")
+
+    spec = payload.get("job_spec")
+    if spec is None:
+        spec = payload
+    if not isinstance(spec, dict):
+        raise ValueError("job_spec must be a JSON object")
+
+    params = spec.get("parameters") if isinstance(spec.get("parameters"), dict) else {}
+
+    def _get(key: str, default: Any = None) -> Any:
+        if key in spec and spec[key] is not None:
+            return spec[key]
+        if key in params and params[key] is not None:
+            return params[key]
+        if key in payload and payload[key] is not None:
+            return payload[key]
+        return default
+
+    input_url = str(_get("input_presigned_url", "") or "").strip()
+    if not input_url:
+        raise ValueError("input_presigned_url is required")
+
+    target_chain = str(_get("target_chain", "A") or "A").strip()
+    if not target_chain or len(target_chain) != 1:
+        raise ValueError(f"target_chain must be a single chain ID, got {target_chain!r}")
+
+    hotspot_specs = parse_hotspot_specs(_get("hotspot_residues"))
+    hotspot_identities = _get("hotspot_identities")
+    if hotspot_identities is not None and not isinstance(hotspot_identities, dict):
+        raise ValueError("hotspot_identities must be a dict mapping resseq -> AA")
+
+    binder_len_range = _parse_binder_length(_get("binder_length", [60, 90]))
+    num_designs = _int_param(
+        {"num_designs": _get("num_designs", 4)},
+        "num_designs",
+        4,
+        MIN_NUM_DESIGNS,
+        MAX_NUM_DESIGNS,
+    )
+    seed = _require_explicit_int_seed(_get("seed"))
+
+    no_cys_raw = _get("no_cys", True)
+    if not isinstance(no_cys_raw, bool):
+        raise ValueError(f"no_cys must be a boolean, got {no_cys_raw!r}")
+
+    use_msa_raw = _get("use_msa", False)
+    if not isinstance(use_msa_raw, bool):
+        raise ValueError(f"use_msa must be a boolean, got {use_msa_raw!r}")
+
+    use_mpnn_raw = _get("use_mpnn", True)
+    if not isinstance(use_mpnn_raw, bool):
+        raise ValueError(f"use_mpnn must be a boolean, got {use_mpnn_raw!r}")
+
+    # Mode B: optional paralog counter-target contrastive negative design
+    counter_url = str(_get("counter_target_presigned_url", "") or "").strip()
+    mode = "contrastive" if counter_url else "single_target"
+    counter_chain = str(_get("counter_target_chain", "A") or "A").strip()
+    if mode == "contrastive" and (not counter_chain or len(counter_chain) != 1):
+        raise ValueError(
+            f"counter_target_chain must be a single chain ID, got {counter_chain!r}"
+        )
+    counter_hotspot_specs = (
+        parse_hotspot_specs(_get("counter_hotspot_residues"))
+        if mode == "contrastive"
+        else []
+    )
+    counter_hotspot_identities = _get("counter_hotspot_identities")
+    if counter_hotspot_identities is not None and not isinstance(
+        counter_hotspot_identities, dict
+    ):
+        raise ValueError(
+            "counter_hotspot_identities must be a dict mapping resseq -> AA"
+        )
+
+    negative_weight: float | None = None
+    if mode == "contrastive":
+        raw_nw = _get("negative_weight", DEFAULT_NEGATIVE_WEIGHT)
+        negative_weight = _float_param(
+            {"negative_weight": raw_nw},
+            "negative_weight",
+            DEFAULT_NEGATIVE_WEIGHT,
+            MIN_NEGATIVE_WEIGHT,
+            MAX_NEGATIVE_WEIGHT,
+        )
+        if negative_weight <= 0.0:
+            raise ValueError(
+                f"negative_weight must be > 0 in contrastive mode, got {negative_weight}"
+            )
+    elif _get("negative_weight") is not None:
+        # Allow explicit 0.0 when no counter-target is supplied, reject > 0 without URL
+        nw_check = _float_param(
+            {"negative_weight": _get("negative_weight")},
+            "negative_weight",
+            0.0,
+            0.0,
+            MAX_NEGATIVE_WEIGHT,
+        )
+        if nw_check > 0.0:
+            raise ValueError(
+                "negative_weight > 0 requires counter_target_presigned_url"
+            )
+
+    merged_opt = {**params, **spec}
+    opt = {
+        "n_steps": _int_param(merged_opt, "n_steps", 75, 1, 500),
+        "sharpen_steps": _int_param(merged_opt, "sharpen_steps", 50, 0, 500),
+        "stepsize": _float_param(merged_opt, "stepsize", 0.1, 1e-4, 10.0),
+        "sharpen_stepsize": _float_param(merged_opt, "sharpen_stepsize", 0.5, 1e-4, 10.0),
+        "sharpen_scale": _float_param(merged_opt, "sharpen_scale", 1.5, 1.0, 5.0),
+        "target_contact_weight": _float_param(
+            merged_opt, "target_contact_weight", 2.0, 0.0, 20.0
+        ),
+        "within_binder_contact_weight": _float_param(
+            merged_opt, "within_binder_contact_weight", 1.0, 0.0, 20.0
+        ),
+        "iptm_weight": _float_param(merged_opt, "iptm_weight", 1.0, 0.0, 20.0),
+        "pae_weight": _float_param(merged_opt, "pae_weight", 0.05, 0.0, 10.0),
+        "mpnn_weight": _float_param(merged_opt, "mpnn_weight", 5.0, 0.0, 50.0),
+        "mpnn_temp": _float_param(merged_opt, "mpnn_temp", 0.01, 1e-4, 2.0),
+        "counter_contact_weight": _float_param(
+            merged_opt, "counter_contact_weight", 2.0, 0.0, 20.0
+        ),
+        "counter_iptm_weight": _float_param(
+            merged_opt, "counter_iptm_weight", 1.0, 0.0, 20.0
+        ),
+        "counter_pae_weight": _float_param(
+            merged_opt, "counter_pae_weight", 0.05, 0.0, 10.0
+        ),
+    }
+
+    return {
+        "mode": mode,
+        "input_presigned_url": input_url,
+        "target_chain": target_chain,
+        "hotspot_specs": hotspot_specs,
+        "hotspot_identities": hotspot_identities,
+        "binder_length_min": binder_len_range[0],
+        "binder_length_max": binder_len_range[1],
+        "num_designs": num_designs,
+        "seed": seed,
+        "no_cys": no_cys_raw,
+        "use_msa": use_msa_raw,
+        "use_mpnn": use_mpnn_raw,
+        "counter_target_presigned_url": counter_url or None,
+        "counter_target_chain": counter_chain if mode == "contrastive" else None,
+        "counter_hotspot_specs": counter_hotspot_specs,
+        "counter_hotspot_identities": counter_hotspot_identities,
+        "negative_weight": negative_weight,
+        "optimization": opt,
+    }
+
+
+def build_loss_plan(
+    config: dict[str, Any],
+    target_hotspots: list[ResolvedHotspot],
+    counter_hotspots: list[ResolvedHotspot] | None = None,
+) -> dict[str, Any]:
+    """Assemble the deterministic, inspectable Mosaic differentiable loss plan.
+
+    In Mode A (``single_target``):
+        L_total(x) = L_on_target(x)
+
+    In Mode B (``contrastive``):
+        L_total(x) = L_on_target(x) - negative_weight * L_off_target_binding(x)
+
+    Because ``BinderTargetContact`` returns ``-log_p_contact`` (negative when
+    bound), ``IPTMLoss`` returns ``-ipTM`` (negative when bound), and
+    ``BinderTargetPAE`` returns ``+PAE`` (small when bound), subtracting
+    ``negative_weight * L_off_target_binding`` actively penalizes off-target
+    contacts and off-target ipTM while rewarding higher off-target PAE in the
+    exact same JAX gradient step.
+    """
+    opt = config["optimization"]
+    target_epitope_idx = (
+        [h.target_seq_idx_0based for h in target_hotspots] if target_hotspots else None
+    )
+
+    on_target_terms: list[dict[str, Any]] = []
+    if opt["target_contact_weight"] > 0:
+        on_target_terms.append(
+            {
+                "term": "BinderTargetContact",
+                "weight": opt["target_contact_weight"],
+                "epitope_idx": target_epitope_idx,
+            }
+        )
+    if opt["within_binder_contact_weight"] > 0:
+        on_target_terms.append(
+            {
+                "term": "WithinBinderContact",
+                "weight": opt["within_binder_contact_weight"],
+            }
+        )
+    if opt["iptm_weight"] > 0:
+        on_target_terms.append(
+            {"term": "IPTMLoss", "weight": opt["iptm_weight"]}
+        )
+    if opt["pae_weight"] > 0:
+        on_target_terms.append(
+            {"term": "BinderTargetPAE", "weight": opt["pae_weight"]}
+        )
+    if config["use_mpnn"] and opt["mpnn_weight"] > 0:
+        on_target_terms.append(
+            {
+                "term": "InverseFoldingSequenceRecovery",
+                "model": "SolubleMPNN (soluble_v_48_020)",
+                "weight": opt["mpnn_weight"],
+                "temp": opt["mpnn_temp"],
+            }
+        )
+
+    plan: dict[str, Any] = {
+        "mode": config["mode"],
+        "no_cys": config["no_cys"],
+        "sequence_alphabet_dim": 19 if config["no_cys"] else 20,
+        "on_target": {
+            "sign": +1.0,
+            "epitope_idx": target_epitope_idx,
+            "terms": on_target_terms,
+        },
+        "off_target": None,
+    }
+
+    if config["mode"] == "contrastive":
+        neg_w = float(config["negative_weight"])
+        counter_epitope_idx = (
+            [h.target_seq_idx_0based for h in counter_hotspots]
+            if counter_hotspots
+            else None
+        )
+        off_terms: list[dict[str, Any]] = []
+        if opt["counter_contact_weight"] > 0:
+            off_terms.append(
+                {
+                    "term": "BinderTargetContact",
+                    "weight": opt["counter_contact_weight"],
+                    "epitope_idx": counter_epitope_idx,
+                }
+            )
+        if opt["counter_iptm_weight"] > 0:
+            off_terms.append(
+                {"term": "IPTMLoss", "weight": opt["counter_iptm_weight"]}
+            )
+        if opt["counter_pae_weight"] > 0:
+            off_terms.append(
+                {"term": "BinderTargetPAE", "weight": opt["counter_pae_weight"]}
+            )
+        plan["off_target"] = {
+            "sign": -neg_w,
+            "negative_weight": neg_w,
+            "epitope_idx": counter_epitope_idx,
+            "terms": off_terms,
+        }
+
+    return plan
+
+
+# ===========================================================================
+# GPU runtime: Mosaic + Boltz-2 + SolubleMPNN instantiation and execution
+# ===========================================================================
+
+
+def _instantiate_mosaic_loss(
+    loss_plan: dict[str, Any],
+    model: Any,
+    target_features: Any,
+    counter_features: Any | None = None,
+    mpnn: Any | None = None,
+) -> Any:
+    """Instantiate a live Mosaic JAX ``LossTerm`` / ``LinearCombination`` from ``loss_plan``."""
+    import jax.numpy as jnp
+    import mosaic.losses.structure_prediction as sp
+    from mosaic.losses.protein_mpnn import InverseFoldingSequenceRecovery
+    from mosaic.losses.transformations import NoCys
+
+    def _build_inner(terms: list[dict[str, Any]]) -> Any:
+        acc = None
+        for entry in terms:
+            name = entry["term"]
+            w = float(entry["weight"])
+            if name == "BinderTargetContact":
+                t = sp.BinderTargetContact(epitope_idx=entry.get("epitope_idx"))
+            elif name == "WithinBinderContact":
+                t = sp.WithinBinderContact()
+            elif name == "IPTMLoss":
+                t = sp.IPTMLoss()
+            elif name == "BinderTargetPAE":
+                t = sp.BinderTargetPAE()
+            elif name == "InverseFoldingSequenceRecovery":
+                if mpnn is None:
+                    raise RuntimeError("MPNN term requested but mpnn model is None")
+                t = InverseFoldingSequenceRecovery(
+                    mpnn, temp=jnp.array(float(entry["temp"]))
+                )
+            else:
+                raise ValueError(f"Unknown Mosaic loss term: {name!r}")
+            weighted = w * t
+            acc = weighted if acc is None else (acc + weighted)
+        if acc is None:
+            raise ValueError("Loss plan has no active terms")
+        return acc
+
+    on_target_inner = _build_inner(loss_plan["on_target"]["terms"])
+    total_loss = model.build_loss(loss=on_target_inner, features=target_features)
+
+    if loss_plan["mode"] == "contrastive":
+        if counter_features is None:
+            raise RuntimeError(
+                "Contrastive loss plan requires counter_features"
+            )
+        off_cfg = loss_plan["off_target"]
+        off_target_inner = _build_inner(off_cfg["terms"])
+        off_target_loss = model.build_loss(
+            loss=off_target_inner, features=counter_features
+        )
+        total_loss = total_loss - float(off_cfg["negative_weight"]) * off_target_loss
+
+    if loss_plan["no_cys"]:
+        total_loss = NoCys(total_loss)
+
+    return total_loss
+
+
+def _download_structure(url_or_path: str, dest: Path, label: str) -> Path:
+    if os.path.isfile(url_or_path):
+        dest.write_bytes(Path(url_or_path).read_bytes())
+        return dest
+    try:
+        with requests.get(url_or_path, stream=True, timeout=120) as resp:
+            resp.raise_for_status()
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=32768):
+                    if chunk:
+                        fh.write(chunk)
+    except Exception as exc:  # noqa: BLE001
+        _fail("input", f"download_{label}", f"{label} structure download failed: {exc}")
+    if not dest.is_file() or dest.stat().st_size < 100:
+        _fail("input", f"download_{label}", f"downloaded {label} structure is empty or tiny")
+    return dest
+
+
+def _extract_scalar_metrics(aux: Any) -> dict[str, float]:
+    """Flatten JAX pytree ``aux`` to plain JSON-serializable scalar floats."""
+    import jax
+
+    out: dict[str, float] = {}
+    for path, leaf in jax.tree_util.tree_leaves_with_path(aux):
+        val: float | None = None
+        if isinstance(leaf, (int, float)):
+            val = float(leaf)
+        elif hasattr(leaf, "shape") and getattr(leaf, "shape") == ():
+            try:
+                val = float(leaf)
+            except Exception:  # noqa: BLE001
+                val = None
+        if val is not None and math.isfinite(val):
+            key_str = jax.tree_util.keystr(path, simple=True, separator=".").strip(".")
+            out[key_str or "value"] = val
+    return out
+
+
+def _save_prediction_artifacts(
+    pred: Any,
+    binder_length: int,
+    binder_sequence: str,
+    out_dir: Path,
+    prefix: str,
+    design_seed: int,
+) -> dict[str, Any]:
+    """Write raw .cif, .pdb, full LxL PAE (.npz + .json), and confidence JSON."""
+    import numpy as np
+
+    st = pred.st
+    cif_path = out_dir / f"{prefix}.cif"
+    pdb_path = out_dir / f"{prefix}.pdb"
+    st.make_mmcif_document().write_file(str(cif_path))
+    st.write_pdb(str(pdb_path))
+
+    pae = np.asarray(pred.pae, dtype=np.float32)
+    plddt = np.asarray(pred.plddt, dtype=np.float32)
+    iptm = float(pred.iptm)
+    chain_pair_iptm = {
+        f"{a}:{b}": float(v)
+        for (a, b), v in pred.model_output.chain_pair_iptm().items()
+    }
+
+    pae_npz_path = out_dir / f"{prefix}_pae.npz"
+    pae_json_path = out_dir / f"{prefix}_pae.json"
+    np.savez_compressed(pae_npz_path, pae=pae, plddt=plddt)
+    pae_json_path.write_text(
+        json.dumps(
+            {
+                "shape": list(pae.shape),
+                "binder_length": binder_length,
+                "pae": np.round(pae, 4).tolist(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mean_binder_plddt = float(plddt[:binder_length].mean())
+    mean_complex_plddt = float(plddt.mean())
+    mean_bt_pae = float(pae[:binder_length, binder_length:].mean())
+    mean_tb_pae = float(pae[binder_length:, :binder_length].mean())
+
+    confidence = {
+        "prefix": prefix,
+        "binder_sequence": binder_sequence,
+        "binder_length": binder_length,
+        "seed": design_seed,
+        "iptm": iptm,
+        "chain_pair_iptm": chain_pair_iptm,
+        "mean_binder_plddt": mean_binder_plddt,
+        "mean_complex_plddt": mean_complex_plddt,
+        "mean_bt_pae": mean_bt_pae,
+        "mean_tb_pae": mean_tb_pae,
+        "plddt_per_residue": np.round(plddt, 4).tolist(),
+        "cif_file": cif_path.name,
+        "pdb_file": pdb_path.name,
+        "pae_npz_file": pae_npz_path.name,
+        "pae_json_file": pae_json_path.name,
+    }
+    conf_path = out_dir / f"{prefix}_confidence.json"
+    conf_path.write_text(json.dumps(confidence, indent=2), encoding="utf-8")
+    return confidence
+
+
+def preflight() -> dict[str, Any]:
+    """Run ≤60s container preflight per ``docs/ATOMIC-TOOLS.md``."""
+    raw = os.environ.get("JOB_PAYLOAD", "").strip()
+    if not raw:
+        _fail("preflight", "env", "JOB_PAYLOAD env var is empty")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        _fail("preflight", "env", f"JOB_PAYLOAD is not valid JSON: {exc}")
+
+    try:
+        config = validate_job_spec(payload)
+    except ValueError as exc:
+        _fail("preflight", "payload", str(exc))
+
+    try:
+        import jax
+
+        devices = jax.devices("gpu")
+        if not devices:
+            _fail("preflight", "gpu", "jax.devices('gpu') returned no GPU devices")
+        logger.info("Preflight GPU devices: %s", devices)
+    except Exception as exc:  # noqa: BLE001
+        _fail("preflight", "gpu", f"JAX GPU check failed: {exc}")
+
+    ckpt_path = Path(os.environ.get("BOLTZ2_CKPT_PATH", DEFAULT_BOLTZ2_CKPT_PATH))
+    if not ckpt_path.is_file():
+        _fail(
+            "preflight",
+            "weights",
+            f"Boltz-2 checkpoint missing at {ckpt_path} (expected shared boltz2-weights volume)",
+        )
+
+    try:
+        with open(SMOKE_RESULTS_PATH, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+    except OSError as exc:
+        _fail("preflight", "tmp", f"{SMOKE_RESULTS_PATH} not writable: {exc}")
+
+    return {"payload": payload, "config": config, "ckpt_path": ckpt_path}
+
+
+def _load_gemmi_chain(path: Path, chain_id: str) -> Any:
+    import gemmi
+
+    st = gemmi.read_structure(str(path))
+    st.remove_ligands_and_waters()
+    if len(st) == 0:
+        raise ValueError(f"Structure {path.name} has no models")
+    model0 = st[0]
+    for ch in model0:
+        if ch.name == chain_id:
+            return ch
+    raise ValueError(f"Chain {chain_id!r} not found in {path.name}")
+
+
+def main() -> None:
+    t0 = time.monotonic()
+    pf = preflight()
+    payload = pf["payload"]
+    config = pf["config"]
+    ckpt_path: Path = pf["ckpt_path"]
+
+    job_id = os.environ.get("JOB_ID", "unknown")
+    webhook_url = os.environ.get("WEBHOOK_URL", "")
+    upload_endpoint = str(payload.get("upload_urls_endpoint", "") or "")
+    job_token = str(payload.get("job_token") or os.environ.get("JOB_TOKEN", ""))
+
+    work_dir = Path(tempfile.mkdtemp(prefix="mosaic_"))
+    logger.info("Work dir: %s | mode=%s | num_designs=%d", work_dir, config["mode"], config["num_designs"])
+
+    try:
+        # 1. Download target (and optional counter-target) structures.
+        target_path = _download_structure(
+            config["input_presigned_url"], work_dir / "target_input.struct", "target"
+        )
+        try:
+            target_residues = extract_chain_residues(target_path, config["target_chain"])
+            target_hotspots = resolve_and_verify_hotspots(
+                config["hotspot_specs"],
+                config["target_chain"],
+                target_residues,
+                expected_identities=config["hotspot_identities"],
+            )
+        except ValueError as exc:
+            _fail("input", "target_hotspots", str(exc), int(time.monotonic() - t0))
+
+        target_seq = "".join(r.resname_1 for r in target_residues)
+        if "X" in target_seq:
+            _fail(
+                "input",
+                "target_sequence",
+                f"Target chain {config['target_chain']!r} contains non-standard residue(s) mapped to X",
+                int(time.monotonic() - t0),
+            )
+
+        counter_path: Path | None = None
+        counter_residues: list[ResidueInfo] = []
+        counter_hotspots: list[ResolvedHotspot] = []
+        counter_seq: str | None = None
+
+        if config["mode"] == "contrastive":
+            counter_path = _download_structure(
+                config["counter_target_presigned_url"],
+                work_dir / "counter_target_input.struct",
+                "counter_target",
+            )
+            try:
+                counter_residues = extract_chain_residues(
+                    counter_path, config["counter_target_chain"]
+                )
+                counter_hotspots = resolve_and_verify_hotspots(
+                    config["counter_hotspot_specs"],
+                    config["counter_target_chain"],
+                    counter_residues,
+                    expected_identities=config["counter_hotspot_identities"],
+                )
+            except ValueError as exc:
+                _fail("input", "counter_hotspots", str(exc), int(time.monotonic() - t0))
+            counter_seq = "".join(r.resname_1 for r in counter_residues)
+            if "X" in counter_seq:
+                _fail(
+                    "input",
+                    "counter_sequence",
+                    f"Counter-target chain {config['counter_target_chain']!r} contains non-standard residue(s) mapped to X",
+                    int(time.monotonic() - t0),
+                )
+
+        # 2. Build and persist exact loss plan & config_used.json BEFORE GPU work.
+        loss_plan = build_loss_plan(
+            config,
+            target_hotspots=target_hotspots,
+            counter_hotspots=counter_hotspots if config["mode"] == "contrastive" else None,
+        )
+        config_used = {
+            "job_id": job_id,
+            "mosaic_commit": MOSAIC_REPO_COMMIT,
+            "licences": {
+                "mosaic": MOSAIC_LICENCE,
+                "boltz2_weights": BOLTZ2_WEIGHTS_LICENCE,
+                "soluble_mpnn": SOLUBLE_MPNN_LICENCE,
+            },
+            "mode": config["mode"],
+            "seed": config["seed"],
+            "no_cys": config["no_cys"],
+            "use_msa": config["use_msa"],
+            "use_mpnn": config["use_mpnn"],
+            "binder_length_range": [
+                config["binder_length_min"],
+                config["binder_length_max"],
+            ],
+            "num_designs": config["num_designs"],
+            "target": {
+                "chain": config["target_chain"],
+                "length": len(target_seq),
+                "sequence": target_seq,
+                "resolved_hotspots": [h.to_dict() for h in target_hotspots],
+            },
+            "counter_target": (
+                {
+                    "chain": config["counter_target_chain"],
+                    "length": len(counter_seq or ""),
+                    "sequence": counter_seq,
+                    "negative_weight": config["negative_weight"],
+                    "resolved_hotspots": [h.to_dict() for h in counter_hotspots],
+                }
+                if config["mode"] == "contrastive"
+                else None
+            ),
+            "optimization": config["optimization"],
+            "loss_plan": loss_plan,
+        }
+        (work_dir / "config_used.json").write_text(
+            json.dumps(config_used, indent=2), encoding="utf-8"
+        )
+
+        # 3. Load Boltz-2 (reusing shared weights volume) & SolubleMPNN.
+        send_heartbeat(webhook_url, job_id, "loading_models", 0, config["num_designs"])
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from mosaic.common import TOKENS
+        from mosaic.losses.transformations import NoCys
+        from mosaic.models.boltz2 import Boltz2
+        from mosaic.optimizers import simplex_APGM
+        from mosaic.proteinmpnn.mpnn import load_mpnn_sol
+        from mosaic.structure_prediction import TargetChain
+
+        model = Boltz2(cache_path=ckpt_path)
+        mpnn = load_mpnn_sol() if config["use_mpnn"] else None
+
+        target_gemmi_chain = _load_gemmi_chain(target_path, config["target_chain"])
+        counter_gemmi_chain = (
+            _load_gemmi_chain(counter_path, config["counter_target_chain"])
+            if counter_path is not None
+            else None
+        )
+
+        # Deterministic per-design binder length sampling & seeds.
+        rng = np.random.default_rng(config["seed"])
+        designs_dir = work_dir / "designs"
+        designs_dir.mkdir(parents=True, exist_ok=True)
+        opt = config["optimization"]
+        alpha_dim = 19 if config["no_cys"] else 20
+
+        # Cache features & compiled losses per binder_length to avoid recompiling.
+        features_cache: dict[int, tuple[Any, Any | None, Any]] = {}
+        results: list[dict[str, Any]] = []
+
+        for idx in range(config["num_designs"]):
+            design_seed = int(config["seed"]) + idx
+            binder_len = int(
+                rng.integers(config["binder_length_min"], config["binder_length_max"] + 1)
+            )
+            design_id = f"mosaic_design_{idx:03d}"
+            design_dir = designs_dir / design_id
+            design_dir.mkdir(parents=True, exist_ok=True)
+
+            send_heartbeat(
+                webhook_url, job_id, f"optimizing_{design_id}", idx, config["num_designs"]
+            )
+
+            if binder_len not in features_cache:
+                feat_key = jax.random.key(config["seed"])
+                k_tgt, k_cnt = jax.random.split(feat_key)
+                t_feat = model.binder_features(
+                    binder_length=binder_len,
+                    chains=[
+                        TargetChain(
+                            sequence=target_seq,
+                            use_msa=config["use_msa"],
+                            template_chain=target_gemmi_chain,
+                        )
+                    ],
+                    key=k_tgt,
+                )
+                c_feat = None
+                if config["mode"] == "contrastive" and counter_seq is not None:
+                    c_feat = model.binder_features(
+                        binder_length=binder_len,
+                        chains=[
+                            TargetChain(
+                                sequence=counter_seq,
+                                use_msa=config["use_msa"],
+                                template_chain=counter_gemmi_chain,
+                            )
+                        ],
+                        key=k_cnt,
+                    )
+                loss_fn = _instantiate_mosaic_loss(
+                    loss_plan,
+                    model=model,
+                    target_features=t_feat,
+                    counter_features=c_feat,
+                    mpnn=mpnn,
+                )
+                features_cache[binder_len] = (t_feat, c_feat, loss_fn)
+
+            t_feat, c_feat, loss_fn = features_cache[binder_len]
+
+            k_init, k_soft, k_sharp, k_pred_t, k_pred_c = jax.random.split(
+                jax.random.key(design_seed), 5
+            )
+            x0 = jax.nn.softmax(
+                0.5 * jax.random.gumbel(key=k_init, shape=(binder_len, alpha_dim))
+            )
+
+            def _traj_cb(aux: Any, _x: Any) -> dict[str, float]:
+                return _extract_scalar_metrics(aux)
+
+            _, best_soft, traj_soft = simplex_APGM(
+                loss_function=loss_fn,
+                n_steps=opt["n_steps"],
+                x=x0,
+                stepsize=opt["stepsize"],
+                momentum=0.0,
+                key=k_soft,
+                trajectory_fn=_traj_cb,
+            )
+
+            traj_sharp: list[dict[str, float]] = []
+            if opt["sharpen_steps"] > 0:
+                pssm_opt, _, traj_sharp = simplex_APGM(
+                    loss_function=loss_fn,
+                    n_steps=opt["sharpen_steps"],
+                    x=best_soft,
+                    stepsize=opt["sharpen_stepsize"],
+                    scale=opt["sharpen_scale"],
+                    momentum=0.0,
+                    key=k_sharp,
+                    trajectory_fn=_traj_cb,
+                )
+            else:
+                pssm_opt = best_soft
+
+            full_pssm = NoCys.sequence(pssm_opt) if config["no_cys"] else pssm_opt
+            full_pssm_np = np.asarray(full_pssm, dtype=np.float32)
+            seq_indices = full_pssm_np.argmax(axis=-1)
+            binder_sequence = "".join(TOKENS[int(i)] for i in seq_indices)
+            hard_one_hot = jax.nn.one_hot(jnp.asarray(seq_indices), 20)
+
+            np.savez_compressed(
+                design_dir / "pssm.npz",
+                soft_pssm=full_pssm_np,
+                seq_indices=seq_indices,
+            )
+            (design_dir / "trajectory.json").write_text(
+                json.dumps(
+                    {
+                        "design_id": design_id,
+                        "seed": design_seed,
+                        "binder_length": binder_len,
+                        "soft_stage": traj_soft,
+                        "sharpen_stage": traj_sharp,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            # Predict final complex on target (and counter-target in Mode B).
+            on_pred = model.predict(PSSM=hard_one_hot, features=t_feat, key=k_pred_t)
+            on_conf = _save_prediction_artifacts(
+                on_pred,
+                binder_length=binder_len,
+                binder_sequence=binder_sequence,
+                out_dir=design_dir,
+                prefix="on_target",
+                design_seed=design_seed,
+            )
+
+            counter_conf: dict[str, Any] | None = None
+            if config["mode"] == "contrastive" and c_feat is not None:
+                off_pred = model.predict(PSSM=hard_one_hot, features=c_feat, key=k_pred_c)
+                counter_conf = _save_prediction_artifacts(
+                    off_pred,
+                    binder_length=binder_len,
+                    binder_sequence=binder_sequence,
+                    out_dir=design_dir,
+                    prefix="counter_target",
+                    design_seed=design_seed,
+                )
+
+            design_record: dict[str, Any] = {
+                "design_id": design_id,
+                "seed": design_seed,
+                "binder_length": binder_len,
+                "binder_sequence": binder_sequence,
+                "on_target": on_conf,
+                "counter_target": counter_conf,
+                "selectivity_iptm_delta": (
+                    round(on_conf["iptm"] - counter_conf["iptm"], 4)
+                    if counter_conf is not None
+                    else None
+                ),
+            }
+            results.append(design_record)
+
+            # Optional per-design upload if hub upload endpoint is provided.
+            if upload_endpoint and job_token:
+                try:
+                    cif_name = f"{design_id}_on_target.cif"
+                    urls = request_upload_urls(upload_endpoint, job_token, [cif_name])
+                    if cif_name in urls:
+                        upload_file(
+                            urls[cif_name],
+                            (design_dir / "on_target.cif").read_bytes(),
+                            "chemical/x-mmcif",
+                        )
+                        design_record["uploaded_cif"] = cif_name
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Upload skipped/failed for %s: %s", design_id, exc)
+
+            send_heartbeat(
+                webhook_url,
+                job_id,
+                f"completed_{design_id}",
+                idx + 1,
+                config["num_designs"],
+                new_candidate={
+                    "design_id": design_id,
+                    "binder_sequence": binder_sequence,
+                    "iptm": on_conf["iptm"],
+                    "mean_binder_plddt": on_conf["mean_binder_plddt"],
+                    "selectivity_iptm_delta": design_record["selectivity_iptm_delta"],
+                },
+            )
+
+        runtime_s = int(time.monotonic() - t0)
+        summary = {
+            "status": "COMPLETED",
+            "tool": "mosaic",
+            "mode": config["mode"],
+            "designs_completed": len(results),
+            "designs_total": config["num_designs"],
+            "runtime_seconds": runtime_s,
+            "target_resolved_hotspots": [h.to_dict() for h in target_hotspots],
+            "counter_target_resolved_hotspots": (
+                [h.to_dict() for h in counter_hotspots]
+                if config["mode"] == "contrastive"
+                else None
+            ),
+            "designs": results,
+        }
+        (work_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2), encoding="utf-8"
+        )
+        _write_result(summary)
+        logger.info("Mosaic run COMPLETED: %d designs in %d s", len(results), runtime_s)
+    finally:
+        # Mandatory complete raw data capture — always archives the entire work_dir.
+        _ship_raw(work_dir, RAW_ARCHIVE_PATH)
+
+
+if __name__ == "__main__":
+    main()

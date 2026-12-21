@@ -464,7 +464,7 @@ _DOCKERFILES = sorted((_REPO / "tools").glob("*/Dockerfile.modal"))
 # `rfd4-proteina-weights` Volume to exist already (tools/rfd4/modal_app.py
 # declares it without `create_if_missing`). Neither is enforced by a test here:
 # nothing in this repo can reach the Modal account.
-_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = set()
+_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = {"mosaic"}
 
 # EVERY tools-side __init__.py must fail to match every COPY pattern — globbed,
 # not enumerated. A Dockerfile is free to COPY a *non-deployed* slug's adapter
