@@ -457,15 +457,18 @@ class TestThePurchasedRunSize:
             job_spec, "max_trajectories", 4, 1, 40) == _MAX_TRAJECTORIES
 
 
+def _active_dockerfile_text(dockerfile_text: str) -> str:
+    return "\n".join(
+        line for line in dockerfile_text.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
 def _check_pdbfixer_dockerfile_pin(dockerfile_text: str, expected_sha: str) -> None:
     """Assert active Dockerfile lines install pdbfixer ONLY from ``expected_sha``."""
     import re
 
-    active_lines = [
-        line for line in dockerfile_text.splitlines()
-        if not line.lstrip().startswith("#")
-    ]
-    active_text = "\n".join(active_lines)
+    active_text = _active_dockerfile_text(dockerfile_text)
     pin_re = re.compile(
         r"pdbfixer\s*@\s*git\+https://github\.com/openmm/pdbfixer\.git@"
         r"([0-9a-f]{40})(?=['\"\s\\]|$)"
@@ -490,6 +493,93 @@ def _check_pdbfixer_dockerfile_pin(dockerfile_text: str, expected_sha: str) -> N
     )
 
 
+def _check_openmm_dockerfile_pin(dockerfile_text: str, expected_version: str) -> None:
+    """Assert active Dockerfile lines install ``openmm[cuda12]==<version>`` only."""
+    import re
+
+    active_text = _active_dockerfile_text(dockerfile_text)
+    pin_re = re.compile(
+        r"openmm\[cuda12\]==([0-9]+(?:\.[0-9]+)*)(?=['\"\s\\]|$)"
+    )
+    matches = list(pin_re.finditer(active_text))
+    assert len(matches) == 1, (
+        "tools/germinal/Dockerfile.modal must install openmm[cuda12]==<version> "
+        f"exactly once (bare openmm lacks the CUDA platform); found {len(matches)}"
+    )
+    assert matches[0].group(1) == expected_version, (
+        f"openmm[cuda12] version drifted to {matches[0].group(1)}; expected "
+        f"{expected_version}"
+    )
+    start, end = matches[0].span()
+    remainder = active_text[:start] + active_text[end:]
+    # Reject any second/bare `openmm` pip specifier (case-insensitive), while
+    # allowing ENV vars like OPENMM_PLATFORM_ORDER (trailing `_`) and URLs
+    # like github.com/openmm/pdbfixer.git (surrounding `/`).
+    assert not re.search(
+        r"(?<![A-Za-z0-9_/-])openmm(?:\[[^\]]*\])?(?![A-Za-z0-9_/-])",
+        remainder,
+        re.IGNORECASE,
+    ), "found an unexpected or bare openmm specifier in Dockerfile.modal"
+
+
+def _check_colabfold_dockerfile_pin(dockerfile_text: str, expected_version: str) -> None:
+    """Assert active Dockerfile lines install ``colabfold==<version>`` only."""
+    import re
+
+    active_text = _active_dockerfile_text(dockerfile_text)
+    pin_re = re.compile(
+        r"colabfold==([0-9]+(?:\.[0-9]+)*)(?=['\"\s\\]|$)"
+    )
+    matches = list(pin_re.finditer(active_text))
+    assert len(matches) == 1, (
+        "tools/germinal/Dockerfile.modal must pin colabfold==<version> "
+        f"exactly once; found {len(matches)}"
+    )
+    assert matches[0].group(1) == expected_version, (
+        f"colabfold version drifted to {matches[0].group(1)}; expected "
+        f"{expected_version}"
+    )
+    start, end = matches[0].span()
+    remainder = active_text[:start] + active_text[end:]
+    assert not re.search(r"\bcolabfold\b", remainder, re.IGNORECASE), (
+        "found an unexpected or unpinned colabfold reference in Dockerfile.modal"
+    )
+
+
+def _executable_python_code(source: str) -> str:
+    """Return Python source with ``#`` comments and docstrings removed.
+
+    Prevents comments or docstrings (for example a comment mentioning
+    ``OpenMM-CUDA-12`` or ``libOpenMMCUDA.so``) from satisfying assertions that
+    check executable build-time validation logic.
+    """
+    import ast
+    import io
+    import tokenize
+
+    tree = ast.parse(source)
+    docstring_spans: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstring_spans.add((first.value.lineno, first.value.col_offset))
+
+    kept_tokens = [
+        tok
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+        if tok.type != tokenize.COMMENT
+        and not (tok.type == tokenize.STRING and tok.start in docstring_spans)
+    ]
+    return tokenize.untokenize(kept_tokens)
+
+
 def _top_level_imports(source: str) -> set[str]:
     """Return top-level module names imported unconditionally at module scope.
 
@@ -510,21 +600,52 @@ def _top_level_imports(source: str) -> set[str]:
 
 
 class TestReplacementStackPins:
-    """Guard the Dockerfile replacement-stack pins and build-time import check.
+    """Guard the Dockerfile replacement-stack pins, baked weights, and build checks.
 
-    ``pdbfixer==1.10`` does not exist on PyPI (only 1.12.0 was ever published)
-    and broke every ``Deploy germinal`` run on main. Upstream FreeBindCraft
-    (pinned at ``5a469149aae943139b47ac9c61eb1f8818c4a939``) installs pdbfixer
-    from a git commit one commit ahead of 1.12.0 carrying the OXT atom fix.
+    Covers the build/runtime defects that prevented ``ranomics-germinal-prod``
+    from building and functioning end to end:
+
+    - ``pdbfixer==1.10`` never existed on PyPI; upstream FreeBindCraft
+      (``5a469149aae943139b47ac9c61eb1f8818c4a939``) pins git commit
+      ``5e658a4fb8d2b90d65ca8408c845cbf104ce7099`` (carrying OXT fix #347).
+    - bare ``openmm==8.2.0`` lacks the CUDA platform plugin while
+      ``openmm_relax(use_gpu_relax=True)`` has no CPU fallback; upstream pins
+      ``openmm[cuda12]==8.6.1`` (plus OpenCL ICDs for fallback).
+    - ``colabfold`` was unpinned; pinned to ``1.6.3``.
+    - FreeBindCraft's ``sc``/``FASPR`` binaries must be executable and
+      unlicensed ``DAlphaBall.gcc`` removed.
+    - All 8 Chai-1 + ESM2 artifacts must be warmed into ``CHAI_DOWNLOADS_DIR``
+      at build time and verified by ``validate_image.py``.
     """
 
     _EXPECTED_PDBFIXER_SHA = "5e658a4fb8d2b90d65ca8408c845cbf104ce7099"
+    _EXPECTED_OPENMM_VERSION = "8.6.1"
+    _EXPECTED_COLABFOLD_VERSION = "1.6.3"
+    _EXPECTED_CHAI_ARTIFACTS = (
+        "conformers_v1.apkl",
+        "feature_embedding.pt",
+        "bond_loss_input_proj.pt",
+        "token_embedder.pt",
+        "trunk.pt",
+        "diffusion_module.pt",
+        "confidence_head.pt",
+        "traced_sdpa_esm2_t36_3B_UR50D_fp16.pt",
+    )
 
-    def test_dockerfile_pins_pdbfixer_to_upstream_git_sha(self):
-        dockerfile = (_REPO / "tools" / "germinal" / "Dockerfile.modal").read_text(
+    def _dockerfile(self) -> str:
+        return (_REPO / "tools" / "germinal" / "Dockerfile.modal").read_text(
             encoding="utf-8"
         )
-        _check_pdbfixer_dockerfile_pin(dockerfile, self._EXPECTED_PDBFIXER_SHA)
+
+    def _validate_image(self) -> str:
+        return (_REPO / "tools" / "germinal" / "validate_image.py").read_text(
+            encoding="utf-8"
+        )
+
+    def test_dockerfile_pins_pdbfixer_to_upstream_git_sha(self):
+        _check_pdbfixer_dockerfile_pin(
+            self._dockerfile(), self._EXPECTED_PDBFIXER_SHA
+        )
 
     @pytest.mark.parametrize(
         "bad_dockerfile",
@@ -556,10 +677,64 @@ class TestReplacementStackPins:
                 bad_dockerfile, self._EXPECTED_PDBFIXER_SHA
             )
 
-    def test_validate_image_imports_replacement_stack_including_pdbfixer(self):
-        source = (_REPO / "tools" / "germinal" / "validate_image.py").read_text(
-            encoding="utf-8"
+    def test_dockerfile_pins_openmm_cuda12_and_wires_gpu_platforms(self):
+        dockerfile = self._dockerfile()
+        _check_openmm_dockerfile_pin(dockerfile, self._EXPECTED_OPENMM_VERSION)
+        active = _active_dockerfile_text(dockerfile)
+        assert "OPENMM_PLATFORM_ORDER=CUDA,OpenCL" in active
+        assert "OPENMM_DEFAULT_PLATFORM=CUDA" in active
+        assert "ocl-icd-libopencl1" in active
+        assert "/etc/OpenCL/vendors/nvidia.icd" in active
+
+    @pytest.mark.parametrize(
+        "bad_dockerfile",
+        [
+            'RUN python -m pip install "openmm==8.2.0"',
+            'RUN python -m pip install "openmm==8.6.1"',
+            'RUN python -m pip install "openmm[cuda12]==8.2.0"',
+            'RUN python -m pip install "openmm[cuda12]==8.6.1"\nRUN pip install "openmm==8.2.0"\n',
+            'RUN python -m pip install "openmm[cuda12]==8.6.1"\nRUN pip install openmm freesasa==2.2.1\n',
+            'RUN python -m pip install "openmm[cuda12]==8.6.1"\nRUN pip install openmm\nRUN echo done\n',
+            'RUN python -m pip install "openmm[cuda12]==8.6.1"\nRUN pip install "OpenMM==8.2.0"\n',
+        ],
+    )
+    def test_openmm_pin_guard_rejects_bare_or_wrong_version(self, bad_dockerfile):
+        with pytest.raises(AssertionError):
+            _check_openmm_dockerfile_pin(
+                bad_dockerfile, self._EXPECTED_OPENMM_VERSION
+            )
+
+    def test_dockerfile_pins_colabfold(self):
+        _check_colabfold_dockerfile_pin(
+            self._dockerfile(), self._EXPECTED_COLABFOLD_VERSION
         )
+
+    @pytest.mark.parametrize(
+        "bad_dockerfile",
+        [
+            "RUN python -m pip install --no-deps colabfold",
+            'RUN python -m pip install --no-deps "colabfold==1.6.3"\nRUN pip install colabfold\n',
+        ],
+    )
+    def test_colabfold_pin_guard_rejects_unpinned(self, bad_dockerfile):
+        with pytest.raises(AssertionError):
+            _check_colabfold_dockerfile_pin(
+                bad_dockerfile, self._EXPECTED_COLABFOLD_VERSION
+            )
+
+    def test_dockerfile_sets_freebindcraft_binaries_and_warms_chai_weights(self):
+        active = _active_dockerfile_text(self._dockerfile())
+        assert "chmod +x /opt/freebindcraft/functions/sc /opt/freebindcraft/functions/FASPR" in active
+        assert "rm -f /opt/freebindcraft/functions/DAlphaBall.gcc" in active
+        # Parent dirs must exist before FileLock opens .download_lock
+        assert "${CHAI_DOWNLOADS_DIR}/models_v2" in active
+        assert "${CHAI_DOWNLOADS_DIR}/esm" in active
+        assert "cached_conformers.get_path()" in active
+        for comp in self._EXPECTED_CHAI_ARTIFACTS[1:]:
+            assert comp in active, f"Chai-1 build warm step missing {comp}"
+
+    def test_validate_image_imports_replacement_stack_including_pdbfixer(self):
+        source = self._validate_image()
         imported = _top_level_imports(source)
         required = {"openmm", "freesasa", "Bio", "pdbfixer"}
         missing = required - imported
@@ -567,6 +742,41 @@ class TestReplacementStackPins:
             f"tools/germinal/validate_image.py must unconditionally import "
             f"{sorted(required)} at module scope; missing {sorted(missing)}"
         )
+
+    def test_validate_image_checks_freebindcraft_cuda_plugin_and_chai_weights(self):
+        code = _executable_python_code(self._validate_image())
+        for needle in (
+            "shim._freebindcraft()",
+            "_HAS_FREESASA",
+            "OpenMM-CUDA-12",
+            "libOpenMMCUDA.so",
+            "/etc/OpenCL/vendors/nvidia.icd",
+            '"sc"',
+            '"FASPR"',
+            "dun2010bbdep.bin",
+            "freesasa_naccess.cfg",
+            "DAlphaBall.gcc",
+            "abmpnn.pkl",
+            *self._EXPECTED_CHAI_ARTIFACTS,
+        ):
+            assert needle in code, (
+                f"tools/germinal/validate_image.py missing executable build-time "
+                f"check for {needle}"
+            )
+
+    @pytest.mark.parametrize(
+        "comment_or_docstring",
+        [
+            "# OpenMM-CUDA-12 libOpenMMCUDA.so\nx = 1\n",
+            '"""OpenMM-CUDA-12 libOpenMMCUDA.so"""\nx = 1\n',
+        ],
+    )
+    def test_validate_image_code_guard_ignores_comments_and_docstrings(
+        self, comment_or_docstring
+    ):
+        stripped = _executable_python_code(comment_or_docstring)
+        assert "OpenMM-CUDA-12" not in stripped
+        assert "libOpenMMCUDA.so" not in stripped
 
     @pytest.mark.parametrize(
         "guarded_source",
