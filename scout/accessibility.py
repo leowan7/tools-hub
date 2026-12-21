@@ -45,8 +45,8 @@ def _fibonacci_hemisphere(n: int, center_of_mass: np.ndarray, centroid: np.ndarr
         centroid: (3,) array, centroid of the epitope patch.
 
     Returns:
-        (m, 3) array of unit direction vectors on the outward hemisphere,
-        where m <= n (directions pointing inward are filtered).
+        (n, 3) array of unit direction vectors uniformly distributed on the
+        outward hemisphere facing away from the protein center of mass.
     """
     outward = centroid - center_of_mass
     outward_norm = np.linalg.norm(outward)
@@ -66,9 +66,9 @@ def _fibonacci_hemisphere(n: int, center_of_mass: np.ndarray, centroid: np.ndarr
     local_dirs = np.column_stack([r * np.cos(phi), r * np.sin(phi), z])
 
     cz = float(outward[2])
-    if cz >= 1.0 - 1e-12:
+    if cz >= 1.0 - 1e-7:
         return local_dirs
-    if cz <= -1.0 + 1e-12:
+    if cz <= -1.0 + 1e-7:
         return np.column_stack([local_dirs[:, 0], -local_dirs[:, 1], -local_dirs[:, 2]])
 
     # Rodrigues rotation mapping (0, 0, 1) -> outward:

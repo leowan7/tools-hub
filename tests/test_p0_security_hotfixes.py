@@ -704,3 +704,87 @@ def test_procfile_and_railwayignore_and_security_migration():
     assert "REVOKE ALL ON TABLE public.tool_jobs FROM PUBLIC, anon, authenticated;" in sql
     assert "REVOKE ALL ON TABLE public.user_profiles FROM PUBLIC, anon, authenticated;" in sql
     assert "REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER" in sql
+
+    sql_51 = (
+        REPO_ROOT / "supabase" / "migrations" / "0051_security_hardening_followup.sql"
+    ).read_text(encoding="utf-8")
+    assert "GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;" in sql_51
+    assert "IF v_constraint = 'wallet_transactions_stripe_event_id_key' THEN" in sql_51
+    assert "NULLIF(BTRIM(p_stripe_payment_intent_id), '')" in sql_51
+    assert "'NaN'::numeric" in sql_51
+    assert "'Infinity'::numeric" in sql_51
+    assert "REVOKE ALL ON TABLE public.lab_campaigns FROM PUBLIC, anon, authenticated;" in sql_51
+    assert "notes_internal" not in sql_51.split("GRANT SELECT (", 1)[1].split(") ON TABLE public.lab_campaigns", 1)[0]
+    for view in (
+        "wallet_auto_reload_24h",
+        "wallet_auto_reload_month",
+        "wallet_30d_spend",
+        "tool_jobs_p90",
+        "workspaces_active",
+        "workspaces_history",
+        "credits_balance",
+        "scout_run_count_30d",
+    ):
+        assert f"REVOKE ALL ON TABLE public.{view} FROM PUBLIC, anon, authenticated;" in sql_51
+
+
+def test_top_up_wallet_normalizes_empty_payment_intent_to_none(monkeypatch):
+    from shared import wallet
+
+    rpc_calls = []
+
+    class _DupQ:
+        def select(self, *_a): return self
+        def eq(self, *_a): return self
+        def limit(self, *_a): return self
+        def execute(self): return SimpleNamespace(data=[])
+
+    class _RpcExec:
+        def execute(self): return SimpleNamespace(data=1)
+
+    class _Client:
+        def table(self, _name): return _DupQ()
+
+        def rpc(self, name, params):
+            rpc_calls.append((name, params))
+            return _RpcExec()
+
+    monkeypatch.setattr(wallet, "get_service_client", lambda: _Client())
+    monkeypatch.setattr(wallet, "_wallet", lambda uid: {"user_id": uid, "balance_usd": Decimal("25")})
+
+    res = wallet.top_up_wallet(
+        "u-topup",
+        Decimal("25.00"),
+        stripe_payment_intent_id="",
+        stripe_event_id="evt_123",
+    )
+    assert res is not None
+    assert rpc_calls[0][0] == "credit_wallet"
+    assert rpc_calls[0][1]["p_stripe_payment_intent_id"] is None
+    assert rpc_calls[0][1]["p_stripe_event_id"] == "evt_123"
+
+
+def test_api_track_normalizes_empty_and_invalid_ip_to_none(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBHOOK_SWEEP_ENABLED", "0")
+    from app import create_app
+
+    app = create_app()
+    app.config["TESTING"] = True
+    recorded = []
+    monkeypatch.setattr("shared.events.log_event", lambda *a, **kw: recorded.append(kw))
+
+    client = app.test_client()
+    for fake_ip, expected in [("", None), ("not-an-ip", None), ("203.0.113.5", "203.0.113.5")]:
+        monkeypatch.setattr("shared.metrics._client_ip", lambda _ip=fake_ip: _ip)
+        r = client.post("/api/track", json={"event_type": "page_view", "path": "/pricing"})
+        assert r.status_code == 204
+        assert recorded[-1]["ip"] == expected
+
+
+def test_daily_digest_parse_ts_normalizes_non_utc_offset():
+    from cron.daily_digest import _parse_ts
+
+    dt = _parse_ts("2026-12-20T14:00:00+02:00")
+    assert dt == datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+

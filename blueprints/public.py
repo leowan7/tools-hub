@@ -327,13 +327,25 @@ def api_track():
     elif session.get("anon_session_id"):
         session_id = session["anon_session_id"]
 
+    # public.user_events.ip is Postgres `inet`; reject empty or non-IP values
+    # so malformed proxy headers never cause Postgres to drop the whole event.
+    import ipaddress  # noqa: PLC0415
+
+    raw_ip = (_client_ip() or "").strip()
+    valid_ip: str | None = None
+    if raw_ip:
+        try:
+            valid_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            valid_ip = None
+
     log_event(
         event_type=event_type,
         user_id=session.get("user_id"),
         session_id=session_id,
         path=clean_path,
         props=props,
-        ip=_client_ip(),
+        ip=valid_ip,
         user_agent=(request.headers.get("User-Agent") or "")[:512] or None,
     )
     return ("", 204)

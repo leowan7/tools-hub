@@ -61,7 +61,11 @@ def _parse_ts(val: Any) -> Optional[datetime]:
     if val is None or val == "":
         return None
     if isinstance(val, datetime):
-        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return (
+            val.astimezone(timezone.utc)
+            if val.tzinfo is not None
+            else val.replace(tzinfo=timezone.utc)
+        )
     text = str(val).strip()
     if not text:
         return None
@@ -71,7 +75,11 @@ def _parse_ts(val: Any) -> Optional[datetime]:
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return (
+        dt.astimezone(timezone.utc)
+        if dt.tzinfo is not None
+        else dt.replace(tzinfo=timezone.utc)
+    )
 
 _COMMERCIAL_WORDS = re.compile(
     r"\b(?:drug|antigen|therapeutic|target|company)|药|抗原|治疗|靶|公司",

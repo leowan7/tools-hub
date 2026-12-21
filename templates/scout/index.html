@@ -674,7 +674,9 @@
           flags.forEach(function(f, idx) {
             var trimmed = f.trim();
             allFlags.add(trimmed);
-            var cls = FLAG_BADGE_CLASS[trimmed] || 'badge-neutral';
+            var cls = Object.prototype.hasOwnProperty.call(FLAG_BADGE_CLASS, trimmed)
+              ? FLAG_BADGE_CLASS[trimmed]
+              : 'badge-neutral';
             var badge = document.createElement('span');
             badge.className = 'badge ' + cls;
             badge.textContent = trimmed;
@@ -724,9 +726,11 @@
       }
 
       flagSet.forEach(function(flag) {
+        if (!Object.prototype.hasOwnProperty.call(FLAG_DESCRIPTIONS, flag)) return;
         var info = FLAG_DESCRIPTIONS[flag];
-        if (!info) return;
-        var cls = FLAG_BADGE_CLASS[flag] || 'badge-neutral';
+        var cls = Object.prototype.hasOwnProperty.call(FLAG_BADGE_CLASS, flag)
+          ? FLAG_BADGE_CLASS[flag]
+          : 'badge-neutral';
         var item = document.createElement('div');
         item.className = 'flag-ref-item';
 

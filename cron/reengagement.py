@@ -64,7 +64,11 @@ def _parse_ts(val) -> Optional[datetime]:  # noqa: ANN001
     if val is None or val == "":
         return None
     if isinstance(val, datetime):
-        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return (
+            val.astimezone(timezone.utc)
+            if val.tzinfo is not None
+            else val.replace(tzinfo=timezone.utc)
+        )
     text = str(val).strip()
     if not text:
         return None
@@ -74,7 +78,11 @@ def _parse_ts(val) -> Optional[datetime]:  # noqa: ANN001
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return (
+        dt.astimezone(timezone.utc)
+        if dt.tzinfo is not None
+        else dt.replace(tzinfo=timezone.utc)
+    )
 
 @dataclass
 class Candidate:
@@ -131,9 +139,9 @@ def find_candidates(
             if len(page) < page_size:
                 break
             offset += page_size
-        funded_user_ids = [
-            r["user_id"] for r in rows if r.get("user_id")
-        ]
+        funded_user_ids = list(
+            dict.fromkeys(r["user_id"] for r in rows if r.get("user_id"))
+        )
     except Exception:
         logger.warning(
             "reengagement: user_wallets query failed", exc_info=True,
@@ -167,6 +175,7 @@ def find_candidates(
                     .select("user_id,tool,created_at")
                     .in_("user_id", chunk)
                     .order("created_at", desc=True)
+                    .order("id", desc=True)
                     .range(offset, offset + page_size - 1)
                     .execute()
                     .data

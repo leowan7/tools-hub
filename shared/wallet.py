@@ -406,6 +406,8 @@ def top_up_wallet(
             "top_up_wallet: dup check failed event=%s",
             stripe_event_id, exc_info=True,
         )
+    clean_event_id = (stripe_event_id or "").strip() or None
+    clean_pi_id = (stripe_payment_intent_id or "").strip() or None
     try:
         client.rpc(
             "credit_wallet",
@@ -413,8 +415,8 @@ def top_up_wallet(
                 "p_user_id": user_id,
                 "p_amount_usd": float(amount_usd),
                 "p_kind": kind,
-                "p_stripe_event_id": stripe_event_id,
-                "p_stripe_payment_intent_id": stripe_payment_intent_id,
+                "p_stripe_event_id": clean_event_id,
+                "p_stripe_payment_intent_id": clean_pi_id,
             },
         ).execute()
         logger.info(

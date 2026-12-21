@@ -691,7 +691,10 @@ function renderFeasibilityResults(data) {
       tr.appendChild(speciesTd);
 
       var resTd = document.createElement('td');
-      resTd.textContent = b.resolution ? Number(b.resolution).toFixed(1) + ' \u00c5' : '';
+      var resNum = Number(b.resolution);
+      resTd.textContent = (b.resolution != null && b.resolution !== '' && isFinite(resNum))
+        ? resNum.toFixed(1) + ' \u00c5'
+        : '';
       tr.appendChild(resTd);
 
       var affTd = document.createElement('td');
