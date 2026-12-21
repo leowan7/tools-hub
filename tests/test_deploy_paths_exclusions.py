@@ -449,13 +449,11 @@ def test_the_developability_package_is_outside_the_deploy_trigger():
 _DOCKERFILES = sorted((_REPO / "tools").glob("*/Dockerfile.modal"))
 
 # Slugs that have a Dockerfile.modal but are NOT in the deploy matrix: a tool
-# whose image lands before its Modal app does. Empty as of the commit that put
-# `rfd4` in the matrix — it was the only entry, and its modal_app.py now
-# deploys like the other nine. Kept rather than deleted because this is the one
-# relation that breaks when an image lands ahead of its app, and the next tool
-# will land that way too: the set is read by test_dockerfiles_are_discovered
-# and by test_every_discovered_dockerfile_is_the_one_its_app_uses below, both
-# of which go red on a Dockerfile with no matrix entry unless it is named here.
+# whose image lands before it joins deploy-modal.yml. Currently holds ``mosaic``
+# while staging (its modal_app.py self-containment is checked directly in
+# tests/test_mosaic_pipeline.py). Kept because test_dockerfiles_are_discovered
+# and test_every_discovered_dockerfile_is_the_one_its_app_uses go red on a
+# Dockerfile with no matrix entry unless it is named here.
 #
 # Adding a matrix entry is not a test-side change on its own:
 # .github/workflows/deploy-modal.yml lists itself among its own trigger paths
@@ -464,7 +462,7 @@ _DOCKERFILES = sorted((_REPO / "tools").glob("*/Dockerfile.modal"))
 # `rfd4-proteina-weights` Volume to exist already (tools/rfd4/modal_app.py
 # declares it without `create_if_missing`). Neither is enforced by a test here:
 # nothing in this repo can reach the Modal account.
-_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = set()
+_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = {"mosaic"}
 
 # EVERY tools-side __init__.py must fail to match every COPY pattern — globbed,
 # not enumerated. A Dockerfile is free to COPY a *non-deployed* slug's adapter
@@ -1319,9 +1317,9 @@ def test_every_discovered_dockerfile_is_the_one_its_app_uses():
     to a Dockerfile somewhere else, the glob would still find the same files,
     still scan them, and still pass — over a Dockerfile no longer in use.
 
-    A slug in ``_UNDEPLOYED_DOCKERFILE_SLUGS`` has no modal_app.py to scan, so it
-    is dropped from the globbed side rather than counted as unused. That set is
-    empty today, so both sides are the full glob and nothing is dropped.
+    A slug in ``_UNDEPLOYED_DOCKERFILE_SLUGS`` is not yet in ``_APPS`` (the
+    deploy matrix), so it is dropped from the globbed side rather than counted
+    as unused.
     """
     used = set()
     for app in _APPS:

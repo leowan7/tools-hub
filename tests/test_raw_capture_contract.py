@@ -56,6 +56,7 @@ from tools.colabfold import run_pipeline as colabfold_rp
 from tools.esmfold import run_pipeline as esmfold_rp
 from tools.esmfold2_design import run_pipeline as esmfold2_rp
 from tools.iggm import run_pipeline as iggm_rp
+from tools.mosaic import run_pipeline as mosaic_rp
 from tools.mpnn import run_pipeline as mpnn_rp
 from tools.opendde import run_pipeline as opendde_rp
 from tools.proteina import run_pipeline as proteina_rp
@@ -252,6 +253,15 @@ CAPTURES = [
         has_dest_param=True,
         has_dest_cleanup=True,
         missing_src_log="[raw] no work dir to archive (nothing was created?)",
+    ),
+    Capture(
+        "mosaic", mosaic_rp, "_ship_raw",
+        # Production passes a Path (``_ship_raw(work_dir)`` in main()'s finally).
+        call=lambda fn, src: fn(Path(src)),
+        poison_call=lambda fn, bad: fn(bad),
+        has_dest_param=True,
+        has_dest_cleanup=True,
+        missing_src_log="[raw] no work dir to archive: ",
     ),
     Capture(
         "esmfold2_design", esmfold2_rp, "_archive_raw",
@@ -628,6 +638,7 @@ _EMPTY_DEST_LEAVES_IN_CWD = {
     "opendde": None,
     "proteina": None,
     "rfd4": None,
+    "mosaic": None,
 }
 
 

@@ -1,8 +1,9 @@
 # Licence audit of every offered Tools Hub tool — 2026-12-08
 
-Scope: the 15 slugs in `shared/tools_catalog.py::_TOOL_CATEGORIES` (the catalog the
-homepage and /tools render), plus the two non-GPU catalog entries (Epitope Scout,
-Developability Scout) which are Ranomics code with no third-party model weights.
+Scope: the live GPU slugs in `shared/tools_catalog.py::_TOOL_CATEGORIES` (plus
+staging tool `mosaic`, noted below), and the two non-GPU catalog entries
+(Epitope Scout, Developability Scout) which are Ranomics code with no
+third-party model weights.
 
 Two columns matter and they are NOT the same question:
 - **Customer commercial use of outputs** — may a paying user commercialize the
@@ -28,6 +29,7 @@ Two columns matter and they are NOT the same question:
 | colabfold | MIT | same AF2 params CC BY 4.0 | YES | as above |
 | esmfold | MIT (facebookresearch/esm) | `facebook/esmfold_v1` card `license: mit` | YES | GH licence API; HF README front matter |
 | boltz2 | MIT (jwohlwend/boltz) | `boltz-community/boltz-2` card `license: mit` | YES | GH licence API; HF card metadata |
+| mosaic *(staging / unregistered)* | MIT (`escalante-bio/mosaic` commit `42724be8d00d0e15ccefdd611142fdc4e870ab9f`; `escalante-bio/jfold` MIT; `escalante-bio/boltz` commit `6e405c65237fee0c55eb6daf5c0e964897f9cc41` MIT; `bjing2016/tinyprot` MIT) | Boltz-2 `boltz2_conf.ckpt` (`boltz-community/boltz-2`, MIT, reused from `boltz2-weights` Volume via offline `jfold` conversion); SolubleMPNN `soluble_v_48_020` (bundled in-tree, derived from `dauparas/ProteinMPNN`, MIT). Zero PyRosetta, zero non-commercial weights (no AF3, no ESM3, no Protenix-v2) | YES (100% MIT model code + weights) | `gh api repos/escalante-bio/mosaic/license`; `gh api repos/escalante-bio/jfold/license`; `gh api repos/escalante-bio/boltz/license`; `gh api repos/bjing2016/tinyprot/license`; `tools/mosaic/Dockerfile.modal` |
 | opendde | Apache-2.0 (aurekaresearch/OpenDDE) | pinned revision `eddd563c` (v1 weights `opendde.pt`, `opendde_abag.pt`) — no LICENSE file at that revision, README there carries the Apache-2.0 badge. **HF main today carries `opendde-v2-community-license`** | YES — the v2 licence itself §4 expressly permits designing, developing and commercializing molecules and claims no share | `tools/opendde/seed_volumes.py:31`; HF tree + README at that revision; `LICENSE-OpenDDE-v2.md` on HF main |
 | scout (Epitope Scout) | Ranomics code | none | YES | repo |
 | developability | Ranomics code | none | YES | repo |

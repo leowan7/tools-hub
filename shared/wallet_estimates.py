@@ -795,6 +795,19 @@ TOOL_SPECS: Mapping[str, ToolSpec] = {
         # heartbeat reaper is what bounds that, not this field.
         worst_case_gpu_seconds=None,
     ),
+    "mosaic": ToolSpec(
+        slug="mosaic",
+        # Must match ``_GPU`` in tools/mosaic/modal_app.py (pinned by
+        # tests/test_gpu_class_drift.py::test_wallet_gpu_class_matches_container).
+        # Unmeasured initial estimate; refine once staging runs land.
+        gpu_class="A100-80GB",
+        expected_gpu_seconds=1200.0,
+        designs_per_run_baseline=4,
+        scaling_param="num_designs",
+        base_hard_cap_usd=Decimal("5.00"),
+        absolute_cap_usd=Decimal("40.00"),
+        worst_case_gpu_seconds=None,
+    ),
 }
 
 
