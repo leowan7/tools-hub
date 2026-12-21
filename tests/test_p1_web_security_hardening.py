@@ -378,6 +378,19 @@ def test_pinned_ip_adapter_dual_stack_ipv4_first_failover_and_trailing_dot(monke
             adapter.send(req, stream=True)
         assert attempted_hosts == ["93.184.216.34"]
 
+    # When all validated IPs fail with NewConnectionError, translate to
+    # requests.exceptions.ConnectionError (not ConnectTimeout).
+    class _AlwaysRefusedPool:
+        def __init__(self, **kw): pass
+        def urlopen(self, method, path_url, **kw):
+            raise urllib3.exceptions.NewConnectionError(self, "connection refused")
+        def close(self): return None
+
+    monkeypatch.setattr(wh.urllib3, "HTTPSConnectionPool", _AlwaysRefusedPool)
+    with pytest.raises(requests.exceptions.ConnectionError) as exc_info:
+        adapter.send(req, stream=True)
+    assert not isinstance(exc_info.value, requests.exceptions.ConnectTimeout)
+
 
 def test_pinned_ip_adapter_real_urllib3_pool_kwargs():
     import certifi
@@ -798,21 +811,21 @@ def test_candidate_table_js_idempotent_boot_and_safe_shortlist_modal(tmp_path):
 let domReadyCbs = [];
 let pageshowCount = 0;
 const store = {
-  'shortlist_scope1': JSON.stringify([
-    3,
-    -0,
-    { j: '<img src=x onerror=alert(1)>', i: '0' },
-    { j: 'bad-neg', i: -1 },
-    { j: 'bad-str', i: '<script>x</script>' },
-    { j: 'bad-bool', i: true },
-    { j: 'bad-ws', i: '   ' },
-    { j: 'bad-tab', i: '\\t\\n' },
-    { j: 'bad-empty-arr', i: [] },
-    { j: 'bad-arr', i: [5] },
-    { j: 'bad-hex', i: '0x10' },
-    { j: 'bad-sci', i: '1e2' },
-    { j: 'bad-unsafe-int', i: 1e21 }
-  ])
+  'shortlist_scope1':
+    '[3,-0,' +
+    JSON.stringify([
+      { j: '<img src=x onerror=alert(1)>', i: '0' },
+      { j: 'bad-neg', i: -1 },
+      { j: 'bad-str', i: '<script>x</script>' },
+      { j: 'bad-bool', i: true },
+      { j: 'bad-ws', i: '   ' },
+      { j: 'bad-tab', i: '\\t\\n' },
+      { j: 'bad-empty-arr', i: [] },
+      { j: 'bad-arr', i: [5] },
+      { j: 'bad-hex', i: '0x10' },
+      { j: 'bad-sci', i: '1e2' },
+      { j: 'bad-unsafe-int', i: 1e21 }
+    ]).slice(1)
 };
 const createdLis = [];
 const fakeList = {

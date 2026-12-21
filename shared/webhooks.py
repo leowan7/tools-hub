@@ -185,6 +185,13 @@ class _PinnedIPHTTPSAdapter(requests.adapters.HTTPAdapter):
             except urllib3.exceptions.SSLError as exc:
                 pool.close()
                 raise requests.exceptions.SSLError(exc, request=request) from exc
+            except (urllib3.exceptions.NewConnectionError, OSError) as exc:
+                pool.close()
+                if not is_last:
+                    continue
+                raise requests.exceptions.ConnectionError(
+                    exc, request=request
+                ) from exc
             except urllib3.exceptions.ConnectTimeoutError as exc:
                 pool.close()
                 if not is_last:
@@ -200,13 +207,6 @@ class _PinnedIPHTTPSAdapter(requests.adapters.HTTPAdapter):
             except urllib3.exceptions.TimeoutError as exc:
                 pool.close()
                 raise requests.exceptions.Timeout(
-                    exc, request=request
-                ) from exc
-            except (urllib3.exceptions.NewConnectionError, OSError) as exc:
-                pool.close()
-                if not is_last:
-                    continue
-                raise requests.exceptions.ConnectionError(
                     exc, request=request
                 ) from exc
             except urllib3.exceptions.HTTPError as exc:
@@ -547,7 +547,10 @@ def _resolve_and_validate_webhook_url(url: str) -> tuple[str, list[str]]:
             v4_ips.append(addr)
         else:
             v6_ips.append(addr)
-    ordered_ips = v4_ips + v6_ips
+    # Cap candidate connect targets after validating ALL returned records so a
+    # hostile DNS server returning dozens of blackholed IPs cannot multiply the
+    # connect timeout unboundedly.
+    ordered_ips = (v4_ips + v6_ips)[:6]
     if not ordered_ips:
         raise UnsafeWebhookURLError(
             "webhook_url host could not be resolved: no address records"
