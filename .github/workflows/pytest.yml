@@ -47,10 +47,19 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Run pytest suite
+  # Split the full test suite deterministically across 2 runners by file (see
+  # tests/conftest.py::_partition_items_by_file), with pytest-xdist using all
+  # local vCPUs inside each shard. Keeping pip cache keys identical across both
+  # shards lets both runners share the cached wheels (including compiled freesasa).
+  pytest-shard:
+    name: pytest shard ${{ matrix.shard }}/${{ matrix.total }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+        total: [2]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -85,9 +94,31 @@ jobs:
           pip install -r requirements-dev.txt
 
       # pytest exits non-zero on any failure or error, which fails this step,
-      # this job, and the resulting PR check. --dist loadgroup keeps every test
-      # module together on one worker (preserving module-scoped fixtures) while
-      # serializing files that share the working-tree tmp/ directory into a
-      # single xdist_group (see tests/conftest.py::pytest_collection_modifyitems).
-      - name: Run pytest
+      # this shard, and the fan-in gate job below. --dist loadgroup keeps every
+      # test module together on one worker (preserving module-scoped fixtures)
+      # while serializing files that share the working-tree tmp/ directory into
+      # a single xdist_group (see tests/conftest.py::pytest_collection_modifyitems).
+      - name: Run pytest (shard ${{ matrix.shard }}/${{ matrix.total }})
+        env:
+          PYTEST_SHARD_INDEX: ${{ matrix.shard }}
+          PYTEST_SHARD_COUNT: ${{ matrix.total }}
         run: python -m pytest -n auto --dist loadgroup -q
+
+  # Fan-in gate preserving the exact required status check name on main branch
+  # protection ("Run pytest suite"). Uses always() so it can NEVER resolve to
+  # `skipped` (which GitHub branch protection treats as passing); it runs even
+  # on shard failure, timeout, or cancellation and fails closed unless every
+  # shard returned `success`.
+  test:
+    name: Run pytest suite
+    runs-on: ubuntu-latest
+    needs: [pytest-shard]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    steps:
+      - name: Verify all pytest shards succeeded
+        env:
+          SHARD_RESULT: ${{ needs.pytest-shard.result }}
+        run: |
+          echo "pytest-shard result: ${SHARD_RESULT}"
+          test "${SHARD_RESULT}" = "success"
