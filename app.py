@@ -356,10 +356,15 @@ def create_app() -> Flask:
     def _enforce_csrf():  # noqa: ANN202
         if request.method not in _CSRF_PROTECT_METHODS:
             return None
+        # No matched route → let Flask raise its own 404/405 instead of 403.
+        if request.endpoint is None:
+            return None
         # Guard /account/api-keys/* against non-ASCII _csrf values before
         # delegating to tools.platform_api.account_bp._csrf_ok(), where
         # hmac.compare_digest(str, str) raises TypeError on non-ASCII strings.
         # Legitimate session tokens are secrets.token_urlsafe(32) (ASCII only).
+        # Runs before the CSRF_PROTECT kill-switch because account_bp._csrf_ok
+        # always executes regardless of CSRF_PROTECT.
         if (request.path or "").startswith("/account/api-keys"):
             api_keys_csrf = request.form.get("_csrf") or ""
             if api_keys_csrf and not api_keys_csrf.isascii():
@@ -370,9 +375,6 @@ def create_app() -> Flask:
         # CSRF_PROTECT=0 globally (tests/conftest.py) and the dedicated CSRF
         # suite flips it back on per-test.
         if os.environ.get("CSRF_PROTECT", "1").strip() == "0":
-            return None
-        # No matched route → let Flask raise its own 404/405 instead of 403.
-        if request.endpoint is None:
             return None
         if _csrf_request_is_exempt():
             return None

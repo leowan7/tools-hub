@@ -595,9 +595,20 @@ def test_daily_digest_includes_same_day_datetime_created_at(monkeypatch):
     from cron import daily_digest
 
     # Real GoTrue User.created_at is a datetime whose str() has a space (' '),
-    # which previously sorted BEFORE window_start_iso's 'T' on the same day.
-    now = datetime.now(timezone.utc)
-    same_day_dt = now - timedelta(minutes=15)
+    # which previously sorted BEFORE window_start_iso's 'T' on the SAME UTC date.
+    # Freeze clock to noon UTC and place the signup 6 hours after window_start
+    # on that same UTC calendar date so lexical str() < isoformat() ALWAYS holds.
+    frozen_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    window_start = frozen_now - timedelta(hours=24)
+    same_day_dt = datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)
+    assert str(same_day_dt) < window_start.isoformat()
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen_now if tz is not None else frozen_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(daily_digest, "datetime", _FrozenDatetime)
 
     class _EmptyQ:
         def select(self, *_a, **_k): return self
@@ -871,7 +882,7 @@ def test_reengagement_find_candidates_accepts_naive_now(monkeypatch):
 
 
 def test_requires_wallet_fails_closed_when_env_configured_but_client_returns_none(monkeypatch):
-    from flask import Flask, session as flask_session
+    from flask import Flask
     from shared import wallet_guard
 
     app = Flask(__name__)
@@ -1003,5 +1014,39 @@ def test_account_api_keys_non_ascii_csrf_returns_403_not_500(monkeypatch):
         data={"_csrf": "tést-non-ascii", "label": "ci"},
     )
     assert resp.status_code == 403
+
+
+def test_indexnow_ping_isolates_single_adapter_import_failure(monkeypatch):
+    import importlib
+    from cron import indexnow_ping
+
+    monkeypatch.setenv("FLAG_TOOL_MPNN", "on")
+    real_import = importlib.import_module
+
+    def _flaky_import(name, *args, **kwargs):
+        if name == "tools.germinal":
+            raise ImportError("simulated broken optional dependency")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(indexnow_ping.importlib, "import_module", _flaky_import)
+    urls = indexnow_ping._build_url_list("https://tools.ranomics.com")
+    assert "https://tools.ranomics.com/tools/mpnn" in urls
+    assert "https://tools.ranomics.com/help/tools/mpnn" in urls
+
+    # Blank PUBLIC_BASE_URL falls back cleanly to DEFAULT_HOST instead of relative URLs.
+    monkeypatch.setenv("PUBLIC_BASE_URL", "   ")
+    captured = {}
+
+    def _fake_submit(url_list, *, host):
+        captured["urls"] = url_list
+        captured["host"] = host
+        return {"status": 0, "submitted": len(url_list), "message": "ok"}
+
+    monkeypatch.setattr("shared.indexnow.submit_urls", _fake_submit)
+    res = indexnow_ping.ping_high_value_urls()
+    assert res["submitted"] == len(captured["urls"])
+    assert captured["host"] == "tools.ranomics.com"
+    assert all(u.startswith("https://tools.ranomics.com/") for u in captured["urls"])
+
 
 
