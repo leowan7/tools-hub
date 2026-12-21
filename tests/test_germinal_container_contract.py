@@ -790,3 +790,213 @@ class TestReplacementStackPins:
         self, guarded_source
     ):
         assert "pdbfixer" not in _top_level_imports(guarded_source)
+
+
+def _check_hosted_run_config(yaml_text: str) -> dict:
+    """Validate that ``run/vhh_hosted.yaml`` inherits upstream ``vhh`` before ``_self_``."""
+    import yaml
+
+    first_nonempty = next(
+        (ln.strip() for ln in yaml_text.splitlines() if ln.strip()), ""
+    )
+    assert first_nonempty == "# @package _global_", (
+        f"run/vhh_hosted.yaml must start with '# @package _global_', got {first_nonempty!r}"
+    )
+    data = yaml.safe_load(yaml_text)
+    assert isinstance(data, dict), "run/vhh_hosted.yaml must parse to a YAML mapping"
+    defaults = data.get("defaults")
+    assert defaults == ["vhh", "_self_"], (
+        "run/vhh_hosted.yaml must declare defaults: [vhh, _self_] in that order "
+        "so Hydra merges upstream configs/run/vhh.yaml first and then overlays "
+        "the hosted keys (without defaults, run=vhh_hosted drops the base keys "
+        f"from configs/run/vhh.yaml including cdr_lengths); got {defaults!r}"
+    )
+    return data
+
+
+def _stmt_called_name(stmt) -> str | None:
+    """Return the bare function name if ``stmt`` is a direct ``name(...)`` Expr call."""
+    import ast
+
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+    ):
+        return stmt.value.func.id
+    return None
+
+
+def _check_main_warm_container_hygiene(source: str) -> None:
+    """Assert ``main()`` resets work dir and clears cached complexes before download
+    and clears cached complexes again in ``try/finally``."""
+    import ast
+
+    tree = ast.parse(source)
+    main_fn = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        ),
+        None,
+    )
+    assert main_fn is not None, "run_pipeline.py must define top-level main()"
+
+    top_calls = [
+        (idx, name)
+        for idx, stmt in enumerate(main_fn.body)
+        if (name := _stmt_called_name(stmt)) is not None
+    ]
+    download_indices = [idx for idx, name in top_calls if name == "download_target"]
+    assert download_indices, "main() must call download_target(...)"
+    first_download = download_indices[0]
+
+    reset_before = [
+        idx for idx, name in top_calls
+        if name == "reset_work_dir" and idx < first_download
+    ]
+    assert reset_before, (
+        "main() must unconditionally call reset_work_dir() before download_target()"
+    )
+    clear_before = [
+        idx for idx, name in top_calls
+        if name == "clear_cached_starting_complexes" and idx < first_download
+    ]
+    assert clear_before, (
+        "main() must unconditionally call clear_cached_starting_complexes() "
+        "before download_target()"
+    )
+
+    finally_cleared = any(
+        _stmt_called_name(f_stmt) == "clear_cached_starting_complexes"
+        for stmt in main_fn.body
+        if isinstance(stmt, ast.Try)
+        for f_stmt in stmt.finalbody
+    )
+    assert finally_cleared, (
+        "main() must unconditionally call clear_cached_starting_complexes() "
+        "in a try/finally block"
+    )
+
+
+class TestHostedHydraConfigAndWarmContainerHygiene:
+    """Guard against the two bugs caught by the Rung 1 pilot audit:
+
+    1. ``run=vhh_hosted`` without ``defaults: [vhh, _self_]`` replaces upstream
+       ``configs/run/vhh.yaml`` instead of inheriting it, crashing
+       ``initialize_germinal_run`` on ``cdr_lengths = None``.
+    2. Reusing a warm Modal container without clearing ``WORK_DIR`` and
+       ``pdbs/hosted_target_*.pdb`` leaks prior-job files into ``_ship_raw``
+       and causes upstream's ``if not os.path.exists(starting_pdb_complex)``
+       cache check to reuse Job 1's target PDB for Job 2.
+    """
+
+    def test_vhh_hosted_inherits_upstream_vhh_and_pins_hosted_overrides(self):
+        cfg_path = (
+            _REPO / "tools" / "germinal" / "germinal_configs" / "run" / "vhh_hosted.yaml"
+        )
+        data = _check_hosted_run_config(cfg_path.read_text(encoding="utf-8"))
+        assert data["structure_model"] == "chai"
+        assert data["ablm_model"] == "none"
+        assert data["multi_relax"] is False
+        assert data["pregenerate_seeds"] is True
+        assert data["save_design_trajectory_plots"] is True
+        assert data["save_design_animations"] is False
+
+    @pytest.mark.parametrize(
+        "bad_yaml",
+        [
+            # Original bug: no defaults list at all
+            "# @package _global_\nstructure_model: chai\n",
+            # Reversed order: upstream vhh would overwrite hosted overrides
+            "# @package _global_\ndefaults:\n  - _self_\n  - vhh\nstructure_model: chai\n",
+            # Missing _self_
+            "# @package _global_\ndefaults:\n  - vhh\nstructure_model: chai\n",
+            # Wrong package header
+            "# @package run\ndefaults:\n  - vhh\n  - _self_\nstructure_model: chai\n",
+        ],
+    )
+    def test_hosted_run_config_guard_rejects_broken_inheritance(self, bad_yaml):
+        with pytest.raises(AssertionError):
+            _check_hosted_run_config(bad_yaml)
+
+    def test_clear_cached_starting_complexes_only_removes_hosted_target_files(
+        self, pipeline, tmp_path
+    ):
+        pdbs = tmp_path / "pdbs"
+        pdbs.mkdir()
+        stale_nb = pdbs / "hosted_target_11_8_18_nb.pdb"
+        stale_scfv = pdbs / "hosted_target_11_8_18_scfv.pdb"
+        template_nb = pdbs / "nb.pdb"
+        shipped_pdl1 = pdbs / "pdl1.pdb"
+        for p in (stale_nb, stale_scfv, template_nb, shipped_pdl1):
+            p.write_text("ATOM\nEND\n", encoding="utf-8")
+
+        removed = pipeline.clear_cached_starting_complexes(tmp_path)
+        assert removed == 2
+        assert not stale_nb.exists()
+        assert not stale_scfv.exists()
+        assert template_nb.exists()
+        assert shipped_pdl1.exists()
+
+    def test_reset_work_dir_wipes_stale_prior_job_files(self, pipeline, tmp_path):
+        work = tmp_path / "germinal_work"
+        old_file = work / "results" / "prior_job" / "designs.csv"
+        old_file.parent.mkdir(parents=True)
+        old_file.write_text("design_name\nold\n", encoding="utf-8")
+
+        out = pipeline.reset_work_dir(work)
+        assert out == work
+        assert work.is_dir()
+        assert list(work.iterdir()) == []
+
+    def test_main_resets_work_dir_and_clears_cached_starting_complexes(self):
+        source = (_REPO / "tools" / "germinal" / "run_pipeline.py").read_text(
+            encoding="utf-8"
+        )
+        _check_main_warm_container_hygiene(source)
+
+    @pytest.mark.parametrize(
+        "bad_source",
+        [
+            # Wrong ordering: reset_work_dir() AFTER download_target() deletes target.pdb
+            (
+                "def main():\n"
+                "    clear_cached_starting_complexes()\n"
+                "    download_target('u', 'p')\n"
+                "    reset_work_dir()\n"
+                "    try:\n"
+                "        pass\n"
+                "    finally:\n"
+                "        clear_cached_starting_complexes()\n"
+            ),
+            # Missing finally cleanup (even with two calls at top of main)
+            (
+                "def main():\n"
+                "    reset_work_dir()\n"
+                "    clear_cached_starting_complexes()\n"
+                "    clear_cached_starting_complexes()\n"
+                "    download_target('u', 'p')\n"
+                "    try:\n"
+                "        pass\n"
+                "    finally:\n"
+                "        pass\n"
+            ),
+            # Guarded dead code inside if False
+            (
+                "def main():\n"
+                "    if False:\n"
+                "        reset_work_dir()\n"
+                "        clear_cached_starting_complexes()\n"
+                "    download_target('u', 'p')\n"
+                "    try:\n"
+                "        pass\n"
+                "    finally:\n"
+                "        clear_cached_starting_complexes()\n"
+            ),
+        ],
+    )
+    def test_main_warm_container_hygiene_guard_rejects_broken_wiring(self, bad_source):
+        with pytest.raises(AssertionError):
+            _check_main_warm_container_hygiene(bad_source)
