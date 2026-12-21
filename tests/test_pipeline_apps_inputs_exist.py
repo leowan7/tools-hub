@@ -1,4 +1,4 @@
-"""The five composite pipeline apps: their build inputs exist and trigger a deploy.
+"""The six composite pipeline apps: their build inputs exist and trigger a deploy.
 
 Each ``infrastructure/modal/<tool>_app.py`` names repo-relative files that
 ``modal deploy`` reads from the repo root. This fails when one of them is
@@ -43,7 +43,7 @@ def _covered(path: str, patterns: list[str]) -> bool:
 
 def test_every_build_input_exists_and_is_a_deploy_trigger():
     patterns = re.findall(r"^\s+- '([^']+)'\s*$", _WORKFLOW, re.M)
-    assert len(_APPS) == 5
+    assert len(_APPS) == 6
     for app in _APPS:
         for rel in sorted(_inputs(app)):
             assert (_REPO / rel).exists(), "%s needs %s" % (app.name, rel)
