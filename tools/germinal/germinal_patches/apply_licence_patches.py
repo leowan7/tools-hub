@@ -126,7 +126,11 @@ EDITS: list[tuple[str, str, str, str]] = [
         "    def get_ablm_grad(self, seq, method=None):\n"
         "        import numpy as _np\n"
         "\n"
-        "        return _np.zeros_like(_np.asarray(seq, dtype=_np.float32)), 0.0\n",
+        "        arr = seq['logits'] if isinstance(seq, dict) else seq\n"
+        "        arr = _np.asarray(arr, dtype=_np.float32)\n"
+        "        if arr.ndim == 3 and arr.shape[0] == 1:\n"
+        "            arr = arr[0]\n"
+        "        return _np.zeros_like(arr), 0.0\n",
         "ColabDesign prep.py IgLM import",
     ),
     (

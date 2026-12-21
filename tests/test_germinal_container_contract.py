@@ -746,6 +746,10 @@ class TestReplacementStackPins:
     def test_validate_image_checks_freebindcraft_cuda_plugin_and_chai_weights(self):
         code = _executable_python_code(self._validate_image())
         for needle in (
+            "_NoAntibodyLM",
+            "get_ablm_grad",
+            "normalize_ablm_grad",
+            "pcgrad",
             "shim._freebindcraft()",
             "_HAS_FREESASA",
             "OpenMM-CUDA-12",
@@ -763,6 +767,53 @@ class TestReplacementStackPins:
                 f"tools/germinal/validate_image.py missing executable build-time "
                 f"check for {needle}"
             )
+
+    def test_no_antibody_lm_patch_handles_aux_seq_dict_and_2d_array(self):
+        """Exercise the real ``_NoAntibodyLM`` class injected by
+        ``apply_licence_patches.py`` against both ColabDesign call sites:
+        ``design.py:342`` passes ``self.aux["seq"]`` (a dict containing a
+        3-D ``logits`` tensor) while ``design.py:703/711`` pass a 2-D one-hot
+        array. Both must return a 2-D ``(L, 20)`` float32 zero gradient and
+        ``0.0`` log-likelihood.
+        """
+        import numpy as np
+
+        patch_path = (
+            _REPO / "tools" / "germinal" / "germinal_patches" / "apply_licence_patches.py"
+        )
+        spec = importlib.util.spec_from_file_location("germinal_licence_patches", patch_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        prep_snippets = [
+            new for rel, _old, new, _why in mod.EDITS
+            if rel == "colabdesign/colabdesign/af/prep.py" and "class _NoAntibodyLM" in new
+        ]
+        assert len(prep_snippets) == 1, "expected exactly one _NoAntibodyLM patch snippet"
+        ns: dict = {}
+        exec(prep_snippets[0], ns)
+        lm = ns["_NoAntibodyLM"]()
+
+        # Call site 1 (design.py:342): aux["seq"] dict with (1, L, 20) logits
+        grad_dict, ll_dict = lm.get_ablm_grad(
+            {
+                "logits": np.ones((1, 131, 20), dtype=np.float32),
+                "pseudo": np.ones((1, 131, 20), dtype=np.float32),
+            },
+            method=None,
+        )
+        assert grad_dict.shape == (131, 20)
+        assert grad_dict.dtype == np.float32
+        assert np.all(grad_dict == 0.0)
+        assert ll_dict == 0.0
+
+        # Call site 2 (design.py:703, 711): 2-D one-hot array (L, 20)
+        one_hot = np.eye(20, dtype=np.float32)[np.arange(131) % 20]
+        grad_arr, ll_arr = lm.get_ablm_grad(one_hot, method="pll")
+        assert grad_arr.shape == (131, 20)
+        assert grad_arr.dtype == np.float32
+        assert np.all(grad_arr == 0.0)
+        assert ll_arr == 0.0
 
     @pytest.mark.parametrize(
         "comment_or_docstring",

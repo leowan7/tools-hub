@@ -52,6 +52,25 @@ assert haiku.__version__ == "0.0.13", haiku.__version__
 from colabdesign import mk_afdesign_model, clear_mem  # noqa: F401
 from colabdesign.mpnn import mk_mpnn_model  # noqa: F401
 
+# 3b. Exercise _NoAntibodyLM.get_ablm_grad with both call-site input types
+#     (the aux["seq"] dict from design.py:342 and the 2-D one-hot array from
+#     design.py:703/711) and verify it merges cleanly through
+#     normalize_ablm_grad and pcgrad.
+import numpy as _np
+from colabdesign.af.prep import _NoAntibodyLM
+from colabdesign.af.design import normalize_ablm_grad, pcgrad
+_no_lm = _NoAntibodyLM()
+_g_dict, _ll_dict = _no_lm.get_ablm_grad(
+    {"logits": _np.ones((1, 131, 20), dtype=_np.float32)}
+)
+assert _g_dict.shape == (131, 20) and _g_dict.dtype == _np.float32 and _ll_dict == 0.0
+_g_arr, _ll_arr = _no_lm.get_ablm_grad(_np.zeros((131, 20), dtype=_np.float32), method="pll")
+assert _g_arr.shape == (131, 20) and _g_arr.dtype == _np.float32 and _ll_arr == 0.0
+_af_grad = _np.ones((1, 131, 20), dtype=_np.float32)
+_norm_grad = normalize_ablm_grad(_g_dict, _af_grad)
+_merged_grad, _, _ = pcgrad(_af_grad[0], _norm_grad)
+assert _merged_grad.shape == (1, 131, 20) and _np.allclose(_merged_grad, _af_grad)
+
 # 4. germinal's filter module must import with no PyRosetta present. Upstream
 #    imports pyrosetta_utils unconditionally at filter_utils.py:17, so this
 #    assertion is what proves the shim is wired in rather than bypassed.
