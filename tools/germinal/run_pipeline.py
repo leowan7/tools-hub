@@ -760,26 +760,41 @@ def _sweep_designs_unlocked(
     return new
 
 
-def read_failure_counts(experiment: str) -> dict[str, int]:
+def read_failure_counts(experiment: str, work_dir: Path | None = None) -> dict[str, int]:
     """Why trajectories were rejected, from germinal's own failure_counts.csv.
 
     This is what turns "0 designs" from an unexplained outcome into an
     answerable one, and a zero-accept run is a NORMAL outcome on this tool
     (upstream reports roughly one passing design per GPU hour), so the reason
     matters as much as the count.
+
+    Upstream ``germinal/utils/io.py:473-493`` writes ``failure_counts.csv`` in
+    WIDE format via pandas ``to_csv(..., index=False)``: the header row carries
+    failure reason names (e.g. ``Trajectory_logits_pLDDT,Trajectory_Clashes``)
+    and the data row carries their counts (e.g. ``1,2``). Parsing with
+    ``csv.DictReader`` handles both 1-column and multi-column files; the prior
+    2-column ``csv.reader`` loop silently returned ``{}`` on 1-column files and
+    misread numeric values as keys on multi-column files.
     """
-    path = WORK_DIR / "results" / experiment / "failure_counts.csv"
+    base = work_dir if work_dir is not None else WORK_DIR
+    path = base / "results" / experiment / "failure_counts.csv"
     counts: dict[str, int] = {}
-    if not path.is_file():
+    if not path.is_file() or path.stat().st_size == 0:
         return counts
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
-            for row in csv.reader(fh):
-                if len(row) >= 2:
-                    try:
-                        counts[row[0].strip()] = int(float(row[1]))
-                    except (TypeError, ValueError):
+            for row in csv.DictReader(fh):
+                for key, raw in row.items():
+                    if not key:
                         continue
+                    name = key.strip()
+                    if not name or raw is None or not str(raw).strip():
+                        continue
+                    try:
+                        val = int(float(str(raw).strip()))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    counts[name] = counts.get(name, 0) + val
     except (OSError, csv.Error) as exc:
         logger.warning("could not read failure counts: %s", exc)
     return counts

@@ -1051,3 +1051,38 @@ class TestHostedHydraConfigAndWarmContainerHygiene:
     def test_main_warm_container_hygiene_guard_rejects_broken_wiring(self, bad_source):
         with pytest.raises(AssertionError):
             _check_main_warm_container_hygiene(bad_source)
+
+
+class TestReadFailureCountsWideCsv:
+    """Upstream ``germinal/utils/io.py:473-493`` writes ``failure_counts.csv``
+    in wide pandas format (header = reason names, data row = counts). Pilot #3
+    caught that the old 2-column ``csv.reader`` loop returned ``{}`` for a
+    1-column wide CSV and misread numeric counts as keys for multi-column CSVs.
+    """
+
+    def _write_csv(self, tmp_path: Path, experiment: str, content: str) -> None:
+        csv_path = tmp_path / "results" / experiment / "failure_counts.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        csv_path.write_text(content, encoding="utf-8")
+
+    def test_single_column_wide_csv_from_pilot_parses_count(self, pipeline, tmp_path):
+        self._write_csv(tmp_path, "exp1", "Trajectory_logits_pLDDT\n1\n")
+        assert pipeline.read_failure_counts("exp1", work_dir=tmp_path) == {
+            "Trajectory_logits_pLDDT": 1,
+        }
+
+    def test_multi_column_wide_csv_parses_all_reasons_and_floats(self, pipeline, tmp_path):
+        self._write_csv(
+            tmp_path,
+            "exp2",
+            "Trajectory_logits_pLDDT,Trajectory_Clashes,interface_shape_comp\n3,1.0,\n",
+        )
+        assert pipeline.read_failure_counts("exp2", work_dir=tmp_path) == {
+            "Trajectory_logits_pLDDT": 3,
+            "Trajectory_Clashes": 1,
+        }
+
+    def test_empty_or_missing_failure_counts_returns_empty_dict(self, pipeline, tmp_path):
+        self._write_csv(tmp_path, "empty", "")
+        assert pipeline.read_failure_counts("empty", work_dir=tmp_path) == {}
+        assert pipeline.read_failure_counts("missing", work_dir=tmp_path) == {}
