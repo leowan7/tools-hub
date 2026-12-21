@@ -766,11 +766,6 @@
     // -----------------------------------------------------------------------
     // Chain ids reach this table from SAbDab's summary CSV, and the rows are
     // built with innerHTML (see tr.innerHTML below).
-    function escText(s) {
-      return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
-        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-      });
-    }
 
     function renderKnownBinders(binders, epitopes) {
       // Local escaper so this function stays self-contained when extracted
@@ -803,7 +798,8 @@
         var tr = document.createElement('tr');
         var pdbId = b.pdb_id == null ? '' : String(b.pdb_id);
         var pdbLink = '<a href="https://www.rcsb.org/structure/' + encodeURIComponent(pdbId) + '" target="_blank" rel="noopener noreferrer" class="pdb-link">' + _esc(pdbId) + '</a>';
-        var res = b.resolution != null ? b.resolution.toFixed(1) + ' \u00c5' : 'N/A';
+        var resNum = b.resolution != null && b.resolution !== '' ? Number(b.resolution) : NaN;
+        var res = isFinite(resNum) ? resNum.toFixed(1) + ' \u00c5' : 'N/A';
         // An ABSENT contact_residues and a PRESENT empty one mean different
         // things, and `b.contact_residues || []` collapses them. What each one
         // means is written down once, in scout/epitope_db.py's module

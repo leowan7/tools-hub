@@ -387,27 +387,28 @@ def top_up_wallet(
     if client is None:
         logger.error("top_up_wallet: Supabase service client missing.")
         return None
-    try:
-        dup = (
-            client.table("wallet_transactions")
-            .select("id")
-            .eq("stripe_event_id", stripe_event_id)
-            .limit(1)
-            .execute()
-        )
-        if getattr(dup, "data", None):
-            logger.info(
-                "top_up_wallet: idempotent skip for event=%s user=%s",
-                stripe_event_id, user_id,
-            )
-            return _wallet(user_id)
-    except Exception:
-        logger.warning(
-            "top_up_wallet: dup check failed event=%s",
-            stripe_event_id, exc_info=True,
-        )
     clean_event_id = (stripe_event_id or "").strip() or None
     clean_pi_id = (stripe_payment_intent_id or "").strip() or None
+    if clean_event_id:
+        try:
+            dup = (
+                client.table("wallet_transactions")
+                .select("id")
+                .eq("stripe_event_id", clean_event_id)
+                .limit(1)
+                .execute()
+            )
+            if getattr(dup, "data", None):
+                logger.info(
+                    "top_up_wallet: idempotent skip for event=%s user=%s",
+                    clean_event_id, user_id,
+                )
+                return _wallet(user_id)
+        except Exception:
+            logger.warning(
+                "top_up_wallet: dup check failed event=%s",
+                clean_event_id, exc_info=True,
+            )
     try:
         client.rpc(
             "credit_wallet",

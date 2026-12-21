@@ -10,6 +10,7 @@ names are unchanged apart from the ``public.`` blueprint prefix.
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 from flask import (
@@ -189,7 +190,10 @@ def sitemap_xml():
     """
     from datetime import datetime, timezone  # noqa: PLC0415
 
-    base = request.url_root.rstrip("/")
+    base = (
+        os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        or request.url_root.rstrip("/")
+    )
     today = datetime.now(timezone.utc).date().isoformat()
 
     _static_paths = [
@@ -291,6 +295,8 @@ def _sanitize_track_props(raw) -> dict:  # noqa: ANN001
         if not isinstance(k, str) or not k.strip():
             continue
         key = k.strip()[:64]
+        if isinstance(v, float) and not math.isfinite(v):
+            continue
         if v is None or isinstance(v, (bool, int, float)):
             clean[key] = v
         elif isinstance(v, str):

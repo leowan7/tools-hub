@@ -48,6 +48,9 @@ def _fibonacci_hemisphere(n: int, center_of_mass: np.ndarray, centroid: np.ndarr
         (n, 3) array of unit direction vectors uniformly distributed on the
         outward hemisphere facing away from the protein center of mass.
     """
+    if n <= 0:
+        return np.empty((0, 3), dtype=float)
+
     outward = centroid - center_of_mass
     outward_norm = np.linalg.norm(outward)
     if outward_norm < 1e-6:

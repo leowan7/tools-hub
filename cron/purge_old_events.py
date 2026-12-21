@@ -15,9 +15,9 @@ Configuration
 ``PII_RETENTION_DAYS``  default 365 — rows with ``created_at`` older than
                         this are purged.
 
-Deletes are batched (1000 ids per statement) so a large first run does not
-build one giant statement or response. Both tables have an indexed
-``created_at`` (migrations 0015/0016), so the age filter is cheap.
+Deletes are batched (100 ids per statement) so a large first run does not
+build one giant statement or exceed PostgREST URL length limits. Both tables
+have an indexed ``created_at`` (migrations 0015/0016), so the age filter is cheap.
 
 CLI entry point::
 

@@ -719,9 +719,14 @@ def requires_wallet(view_func=None, *, tool_slug=None):
 
             # Detect a missing service client (tests, dev with no Supabase).
             # When Supabase IS configured, a failed or missing wallet lookup
-            # MUST fail closed so transient DB errors can never dispatch
-            # unbilled GPU jobs.
-            from shared.credits import get_service_client  # noqa: PLC0415
+            # MUST fail closed so transient DB or create_client() errors can
+            # never dispatch unbilled GPU jobs. Check service_client_available()
+            # (pure env check, zero httpx.Client allocation) before falling back
+            # to get_service_client() for tests that monkeypatch the client.
+            from shared.credits import (  # noqa: PLC0415
+                get_service_client,
+                service_client_available,
+            )
 
             wallet_err = False
             try:
@@ -735,7 +740,11 @@ def requires_wallet(view_func=None, *, tool_slug=None):
                 wallet_row = None
                 wallet_err = True
             if wallet_row is None:
-                if wallet_err or get_service_client() is not None:
+                if (
+                    wallet_err
+                    or service_client_available()
+                    or get_service_client() is not None
+                ):
                     logger.error(
                         "requires_wallet: refusing unbilled submit for %s "
                         "(tool=%s) because wallet row could not be loaded",

@@ -918,12 +918,6 @@ def send_campaign_submitted_emails(
         _params.append(f"truncated={int(truncated)}")
     if _params:
         campaign_url += "?" + "&".join(_params)
-    # `&` is a raw ampersand in the plain-text body and an entity in the HREF.
-    # An unescaped `&` in an attribute is what an HTML parser resolves against
-    # its entity table, and the parameter names here begin with `d` and `t`, so
-    # the risk is a client that is stricter than a browser rather than a live
-    # break. Only this URL can carry a query, so only this one is escaped.
-    campaign_href = campaign_url.replace("&", "&amp;")
     source = _handoff_source(campaign)
     admin_url = f"{base_url}/admin/lab-projects/{campaign.id}"
     tools_line = _source_tools_line(source_tools)
@@ -935,14 +929,15 @@ def send_campaign_submitted_emails(
     # is not something the file can assert.
     _td = 'style="color:#666;padding:4px 12px 4px 0;"'
     tools_row = (
-        f"<tr><td {_td}>Designs from</td><td>{tools_line}</td></tr>"
+        f"<tr><td {_td}>Designs from</td><td>{_html.escape(tools_line)}</td></tr>"
         if tools_line else ""
     )
     source_row = ""
     if source:
         source_row = (
-            f"<tr><td {_td}>{source[0]}</td>"
-            f'<td><a href="{admin_url}#shortlisted-designs">{source[1]}</a></td></tr>'
+            f"<tr><td {_td}>{_html.escape(str(source[0]))}</td>"
+            f'<td><a href="{_html.escape(admin_url, quote=True)}#shortlisted-designs">'
+            f"{_html.escape(str(source[1]))}</a></td></tr>"
         )
 
     # Shortlist size. A 'web' row carries candidate_indices; a 'campaign' or

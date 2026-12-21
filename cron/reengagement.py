@@ -109,7 +109,12 @@ def find_candidates(
     from shared.credits import get_service_client, list_all_auth_users  # noqa: PLC0415
     from shared.jobs import _email_pref_enabled  # noqa: PLC0415
 
-    now = now or datetime.now(timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
     inactivity_cutoff = now - timedelta(days=INACTIVITY_DAYS)
     cooldown_cutoff = now - timedelta(days=REENGAGEMENT_COOLDOWN_DAYS)
 
@@ -121,10 +126,11 @@ def find_candidates(
     #    1,000-row default response cap are never silently truncated.
     rows: list[dict] = []
     funded_user_ids: list[str] = []
+    _max_pages = 10_000
     try:
         offset = 0
         page_size = 1000
-        while True:
+        for _ in range(_max_pages):
             page = (
                 client.table("user_wallets")
                 .select("user_id,balance_usd")
@@ -139,6 +145,8 @@ def find_candidates(
             if len(page) < page_size:
                 break
             offset += page_size
+        else:
+            raise RuntimeError("reengagement: user_wallets pagination exceeded safety cap")
         funded_user_ids = list(
             dict.fromkeys(r["user_id"] for r in rows if r.get("user_id"))
         )
@@ -169,7 +177,7 @@ def find_candidates(
         for i in range(0, len(funded_user_ids), _IN_CHUNK):
             chunk = funded_user_ids[i:i + _IN_CHUNK]
             offset = 0
-            while True:
+            for _ in range(_max_pages):
                 batch = (
                     client.table("tool_jobs")
                     .select("user_id,tool,created_at")
@@ -203,6 +211,8 @@ def find_candidates(
                 if len(batch) < page_size:
                     break
                 offset += page_size
+            else:
+                raise RuntimeError("reengagement: tool_jobs pagination exceeded safety cap")
     except Exception:
         logger.warning(
             "reengagement: tool_jobs query failed", exc_info=True,

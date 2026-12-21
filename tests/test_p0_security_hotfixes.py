@@ -479,10 +479,19 @@ renderKnownBinders([{
   pdb_id: '"><img src=x onerror=alert(1)>',
   binder_type: '<script>evil()</script>',
   species: '<svg onload=alert(2)>',
-  resolution: 2.1,
+  resolution: 'not-a-number',
   affinity: '<b onmouseover=alert(3)>1nM</b>',
   contact_residues: [10],
   contact_chain: '<img src=y>',
+}, {
+  pdb_id: '1ABC',
+  binder_type: 'Fab',
+  species: 'human',
+  resolution: 2.1,
+  affinity: '5 nM',
+  contact_residues: [],
+  contact_unresolved: ['<img src=z onerror=alert(4)>'],
+  contact_chain: 'A',
 }], []);
 process.stdout.write(JSON.stringify(rows));
 """,
@@ -490,17 +499,21 @@ process.stdout.write(JSON.stringify(rows));
     )
     proc = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
-    (row_html,) = json.loads(proc.stdout)
+    row_html, row_unresolved_html = json.loads(proc.stdout)
     # None of the injected tags or href breakouts may appear unescaped.
-    assert "<script>" not in row_html
-    assert "<img " not in row_html
-    assert "<svg " not in row_html
-    assert "<b " not in row_html
+    for html_row in (row_html, row_unresolved_html):
+        assert "<script>" not in html_row
+        assert "<img " not in html_row
+        assert "<svg " not in html_row
+        assert "<b " not in html_row
+    assert "NaN" not in row_html
+    assert "N/A" in row_html
     assert 'href="https://www.rcsb.org/structure/%22%3E%3Cimg' in row_html
     assert "&lt;script&gt;evil()&lt;/script&gt;" in row_html
     assert "&lt;svg onload=alert(2)&gt;" in row_html
     assert "&lt;b onmouseover=alert(3)&gt;1nM&lt;/b&gt;" in row_html
     assert "(chain &lt;img src=y&gt;)" in row_html
+    assert "&lt;img src=z onerror=alert(4)&gt;" in row_unresolved_html
 
 
 # ---------------------------------------------------------------------------
@@ -688,8 +701,25 @@ def test_reengagement_chunks_tool_jobs_in_filter(monkeypatch):
 
 
 def test_procfile_and_railwayignore_and_security_migration():
+    import ast
+    from cron import indexnow_ping
+
     procfile = (REPO_ROOT / "Procfile").read_text(encoding="utf-8")
-    assert "flask --app app:app indexnow:ping" in procfile
+    assert "python -m cron.indexnow_ping" in procfile
+    assert "flask --app app:app indexnow:ping" not in procfile
+
+    # Verify indexnow_ping registers the exact same tool adapter set as app.py
+    # so standalone `python -m cron.indexnow_ping` covers all tools without
+    # booting Flask, shared.metrics, or APScheduler.
+    app_tree = ast.parse((REPO_ROOT / "app.py").read_text(encoding="utf-8"))
+    app_tool_imports = {
+        alias.name
+        for node in ast.walk(app_tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name.startswith("tools.") and alias.name.count(".") == 1
+    }
+    assert set(indexnow_ping._TOOL_ADAPTER_MODULES) == app_tool_imports
 
     railwayignore = (REPO_ROOT / ".railwayignore").read_text(encoding="utf-8")
     for entry in (".env", "tests/", "docker/", "infrastructure/", "supabase/"):
@@ -726,6 +756,14 @@ def test_procfile_and_railwayignore_and_security_migration():
         "scout_run_count_30d",
     ):
         assert f"REVOKE ALL ON TABLE public.{view} FROM PUBLIC, anon, authenticated;" in sql_51
+
+    sql_52 = (
+        REPO_ROOT / "supabase" / "migrations" / "0052_security_hardening_round2.sql"
+    ).read_text(encoding="utf-8")
+    assert "DROP POLICY IF EXISTS tool_inputs_insert_own ON storage.objects;" in sql_52
+    assert "DROP POLICY IF EXISTS tool_inputs_delete_own ON storage.objects;" in sql_52
+    assert "REVOKE ALL ON TABLE public.api_keys FROM PUBLIC, anon, authenticated;" in sql_52
+    assert "hashed_token" not in sql_52.split("GRANT SELECT (", 1)[1].split(") ON TABLE public.api_keys", 1)[0]
 
 
 def test_top_up_wallet_normalizes_empty_payment_intent_to_none(monkeypatch):
@@ -787,4 +825,183 @@ def test_daily_digest_parse_ts_normalizes_non_utc_offset():
 
     dt = _parse_ts("2026-12-20T14:00:00+02:00")
     assert dt == datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# 10. Round 2 adversarial review regressions
+# ---------------------------------------------------------------------------
+
+
+def test_reengagement_find_candidates_accepts_naive_now(monkeypatch):
+    from cron import reengagement
+
+    class _Q:
+        def __init__(self, table):
+            self._table = table
+        def select(self, *_a, **_k): return self
+        def gt(self, *_a, **_k): return self
+        def order(self, *_a, **_k): return self
+        def range(self, *_a, **_k): return self
+        def in_(self, *_a, **_k): return self
+        def execute(self):
+            if self._table == "user_wallets":
+                return SimpleNamespace(data=[{"user_id": "u-naive", "balance_usd": 10}])
+            return SimpleNamespace(data=[{
+                "user_id": "u-naive",
+                "tool": "mpnn",
+                "created_at": "2026-11-01T00:00:00+00:00",
+            }])
+
+    class _Client:
+        def table(self, name): return _Q(name)
+
+    user = SimpleNamespace(
+        id="u-naive",
+        email="researcher@lab.org",
+        created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+        user_metadata={"reengagement_email_sent_at": "2026-10-15T00:00:00+00:00"},
+    )
+    monkeypatch.setattr("shared.credits.get_service_client", lambda: _Client())
+    monkeypatch.setattr("shared.credits.list_all_auth_users", lambda _c: [user])
+    monkeypatch.setattr("shared.jobs._email_pref_enabled", lambda *_a, **_k: True)
+
+    cands = reengagement.find_candidates(now=datetime(2026, 12, 20, 12, 0, 0))
+    assert len(cands) == 1
+    assert cands[0].user_id == "u-naive"
+
+
+def test_requires_wallet_fails_closed_when_env_configured_but_client_returns_none(monkeypatch):
+    from flask import Flask, session as flask_session
+    from shared import wallet_guard
+
+    app = Flask(__name__)
+    app.secret_key = "test-secret"
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "svc-test-key")
+    monkeypatch.setattr("shared.credits.get_service_client", lambda: None)
+    monkeypatch.setattr(wallet_guard, "get_or_create_wallet", lambda _uid: None)
+    monkeypatch.setattr(wallet_guard, "estimated_cost_for_tool", lambda _uid, _slug, _params: Decimal("1.00"))
+
+    ran = []
+
+    @app.route("/run", methods=["POST"])
+    @wallet_guard.requires_wallet(tool_slug="mpnn")
+    def _run():
+        ran.append(True)
+        return ("ok", 200)
+
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["user_id"] = "u-env-only"
+    resp = client.post("/run", data={})
+    assert resp.status_code == 503
+    assert not ran
+
+
+def test_modal_webhooks_handle_infinity_non_dict_and_terminal_toctou(monkeypatch):
+    from flask import Flask
+    from webhooks import modal as modal_webhook
+    from webhooks import uploads as uploads_webhook
+
+    assert modal_webhook._safe_int(float("inf")) == 0
+    assert modal_webhook._safe_int(float("-inf")) == 0
+    assert modal_webhook._safe_int(float("nan")) == 0
+    assert modal_webhook._safe_int(True) == 0
+    assert modal_webhook._safe_int("42") == 42
+
+    app = Flask(__name__)
+    modal_webhook.register_modal_webhooks(app)
+    uploads_webhook.register_upload_urls(app)
+    client = app.test_client()
+
+    # Non-dict JSON bodies must not 500 on heartbeat or unauthenticated result webhook.
+    r_hb = client.post("/webhooks/heartbeat", data='["not-a-dict"]', content_type="application/json")
+    assert r_hb.status_code == 200
+    assert r_hb.get_json()["reason"] == "invalid_body"
+
+    fake_job = SimpleNamespace(
+        id="job-tok",
+        status="running",
+        job_token="secret-token",
+        inputs={},
+        started_at=None,
+    )
+    monkeypatch.setattr(modal_webhook, "get_job", lambda _jid: fake_job)
+    r_res = client.post(
+        "/webhooks/modal/job-tok/wrong-token",
+        data='["not-a-dict"]',
+        content_type="application/json",
+    )
+    assert r_res.status_code == 403
+
+    monkeypatch.setattr(uploads_webhook, "get_job", lambda _jid: fake_job)
+    r_up = client.post(
+        "/api/upload-urls/job-tok/secret-token",
+        data='["not-a-dict"]',
+        content_type="application/json",
+    )
+    assert r_up.status_code == 400
+
+    # Heartbeat TOCTOU: job is pending on initial fetch, becomes cancelled before mark_running re-fetch.
+    seq = iter([
+        SimpleNamespace(id="job-race", status="pending", job_token="tok", inputs={}, started_at=None),
+        SimpleNamespace(id="job-race", status="cancelled", job_token="tok", inputs={}, started_at=None),
+    ])
+    writes = []
+    monkeypatch.setattr(modal_webhook, "get_job", lambda _jid: next(seq))
+    monkeypatch.setattr(modal_webhook, "mark_running", lambda *_a, **_k: None)
+    monkeypatch.setattr(modal_webhook, "_append_heartbeat_state", lambda **kw: writes.append(kw))
+    r_race = client.post("/webhooks/heartbeat", json={"job_id": "job-race", "stage": "late"})
+    assert r_race.status_code == 200
+    assert r_race.get_json()["reason"] == "already_terminal"
+    assert not writes
+
+
+def test_api_track_drops_non_finite_floats_and_sitemap_uses_public_base_url(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBHOOK_SWEEP_ENABLED", "0")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tools.ranomics.com")
+    from app import create_app
+
+    app = create_app()
+    app.config["TESTING"] = True
+    recorded = []
+    monkeypatch.setattr("shared.events.log_event", lambda *a, **kw: recorded.append(kw))
+
+    client = app.test_client()
+    r = client.post(
+        "/api/track",
+        data='{"event_type":"pricing_view","props":{"bad":NaN,"inf":Infinity,"ok":3.5}}',
+        content_type="application/json",
+    )
+    assert r.status_code == 204
+    assert recorded[-1]["props"] == {"ok": 3.5}
+
+    sm = client.get("/sitemap.xml", headers={"Host": "evil.example"})
+    assert sm.status_code == 200
+    xml = sm.get_data(as_text=True)
+    assert "evil.example" not in xml
+    assert "<loc>https://tools.ranomics.com/</loc>" in xml
+
+
+def test_account_api_keys_non_ascii_csrf_returns_403_not_500(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("WEBHOOK_SWEEP_ENABLED", "0")
+    monkeypatch.setenv("ENABLE_PLATFORM_API", "1")
+    monkeypatch.setenv("CSRF_PROTECT", "1")
+    from app import create_app
+
+    app = create_app()
+    app.config["TESTING"] = True
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["user_id"] = "u-api-key"
+        sess["user_email"] = "scientist@lab.org"
+        sess["_platform_api_csrf"] = "ascii-token-123"
+    resp = client.post(
+        "/account/api-keys/create",
+        data={"_csrf": "tést-non-ascii", "label": "ci"},
+    )
+    assert resp.status_code == 403
+
 

@@ -14,11 +14,41 @@ No-ops if ``INDEXNOW_KEY`` is unset.
 """
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from typing import List
 
 logger = logging.getLogger(__name__)
+
+# Tool adapter packages that register themselves in tools.base._REGISTRY on
+# import. Kept in sync with app.py so ``python -m cron.indexnow_ping`` can
+# enumerate enabled tool URLs without importing Flask, shared.metrics, or
+# APScheduler.
+_TOOL_ADAPTER_MODULES: tuple[str, ...] = (
+    "tools.af2",
+    "tools.bindcraft",
+    "tools.boltz2",
+    "tools.boltzgen",
+    "tools.colabfold",
+    "tools.esmfold",
+    "tools.esmfold2_design",
+    "tools.germinal",
+    "tools.iggm",
+    "tools.mpnn",
+    "tools.opendde",
+    "tools.proteina",
+    "tools.pxdesign",
+    "tools.rfantibody",
+    "tools.rfd4",
+    "tools.rfdiffusion",
+)
+
+
+def _register_tool_adapters() -> None:
+    """Import every tool adapter package so tools.base.all_adapters() is populated."""
+    for mod in _TOOL_ADAPTER_MODULES:
+        importlib.import_module(mod)
 
 
 def _build_url_list(base: str) -> List[str]:
@@ -43,6 +73,7 @@ def _build_url_list(base: str) -> List[str]:
     urls: List[str] = [f"{base}{path}" for path in static_paths]
 
     try:
+        _register_tool_adapters()
         for adapter in tool_base.all_adapters():
             if not tool_enabled(adapter.slug):
                 continue

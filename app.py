@@ -356,6 +356,14 @@ def create_app() -> Flask:
     def _enforce_csrf():  # noqa: ANN202
         if request.method not in _CSRF_PROTECT_METHODS:
             return None
+        # Guard /account/api-keys/* against non-ASCII _csrf values before
+        # delegating to tools.platform_api.account_bp._csrf_ok(), where
+        # hmac.compare_digest(str, str) raises TypeError on non-ASCII strings.
+        # Legitimate session tokens are secrets.token_urlsafe(32) (ASCII only).
+        if (request.path or "").startswith("/account/api-keys"):
+            api_keys_csrf = request.form.get("_csrf") or ""
+            if api_keys_csrf and not api_keys_csrf.isascii():
+                abort(403, description="CSRF token missing or invalid.")
         # Operational kill-switch (default ON). Read at request time so an
         # operator can disable enforcement without a redeploy if this blanket
         # control unexpectedly breaks a form in prod. The test suite sets

@@ -578,7 +578,8 @@ function renderFeasibilityResults(data) {
   badge.style.color = '#fff';
 
   // Composite score
-  document.getElementById('composite-score').textContent = data.composite_feasibility.toFixed(2);
+  var compScore = Number(data.composite_feasibility);
+  document.getElementById('composite-score').textContent = isFinite(compScore) ? compScore.toFixed(2) : '0.00';
   var tierEl = document.getElementById('score-tier');
   tierEl.textContent = data.tier;
   tierEl.style.color = data.tier_color;
@@ -590,7 +591,8 @@ function renderFeasibilityResults(data) {
   var descs = data.dimension_descriptions || {};
   for (var dim in DIMENSION_LABELS) {
     if (!Object.prototype.hasOwnProperty.call(DIMENSION_LABELS, dim)) continue;
-    var score = Number(dims[dim] || 0);
+    var rawScore = Number(dims[dim]);
+    var score = isFinite(rawScore) ? rawScore : 0;
     var pct = Math.max(0, Math.min(100, Math.round(score * 100)));
     var color = score >= 0.65 ? '#2B9E7E' : score >= 0.35 ? '#D4A843' : '#D44343';
     var desc = descs[dim] || '';

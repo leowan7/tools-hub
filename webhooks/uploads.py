@@ -88,7 +88,9 @@ def _handle(job_id: str, job_token: str) -> Any:
         )
         return jsonify({"error": "job already terminal"}), 409
 
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
     filenames = payload.get("filenames")
     if not isinstance(filenames, list) or not filenames:
         return (
