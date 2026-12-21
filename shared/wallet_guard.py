@@ -717,15 +717,45 @@ def requires_wallet(view_func=None, *, tool_slug=None):
             # this line; it is refused above.
             free_run = estimate <= Decimal("0")
 
-            # Detect a missing service client (tests, dev with no
-            # Supabase). When the wallet layer can not even resolve
-            # the user_wallets row, fall through to the legacy path
-            # instead of locking out every request behind the gate.
+            # Detect a missing service client (tests, dev with no Supabase).
+            # When Supabase IS configured, a failed or missing wallet lookup
+            # MUST fail closed so transient DB or create_client() errors can
+            # never dispatch unbilled GPU jobs. Check service_client_available()
+            # (pure env check, zero httpx.Client allocation) before falling back
+            # to get_service_client() for tests that monkeypatch the client.
+            from shared.credits import (  # noqa: PLC0415
+                get_service_client,
+                service_client_available,
+            )
+
+            wallet_err = False
             try:
                 wallet_row = get_or_create_wallet(user_id)
             except Exception:  # noqa: BLE001
+                logger.warning(
+                    "requires_wallet: get_or_create_wallet raised for %s",
+                    user_id,
+                    exc_info=True,
+                )
                 wallet_row = None
+                wallet_err = True
             if wallet_row is None:
+                if (
+                    wallet_err
+                    or service_client_available()
+                    or get_service_client() is not None
+                ):
+                    logger.error(
+                        "requires_wallet: refusing unbilled submit for %s "
+                        "(tool=%s) because wallet row could not be loaded",
+                        user_id,
+                        resolved_slug,
+                    )
+                    return (
+                        "Could not verify your wallet balance right now. "
+                        "Please try again in a moment.",
+                        503,
+                    )
                 g.wallet_estimate_usd = estimate
                 g.wallet_hold_tx_id = None
                 g.wallet_params = params

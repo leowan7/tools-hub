@@ -98,14 +98,16 @@ def _agg(runs=(), **over):
     return env
 
 
-@pytest.fixture
-def app(monkeypatch):
-    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
-    from app import create_app
-    flask_app = create_app()
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    return flask_app
+@pytest.fixture(scope="module")
+def app(isolate_supabase_module):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SESSION_SECRET_KEY", "test-secret")
+        from app import create_app
+
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["WTF_CSRF_ENABLED"] = False
+        yield flask_app
 
 
 @pytest.fixture

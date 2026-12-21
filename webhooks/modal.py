@@ -115,17 +115,21 @@ def register_modal_webhooks(flask_app: Flask) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _const_eq(a: Any, b: Any) -> bool:
+    """Constant-time UTF-8 string comparison safe against None/empty/non-ASCII."""
+    if not a or not b or not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def _handle_result(job_id: str, job_token: str) -> Any:
     """Apply a terminal status update from a Kendrew pipeline POST."""
-    payload = request.get_json(silent=True) or {}
-    status_raw = str(payload.get("status") or "").upper()
-
     job = get_job(job_id)
     if job is None:
         logger.warning("Modal webhook: unknown job id %s", job_id)
         return Response("unknown job", status=404)
 
-    if not hmac.compare_digest(job.job_token, job_token):
+    if not _const_eq(job.job_token, job_token):
         logger.warning(
             "Modal webhook: token mismatch for job %s", job_id
         )
@@ -140,6 +144,11 @@ def _handle_result(job_id: str, job_token: str) -> Any:
             job.status,
         )
         return jsonify({"status": "already_terminal", "current": job.status})
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    status_raw = str(payload.get("status") or "").upper()
 
     if status_raw == "COMPLETED":
         fresh = _apply_terminal(
@@ -304,7 +313,9 @@ def _handle_heartbeat() -> Any:
     The heartbeat also persists the job's elapsed GPU seconds
     (``shared/jobs.py::mid_run_monitor_check``), which a later cancel bills.
     """
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"status": "ignored", "reason": "invalid_body"}), 200
     job_id = str(body.get("job_id") or "")
     if not job_id:
         return jsonify({"status": "ignored", "reason": "missing job_id"}), 200
@@ -312,6 +323,13 @@ def _handle_heartbeat() -> Any:
     job = get_job(job_id)
     if job is None:
         return jsonify({"status": "ignored", "reason": "unknown job"}), 200
+
+    # Never mutate inputs._progress / _partial_candidates or run the monitor on
+    # a job that has already reached a terminal state (succeeded, failed,
+    # timeout, cancelled). Stops late or spoofed heartbeats from mutating
+    # finished or refunded jobs.
+    if job.status in TERMINAL_STATUSES:
+        return jsonify({"status": "ignored", "reason": "already_terminal"}), 200
 
     # The first heartbeat (no ``inputs._progress`` yet) stamps started_at,
     # also on a row a status poll already moved to running: the poll reports
@@ -324,6 +342,9 @@ def _handle_heartbeat() -> Any:
         fresh = get_job(job_id)
         if fresh is not None:
             job = fresh
+        # Re-check after re-fetch in case a cancel/timeout raced with mark_running.
+        if job.status in TERMINAL_STATUSES:
+            return jsonify({"status": "ignored", "reason": "already_terminal"}), 200
 
     # Optional per-design candidate carried by the heartbeat (live
     # partial-results streaming). Unlike the stage string, candidate data
@@ -333,9 +354,7 @@ def _handle_heartbeat() -> Any:
     # (shared/jobs.py::billed_gpu_seconds), so it is token-gated the same way.
     stored_token = job.job_token or ""
     token = str(body.get("job_token") or "")
-    # An empty stored token must never match: hmac.compare_digest("", "")
-    # returns True, so guard it explicitly before the constant-time check.
-    token_ok = bool(stored_token) and hmac.compare_digest(stored_token, token)
+    token_ok = _const_eq(stored_token, token)
     seed = str(body.get("seed") or "")
     seed = seed if token_ok and _SEED_NAME.match(seed) else None
     new_candidate = body.get("new_candidate")
@@ -356,13 +375,13 @@ def _handle_heartbeat() -> Any:
 
     # Persist the latest stage string (and any verified new candidate) in
     # the inputs jsonb so the status page can render a progress line and
-    # stream candidates as they complete. We avoid a dedicated column to
-    # keep the schema small; the jsonb append is cheap.
+    # stream candidates as they complete. Bound stage length and counts so an
+    # untrusted heartbeat body cannot bloat tool_jobs.inputs jsonb.
     _append_heartbeat_state(
         job_id=job_id,
-        stage=str(body.get("stage") or ""),
-        designs_completed=_safe_int(body.get("designs_completed")),
-        designs_total=_safe_int(body.get("designs_total")),
+        stage=str(body.get("stage") or "")[:200],
+        designs_completed=max(0, min(_safe_int(body.get("designs_completed")), 1_000_000)),
+        designs_total=max(0, min(_safe_int(body.get("designs_total")), 1_000_000)),
         new_candidate=new_candidate,
         seed=seed,
     )
@@ -407,12 +426,15 @@ def _run_mid_run_monitor(job_id: str, cumulative_gpu_seconds: float) -> None:
 def _safe_int(value: Any) -> int:
     """Coerce a heartbeat count to int, defaulting to 0 on bad input.
 
-    Heartbeats are fire-and-forget telemetry; a malformed count must not
-    turn the always-200 endpoint into a 500.
+    Heartbeats are fire-and-forget telemetry; a malformed count (including
+    JSON Infinity/NaN or booleans) must not turn the always-200 endpoint
+    into a 500.
     """
+    if value is None or isinstance(value, bool):
+        return 0
     try:
-        return int(value or 0)
-    except (TypeError, ValueError):
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -635,10 +657,10 @@ def _hb_merge_inputs(
     return merged
 
 
-# Bounded optimistic-CAS retries for the heartbeat merge. Small on purpose:
-# the fallback write below is correct (just last-writer-wins) so we never
-# need to spin hard on contention.
-_HB_CAS_MAX_RETRIES = 3
+# Bounded optimistic-CAS retries for the heartbeat merge. When retries are
+# exhausted under contention, the best-effort heartbeat is dropped rather than
+# clobbering concurrent candidate/seed updates.
+_HB_CAS_MAX_RETRIES = 5
 
 
 def _append_heartbeat_state(
@@ -661,12 +683,13 @@ def _append_heartbeat_state(
     beat overlapping the 15-min monitor beat across gunicorn workers) can
     both read the same ``inputs`` and clobber each other's candidate
     append. We guard the write with an optimistic compare-and-swap on a
-    private ``inputs._hb_version`` counter and retry on a lost race, so
-    concurrent appends serialise instead of dropping rows. If the CAS
-    filter is unavailable, or retries are exhausted, we fall back to a
-    plain last-writer-wins write — never worse than the original
-    read-modify-write, and the authoritative candidate list still comes
-    from the terminal webhook regardless.
+    private ``inputs._hb_version`` counter plus a non-terminal status
+    predicate and retry on a lost race, so concurrent appends serialise
+    instead of dropping rows. If retries are exhausted under contention,
+    the stale write is dropped rather than overwriting sibling updates.
+    Fallback to an unversioned write occurs ONLY when the jsonb CAS filter
+    itself is unsupported by the storage backend, still gated on
+    non-terminal status.
     """
     client = get_service_client()
     if client is None:
@@ -676,19 +699,23 @@ def _append_heartbeat_state(
         try:
             existing = (
                 client.table("tool_jobs")
-                .select("inputs")
+                .select("inputs,status")
                 .eq("id", job_id)
                 .single()
                 .execute()
             )
-            return (getattr(existing, "data", None) or {}).get("inputs") or {}
+            row = getattr(existing, "data", None) or {}
+            if row.get("status") in TERMINAL_STATUSES:
+                return None
+            return row.get("inputs") or {}
         except Exception:
             return None
 
+    cas_filter_failed = False
     for _ in range(_HB_CAS_MAX_RETRIES):
         current_inputs = _read_inputs()
         if current_inputs is None:
-            break  # read failed — drop to the best-effort fallback write
+            return
         old_version = current_inputs.get("_hb_version")
         old_version = old_version if isinstance(old_version, int) else None
         merged = _hb_merge_inputs(
@@ -701,8 +728,11 @@ def _append_heartbeat_state(
         )
         merged["_hb_version"] = (old_version or 0) + 1
         try:
-            query = client.table("tool_jobs").update({"inputs": merged}).eq(
-                "id", job_id
+            query = (
+                client.table("tool_jobs")
+                .update({"inputs": merged})
+                .eq("id", job_id)
+                .in_("status", ["pending", "running"])
             )
             # CAS: only land if the version has not moved since we read it.
             # Pre-existing rows have no version yet -> match IS NULL.
@@ -712,22 +742,31 @@ def _append_heartbeat_state(
                 query = query.eq("inputs->>_hb_version", str(old_version))
             resp = query.execute()
         except Exception:
-            # jsonb filter unsupported / transient error — stop CASing and
-            # fall back to the unconditional write below.
+            # jsonb filter unsupported — fall back to plain write below.
             logger.debug(
                 "Heartbeat CAS update failed for %s; falling back", job_id,
                 exc_info=True,
             )
+            cas_filter_failed = True
             break
         if len(getattr(resp, "data", None) or []) > 0:
             return  # won the race
         # Lost the race: a sibling heartbeat wrote between our read and
         # write. Loop to re-read and re-merge onto the fresher row.
 
-    # Fallback: retries exhausted, read failed, or CAS unavailable. A plain
-    # merge write keeps progress advancing (last-writer-wins, exactly the
-    # pre-fix behaviour).
-    current_inputs = _read_inputs() or {}
+    if not cas_filter_failed:
+        # Exhausted CAS retries under contention: drop this best-effort
+        # heartbeat rather than unconditionally overwriting sibling updates.
+        logger.warning(
+            "Heartbeat CAS retries exhausted for %s; dropping stale write",
+            job_id,
+        )
+        return
+
+    # Fallback ONLY when the jsonb CAS filter itself is unsupported.
+    current_inputs = _read_inputs()
+    if current_inputs is None:
+        return
     merged = _hb_merge_inputs(
         current_inputs,
         stage=stage,
@@ -741,9 +780,13 @@ def _append_heartbeat_state(
         prior_version if isinstance(prior_version, int) else 0
     ) + 1
     try:
-        client.table("tool_jobs").update({"inputs": merged}).eq(
-            "id", job_id
-        ).execute()
+        (
+            client.table("tool_jobs")
+            .update({"inputs": merged})
+            .eq("id", job_id)
+            .in_("status", ["pending", "running"])
+            .execute()
+        )
     except Exception:
         logger.debug("Heartbeat update failed for %s", job_id, exc_info=True)
 

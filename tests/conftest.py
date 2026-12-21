@@ -509,6 +509,110 @@ def _unisolated(items, app_fixtures, cache=None, early_fixtures=frozenset()):
     return offenders
 
 
+_SHARED_TMP_MARKERS = (
+    'Path("tmp")',
+    "Path('tmp')",
+    '/ "tmp"',
+    "/ 'tmp'",
+    "def reap_jobs",
+    '"/scout/example"',
+    "'/scout/example'",
+    '"/scout/upload"',
+    "'/scout/upload'",
+    '"/scout/fetch-pdb"',
+    "'/scout/fetch-pdb'",
+)
+
+
+def _uses_shared_tmp(path, cache: dict[str, bool]) -> bool:
+    """True when a test file writes into the repo-relative ``tmp/`` directory.
+
+    Under pytest-xdist, Scout route tests share ``Path("tmp")`` and run a
+    ``reap_jobs`` fixture that deletes newly created subdirectories on
+    teardown; running two such files concurrently on different workers lets
+    one worker reap another worker's live job directory. Grouping them into
+    a single ``xdist_group`` serializes them on one worker while keeping all
+    other modules parallel.
+    """
+    if path is None:
+        return False
+    key = str(path)
+    hit = cache.get(key)
+    if hit is None:
+        try:
+            src = pathlib.Path(path).read_text(encoding="utf-8")
+        except OSError:
+            src = ""
+        hit = any(marker in src for marker in _SHARED_TMP_MARKERS)
+        cache[key] = hit
+    return hit
+
+
+def _parse_shard_env(env=None) -> tuple[int, int] | None:
+    """Read 1-based ``(PYTEST_SHARD_INDEX, PYTEST_SHARD_COUNT)``, or None.
+
+    Setting only one variable, a non-integer, ``count < 1``, or an index
+    outside ``1..count`` raises ``pytest.UsageError`` so a misconfigured CI
+    matrix fails loudly instead of silently dropping or duplicating tests.
+    """
+    env = os.environ if env is None else env
+    raw_idx = env.get("PYTEST_SHARD_INDEX", "").strip()
+    raw_cnt = env.get("PYTEST_SHARD_COUNT", "").strip()
+    if not raw_idx and not raw_cnt:
+        return None
+    if not raw_idx or not raw_cnt:
+        raise pytest.UsageError(
+            "PYTEST_SHARD_INDEX and PYTEST_SHARD_COUNT must both be set "
+            f"(got index={raw_idx!r}, count={raw_cnt!r})"
+        )
+    if not (raw_idx.isascii() and raw_idx.isdigit() and raw_cnt.isascii() and raw_cnt.isdigit()):
+        raise pytest.UsageError(
+            "PYTEST_SHARD_INDEX and PYTEST_SHARD_COUNT must be positive integers "
+            f"(got index={raw_idx!r}, count={raw_cnt!r})"
+        )
+    idx = int(raw_idx)
+    cnt = int(raw_cnt)
+    if cnt < 1 or idx < 1 or idx > cnt:
+        raise pytest.UsageError(
+            f"Invalid shard {idx}/{cnt}: require "
+            "1 <= PYTEST_SHARD_INDEX <= PYTEST_SHARD_COUNT"
+        )
+    return idx, cnt
+
+
+def _partition_items_by_file(items, shard_index: int, shard_count: int):
+    """Deterministically partition ``items`` into ``shard_count`` shards by file.
+
+    Whole files stay together so module-scoped fixtures are built at most once
+    per file across the matrix. Files are assigned with greedy LPT bin-packing
+    ordered by ``(-item_count, file_key)``, which balances test counts across
+    shards and is deterministic across xdist workers and operating systems.
+    """
+    by_file: dict[str, list] = {}
+    for item in items:
+        file_key = item.nodeid.split("::", 1)[0]
+        by_file.setdefault(file_key, []).append(item)
+
+    loads = [0] * shard_count
+    file_shard: dict[str, int] = {}
+    for file_key, file_items in sorted(
+        by_file.items(), key=lambda kv: (-len(kv[1]), kv[0])
+    ):
+        target = min(range(shard_count), key=lambda s: (loads[s], s))
+        file_shard[file_key] = target
+        loads[target] += len(file_items)
+
+    wanted = shard_index - 1
+    selected, deselected = [], []
+    for item in items:
+        file_key = item.nodeid.split("::", 1)[0]
+        if file_shard[file_key] == wanted:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    return selected, deselected
+
+
 def pytest_collection_modifyitems(config, items):
     """Refuse the run when a test reaches the app without Supabase isolation.
 
@@ -529,6 +633,11 @@ def pytest_collection_modifyitems(config, items):
     polices that file alone and the full run is what binds; and it polices
     only files under this directory, because the fixtures it prescribes are
     not visible outside it.
+
+    After the gate passes, this hook also applies optional CI matrix sharding
+    (``PYTEST_SHARD_INDEX`` / ``PYTEST_SHARD_COUNT``) and, when ``pytest-xdist``
+    is active, assigns ``xdist_group`` markers to keep each module together and
+    serialize files sharing ``tmp/``.
     """
     global _COLLECTION_GATE_SAW
     scoped = [item for item in items if _under_tests(getattr(item, "path", None))]
@@ -548,9 +657,35 @@ def pytest_collection_modifyitems(config, items):
             '`pytestmark = pytest.mark.usefixtures("isolate_supabase")` at module '
             "level, or -- for a MODULE- or CLASS-scoped fixture that builds the "
             "app -- that fixture reaching `isolate_supabase_module` through "
-        "its own arguments, "
+            "its own arguments, "
             "because a function-scoped mark is built too late for it."
         )
+
+    # Optional CI matrix sharding (1-based PYTEST_SHARD_INDEX / PYTEST_SHARD_COUNT).
+    # Runs AFTER the Supabase isolation gate so every shard still polices the
+    # entire collected suite before slicing its assigned files.
+    shard = _parse_shard_env()
+    if shard is not None:
+        shard_index, shard_count = shard
+        selected, deselected = _partition_items_by_file(items, shard_index, shard_count)
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+
+    # When running under pytest-xdist (--dist loadgroup), keep each test file
+    # together on one worker so module-scoped fixtures (e.g. all_tools_app)
+    # are built once per file, and place files that share Path("tmp") into a
+    # single group so concurrent workers never reap each other's job dirs.
+    if config.pluginmanager.hasplugin("xdist"):
+        shared_tmp_cache: dict[str, bool] = {}
+        for item in items:
+            if item.get_closest_marker("xdist_group") is not None:
+                continue
+            if _uses_shared_tmp(getattr(item, "path", None), shared_tmp_cache):
+                group = "shared_tmp"
+            else:
+                group = item.nodeid.split("::", 1)[0].replace("@", "_")
+            item.add_marker(pytest.mark.xdist_group(group))
 
 
 @pytest.fixture

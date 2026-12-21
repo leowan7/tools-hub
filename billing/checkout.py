@@ -273,18 +273,24 @@ def _stripe_client():
 def _coerce_amount(amount_usd) -> Optional[Decimal]:
     """Normalise ``amount_usd`` to ``Decimal`` rounded to two places.
 
-    Returns ``None`` if the value is not parseable.
+    Returns ``None`` if the value is not parseable, non-finite (NaN/Infinity),
+    or out of Decimal quantize range.
     """
-    if amount_usd is None:
+    if amount_usd is None or isinstance(amount_usd, bool):
         return None
     if isinstance(amount_usd, Decimal):
         value = amount_usd
     else:
         try:
-            value = Decimal(str(amount_usd))
+            value = Decimal(str(amount_usd).strip())
         except (InvalidOperation, ValueError):
             return None
-    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not value.is_finite():
+        return None
+    try:
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
 
 
 def validate_topup_amount(

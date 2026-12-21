@@ -47,19 +47,24 @@ requires_freesasa = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope="module")
+def app(isolate_supabase_module):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SESSION_SECRET_KEY", "test-secret")
+        mp.setenv("WEBHOOK_SWEEP_ENABLED", "0")
+        from app import create_app
+
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        yield flask_app
+
+
 @pytest.fixture
-def app(monkeypatch):
-    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
-    monkeypatch.setenv("WEBHOOK_SWEEP_ENABLED", "0")
-    from app import create_app
-
-    flask_app = create_app()
-    flask_app.config["TESTING"] = True
-    return flask_app
-
-
-@pytest.fixture
-def client(app):
+def client(app, monkeypatch):
+    # Queue-wait duration is tested directly in tests/test_scout_anon_concurrency.py.
+    # Tests here set ANON_MAX_CONCURRENT_RUNS=0 to assert busy refusal shapes, so
+    # avoid sleeping the full 15s ANON_QUEUE_WAIT_SEC on each refusal test.
+    monkeypatch.setattr(ratelimit, "ANON_QUEUE_WAIT_SEC", 0.0)
     ratelimit.reset()
     yield app.test_client()
     ratelimit.reset()
@@ -729,7 +734,8 @@ class TestAnonymousCanRunFeasibility:
         body = client.get("/scout/").get_data(as_text=True)
         assert "Sign in to assess" not in body
         assert "SCOUT_AUTHENTICATED" not in body
-        assert ">Assess feasibility</a>" in body
+        assert "feasibilityLink.textContent = 'Assess feasibility'" in body
+        assert "/scout/feasibility?job_id=" in body
 
 
 class TestFeasibilityJobsAreOwnerScoped:

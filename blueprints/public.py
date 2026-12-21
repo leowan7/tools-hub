@@ -10,6 +10,7 @@ names are unchanged apart from the ``public.`` blueprint prefix.
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 from flask import (
@@ -189,7 +190,10 @@ def sitemap_xml():
     """
     from datetime import datetime, timezone  # noqa: PLC0415
 
-    base = request.url_root.rstrip("/")
+    base = (
+        os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        or request.url_root.rstrip("/")
+    )
     today = datetime.now(timezone.utc).date().isoformat()
 
     _static_paths = [
@@ -242,13 +246,15 @@ def sitemap_xml():
 
     # Render manually — Flask's jsonify + render_template are overkill
     # for a fixed XML shape and the templating cost isn't worth it.
+    from xml.sax.saxutils import escape as _xml_escape  # noqa: PLC0415
+
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
     ]
     for loc, freq, priority in urls:
         lines.append("  <url>")
-        lines.append(f"    <loc>{loc}</loc>")
+        lines.append(f"    <loc>{_xml_escape(loc)}</loc>")
         lines.append(f"    <lastmod>{today}</lastmod>")
         lines.append(f"    <changefreq>{freq}</changefreq>")
         lines.append(f"    <priority>{priority}</priority>")
@@ -256,6 +262,46 @@ def sitemap_xml():
     lines.append("</urlset>")
 
     return Response("\n".join(lines), mimetype="application/xml")
+
+
+# Events that unauthenticated/browser clients are allowed to emit via
+# POST /api/track. Server-only audit and funnel events (staff_action:*,
+# login, signup_completed, signup_failed, etc.) must NEVER be writable from
+# the public tracking endpoint.
+_CLIENT_TRACKABLE_EVENTS: frozenset[str] = frozenset({
+    "page_view",
+    "pricing_view",
+    "tool_form_open",
+    "tool_form_submit",
+    "signup_form_started",
+    "credit_exhausted",
+    "scale_up_click",
+    "result_download",
+    "outbound_click",
+    "example_view",
+})
+_TRACK_MAX_PROPS_KEYS = 16
+_TRACK_MAX_PROP_STR = 256
+_TRACK_MAX_PATH_LEN = 512
+
+
+def _sanitize_track_props(raw) -> dict:  # noqa: ANN001
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict = {}
+    for k, v in raw.items():
+        if len(clean) >= _TRACK_MAX_PROPS_KEYS:
+            break
+        if not isinstance(k, str) or not k.strip():
+            continue
+        key = k.strip()[:64]
+        if isinstance(v, float) and not math.isfinite(v):
+            continue
+        if v is None or isinstance(v, (bool, int, float)):
+            clean[key] = v
+        elif isinstance(v, str):
+            clean[key] = v[:_TRACK_MAX_PROP_STR]
+    return clean
 
 
 @public_bp.route("/api/track", methods=["POST"])
@@ -266,32 +312,47 @@ def api_track():
     Returns 204 always (best-effort).
     """
     from shared.events import log_event  # noqa: PLC0415
+    from shared.metrics import _client_ip  # noqa: PLC0415
 
     try:
         payload = request.get_json(silent=True) or {}
     except Exception:
         payload = {}
+    if not isinstance(payload, dict):
+        return ("", 204)
     event_type = str(payload.get("event_type") or "").strip()[:64]
-    if not event_type:
+    if event_type not in _CLIENT_TRACKABLE_EVENTS:
         return ("", 204)
     path = payload.get("path")
-    props_raw = payload.get("props") or {}
-    props = props_raw if isinstance(props_raw, dict) else {}
-    session_id = (payload.get("session_id") or "").strip() or None
+    clean_path = path[:_TRACK_MAX_PATH_LEN] if isinstance(path, str) else None
+    props = _sanitize_track_props(payload.get("props"))
+    raw_sid = payload.get("session_id")
+    session_id = (raw_sid.strip()[:64] if isinstance(raw_sid, str) and raw_sid.strip() else None)
     if session_id:
-        session["anon_session_id"] = session_id[:64]
+        session["anon_session_id"] = session_id
     elif session.get("anon_session_id"):
         session_id = session["anon_session_id"]
+
+    # public.user_events.ip is Postgres `inet`; reject empty or non-IP values
+    # so malformed proxy headers never cause Postgres to drop the whole event.
+    import ipaddress  # noqa: PLC0415
+
+    raw_ip = (_client_ip() or "").strip()
+    valid_ip: str | None = None
+    if raw_ip:
+        try:
+            valid_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            valid_ip = None
 
     log_event(
         event_type=event_type,
         user_id=session.get("user_id"),
         session_id=session_id,
-        path=path if isinstance(path, str) else None,
+        path=clean_path,
         props=props,
-        ip=(request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.remote_addr),
-        user_agent=request.headers.get("User-Agent"),
+        ip=valid_ip,
+        user_agent=(request.headers.get("User-Agent") or "")[:512] or None,
     )
     return ("", 204)
 
