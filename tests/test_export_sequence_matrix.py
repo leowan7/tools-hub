@@ -24,10 +24,31 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.test_export_page_parity import _example, _pdb, _stored, _wire, client  # noqa: F401
+from tests.test_export_page_parity import _example, _pdb, _stored, _wire
 from tests.test_target_export import _agg, _ctx, _login
 
 pytestmark = pytest.mark.usefixtures("isolate_supabase")
+
+
+@pytest.fixture(scope="module")
+def _matrix_app(isolate_supabase_module):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SESSION_SECRET_KEY", "test-secret")
+        from app import create_app
+
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        yield flask_app
+
+
+@pytest.fixture
+def client(_matrix_app):
+    c = _matrix_app.test_client()
+    with c.session_transaction() as sess:
+        sess["user_id"] = "u-1"
+        sess["user_email"] = "u@example.com"
+        sess["access_token"] = "fake-token"
+    return c
 
 TOOLS = (
     "af2", "bindcraft", "boltz2", "boltzgen", "colabfold", "esmfold",

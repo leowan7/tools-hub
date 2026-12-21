@@ -38,7 +38,9 @@ a neighbouring string here.
 """
 from __future__ import annotations
 
+import functools
 import importlib
+import os
 import pathlib
 import re
 
@@ -492,7 +494,8 @@ def _tool_files(slug: str) -> list[pathlib.Path]:
     return files + templates
 
 
-def _text_files():
+@functools.lru_cache(maxsize=1)
+def _text_files() -> tuple[tuple[pathlib.Path, pathlib.Path], ...]:
     """The repo's text files, minus this test's own directory and the
     skip lists.
 
@@ -503,15 +506,24 @@ def _text_files():
     parked under ``vendor/``, ``runs/`` or ``content-migration/``, or written
     into an SVG label, is not scanned.
     """
-    for path in REPO.rglob("*"):
-        if not path.is_file() or path.suffix.lower() in _SKIP_SUFFIXES:
-            continue
-        rel = path.relative_to(REPO)
-        if rel.parts and rel.parts[0] == "tests":
-            continue
-        if any(part in _SKIP_DIRS for part in rel.parts):
-            continue
-        yield path, rel
+    out: list[tuple[pathlib.Path, pathlib.Path]] = []
+    for root, dirnames, filenames in os.walk(REPO):
+        root_path = pathlib.Path(root)
+        rel_root = root_path.relative_to(REPO)
+        is_repo_root = rel_root == pathlib.Path(".")
+        # Prune skipped directories before descending so we never walk
+        # .git/, venv/, .claude/, or tests/.
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in _SKIP_DIRS and not (is_repo_root and d == "tests")
+        ]
+        for fname in filenames:
+            path = root_path / fname
+            if path.suffix.lower() in _SKIP_SUFFIXES:
+                continue
+            out.append((path, path.relative_to(REPO)))
+    return tuple(out)
 
 
 def test_every_tool_meta_is_covered_here() -> None:

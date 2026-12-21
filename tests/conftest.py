@@ -509,6 +509,41 @@ def _unisolated(items, app_fixtures, cache=None, early_fixtures=frozenset()):
     return offenders
 
 
+_SHARED_TMP_MARKERS = (
+    'Path("tmp")',
+    "Path('tmp')",
+    "def reap_jobs",
+    '"/scout/example"',
+    "'/scout/example'",
+    '"/scout/upload"',
+    "'/scout/upload'",
+)
+
+
+def _uses_shared_tmp(path, cache: dict[str, bool]) -> bool:
+    """True when a test file writes into the repo-relative ``tmp/`` directory.
+
+    Under pytest-xdist, Scout route tests share ``Path("tmp")`` and run a
+    ``reap_jobs`` fixture that deletes newly created subdirectories on
+    teardown; running two such files concurrently on different workers lets
+    one worker reap another worker's live job directory. Grouping them into
+    a single ``xdist_group`` serializes them on one worker while keeping all
+    other modules parallel.
+    """
+    if path is None:
+        return False
+    key = str(path)
+    hit = cache.get(key)
+    if hit is None:
+        try:
+            src = pathlib.Path(path).read_text(encoding="utf-8")
+        except OSError:
+            src = ""
+        hit = any(marker in src for marker in _SHARED_TMP_MARKERS)
+        cache[key] = hit
+    return hit
+
+
 def pytest_collection_modifyitems(config, items):
     """Refuse the run when a test reaches the app without Supabase isolation.
 
@@ -548,9 +583,24 @@ def pytest_collection_modifyitems(config, items):
             '`pytestmark = pytest.mark.usefixtures("isolate_supabase")` at module '
             "level, or -- for a MODULE- or CLASS-scoped fixture that builds the "
             "app -- that fixture reaching `isolate_supabase_module` through "
-        "its own arguments, "
+            "its own arguments, "
             "because a function-scoped mark is built too late for it."
         )
+
+    # When running under pytest-xdist (--dist loadgroup), keep each test file
+    # together on one worker so module-scoped fixtures (e.g. all_tools_app)
+    # are built once per file, and place files that share Path("tmp") into a
+    # single group so concurrent workers never reap each other's job dirs.
+    if config.pluginmanager.hasplugin("xdist"):
+        shared_tmp_cache: dict[str, bool] = {}
+        for item in items:
+            if item.get_closest_marker("xdist_group") is not None:
+                continue
+            if _uses_shared_tmp(getattr(item, "path", None), shared_tmp_cache):
+                group = "shared_tmp"
+            else:
+                group = item.nodeid.split("::", 1)[0].replace("@", "_")
+            item.add_marker(pytest.mark.xdist_group(group))
 
 
 @pytest.fixture

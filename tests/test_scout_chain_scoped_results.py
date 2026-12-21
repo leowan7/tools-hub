@@ -39,15 +39,16 @@ TMP = Path("tmp")
 CHAIN_RESIDUES = {"A": list(range(10, 17)), "B": list(range(60, 67))}
 
 
-@pytest.fixture
-def app(monkeypatch):
-    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
-    monkeypatch.setenv("WEBHOOK_SWEEP_ENABLED", "0")
-    from app import create_app
+@pytest.fixture(scope="module")
+def app(isolate_supabase_module):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SESSION_SECRET_KEY", "test-secret")
+        mp.setenv("WEBHOOK_SWEEP_ENABLED", "0")
+        from app import create_app
 
-    flask_app = create_app()
-    flask_app.config["TESTING"] = True
-    return flask_app
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        yield flask_app
 
 
 @pytest.fixture

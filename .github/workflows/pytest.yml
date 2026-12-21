@@ -14,8 +14,8 @@ name: pytest (test suite)
 #
 # Deliberately NOT path-filtered. The incident was a stale branch plus a
 # template rename, so a paths: filter (e.g. '**.py') would have skipped the very
-# change that broke prod. Every PR runs the whole suite; it is ~20s, so there is
-# nothing to buy by narrowing it.
+# change that broke prod. Every PR runs the whole suite across all runner vCPUs
+# via pytest-xdist so full coverage stays fast without narrowing triggers.
 #
 # No secrets are wired in, on purpose. The suite runs fully offline: with no
 # Supabase/Modal/Stripe env set those clients fail closed, and the tests assert
@@ -84,6 +84,9 @@ jobs:
           pip install -r requirements-dev.txt
 
       # pytest exits non-zero on any failure or error, which fails this step,
-      # this job, and the resulting PR check.
+      # this job, and the resulting PR check. --dist loadgroup keeps every test
+      # module together on one worker (preserving module-scoped fixtures) while
+      # serializing files that share the working-tree tmp/ directory into a
+      # single xdist_group (see tests/conftest.py::pytest_collection_modifyitems).
       - name: Run pytest
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadgroup -q
