@@ -31,6 +31,7 @@ Usage
 
 from __future__ import annotations
 
+import html as _html
 import logging
 import os
 import re
@@ -617,27 +618,27 @@ def _render_html(*, job, job_url: str, tone: str) -> str:  # noqa: ANN001
     cta_bg = "#1f9d55" if tone in ("success", "preflight") else "#525252"
     cta_label = "View results" if tone == "success" else "View job details"
     cta = (
-        '<a href="' + job_url + '" '
+        '<a href="' + _html.escape(job_url, quote=True) + '" '
         f'style="display:inline-block;padding:12px 22px;background:{cta_bg};'
         'color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">'
-        f"{cta_label}"
+        f"{_html.escape(cta_label)}"
         "</a>"
     )
     cost_block = (
-        f'<p style="font-size:13px;color:#666;margin:8px 0 0 0;">{cost_line}</p>'
+        f'<p style="font-size:13px;color:#666;margin:8px 0 0 0;">{_html.escape(cost_line)}</p>'
         if cost_line else ""
     )
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
                 color:#1a1a1a;max-width:560px;margin:0 auto;padding:24px;">
-      <h2 style="margin-top:0;">{headline}</h2>
-      <p>{summary}</p>
+      <h2 style="margin-top:0;">{_html.escape(headline)}</h2>
+      <p>{_html.escape(summary)}</p>
       {cost_block}
       <p style="margin:24px 0;">{cta}</p>
       <hr style="border:none;border-top:1px solid #e5e5e5;margin:24px 0;">
       <p style="font-size:13px;color:#666;">
-        Job <code>{job.id}</code> · preset <code>{job.preset}</code> ·
-        submitted {(job.created_at or '')[:19]}
+        Job <code>{_html.escape(str(job.id))}</code> · preset <code>{_html.escape(str(job.preset))}</code> ·
+        submitted {_html.escape(str((job.created_at or '')[:19]))}
       </p>
       <p style="font-size:12px;color:#999;">
         Ranomics Tools — <a href="https://tools.ranomics.com" style="color:#999;">tools.ranomics.com</a>
@@ -917,12 +918,6 @@ def send_campaign_submitted_emails(
         _params.append(f"truncated={int(truncated)}")
     if _params:
         campaign_url += "?" + "&".join(_params)
-    # `&` is a raw ampersand in the plain-text body and an entity in the HREF.
-    # An unescaped `&` in an attribute is what an HTML parser resolves against
-    # its entity table, and the parameter names here begin with `d` and `t`, so
-    # the risk is a client that is stricter than a browser rather than a live
-    # break. Only this URL can carry a query, so only this one is escaped.
-    campaign_href = campaign_url.replace("&", "&amp;")
     source = _handoff_source(campaign)
     admin_url = f"{base_url}/admin/lab-projects/{campaign.id}"
     tools_line = _source_tools_line(source_tools)
@@ -934,14 +929,15 @@ def send_campaign_submitted_emails(
     # is not something the file can assert.
     _td = 'style="color:#666;padding:4px 12px 4px 0;"'
     tools_row = (
-        f"<tr><td {_td}>Designs from</td><td>{tools_line}</td></tr>"
+        f"<tr><td {_td}>Designs from</td><td>{_html.escape(tools_line)}</td></tr>"
         if tools_line else ""
     )
     source_row = ""
     if source:
         source_row = (
-            f"<tr><td {_td}>{source[0]}</td>"
-            f'<td><a href="{admin_url}#shortlisted-designs">{source[1]}</a></td></tr>'
+            f"<tr><td {_td}>{_html.escape(str(source[0]))}</td>"
+            f'<td><a href="{_html.escape(admin_url, quote=True)}#shortlisted-designs">'
+            f"{_html.escape(str(source[1]))}</a></td></tr>"
         )
 
     # Shortlist size. A 'web' row carries candidate_indices; a 'campaign' or
@@ -1084,19 +1080,27 @@ def send_campaign_submitted_emails(
     # nothing here to correct. The assay is in the opening paragraph of the
     # HTML body -- the <h2> above that paragraph names none either -- and in
     # the first line of the plain-text one.
+    target_name_html = _html.escape(str(campaign.target_name or ""))
+    user_email_html = _html.escape(str(user_email or ""))
+    assay_phrase_html = _html.escape(assay_phrase)
+    assay_staff_html = _html.escape(assay_staff_label)
+    budget_html = _html.escape(str(campaign.budget_band.title()))
+    campaign_href_html = _html.escape(campaign_url, quote=True)
+    admin_url_html = _html.escape(admin_url, quote=True)
+
     user_subject = f"Scoping request received — {campaign.target_name}"
     user_html = f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
                 color:#1a1a1a;max-width:560px;margin:0 auto;padding:24px;">
       <h2 style="margin-top:0;">Scoping request received</h2>
-      <p>We've received your {assay_phrase}scoping request for
-         <strong>{campaign.target_name}</strong> ({n_candidates}
+      <p>We've received your {assay_phrase_html}scoping request for
+         <strong>{target_name_html}</strong> ({n_candidates}
          candidate{'s' if n_candidates != 1 else ''}).</p>
       {dropped_note_html}
       <p>The Ranomics team will review feasibility against current lab capacity
          and follow up within <strong>2 business days</strong>.</p>
       <p style="margin:24px 0;">
-        <a href="{campaign_href}"
+        <a href="{campaign_href_html}"
            style="display:inline-block;padding:12px 22px;background:#2B9E7E;
                   color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">
           View project
@@ -1132,22 +1136,22 @@ def send_campaign_submitted_emails(
       <h2 style="margin-top:0;">New scoping request</h2>
       <table style="font-size:14px;border-collapse:collapse;width:100%;">
         <tr><td style="color:#666;padding:4px 12px 4px 0;">Target</td>
-            <td><strong>{campaign.target_name}</strong></td></tr>
+            <td><strong>{target_name_html}</strong></td></tr>
         <tr><td style="color:#666;padding:4px 12px 4px 0;">From</td>
-            <td>{user_email}</td></tr>
+            <td>{user_email_html}</td></tr>
         <tr><td style="color:#666;padding:4px 12px 4px 0;">Assay</td>
-            <td>{assay_staff_label}</td></tr>
+            <td>{assay_staff_html}</td></tr>
         <tr><td style="color:#666;padding:4px 12px 4px 0;">Candidates</td>
             <td>{n_candidates}</td></tr>
         {dropped_row}
         {truncated_row}
         {tools_row}
         <tr><td style="color:#666;padding:4px 12px 4px 0;">Budget</td>
-            <td>{campaign.budget_band.title()}</td></tr>
+            <td>{budget_html}</td></tr>
         {source_row}
       </table>
       <p style="margin:24px 0;">
-        <a href="{admin_url}"
+        <a href="{admin_url_html}"
            style="display:inline-block;padding:12px 22px;background:#2B9E7E;
                   color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">
           Review in admin
@@ -1213,19 +1217,29 @@ def send_campaign_status_email(*, campaign, user_email: str, prev_status: str) -
     status_label = campaign.status.replace("_", " ").title()
     subject      = f"Your lab project has been {status_label.lower()} — {campaign.target_name}"
 
-    note_block = ""
-    if campaign.notes_internal:
-        note_block = f"<p><strong>Note from Ranomics:</strong> {campaign.notes_internal}</p>"
+    # Never email campaign.notes_internal: that field is staff-only
+    # (shared/campaigns.py::set_campaign_admin_fields). Only notes_customer
+    # is safe to surface externally.
+    customer_note = (getattr(campaign, "notes_customer", None) or "").strip()
+    note_block = (
+        f"<p><strong>Note from Ranomics:</strong> {_html.escape(customer_note)}</p>"
+        if customer_note else ""
+    )
+    note_text = f"\nNote from Ranomics: {customer_note}\n" if customer_note else ""
+
+    status_html = _html.escape(status_label)
+    target_html = _html.escape(str(campaign.target_name or ""))
+    url_html = _html.escape(campaign_url, quote=True)
 
     html_body = f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
                 color:#1a1a1a;max-width:560px;margin:0 auto;padding:24px;">
-      <h2 style="margin-top:0;">Project update: {status_label}</h2>
-      <p>Your scoping request for <strong>{campaign.target_name}</strong>
-         has moved to <strong>{status_label}</strong>.</p>
+      <h2 style="margin-top:0;">Project update: {status_html}</h2>
+      <p>Your scoping request for <strong>{target_html}</strong>
+         has moved to <strong>{status_html}</strong>.</p>
       {note_block}
       <p style="margin:24px 0;">
-        <a href="{campaign_url}"
+        <a href="{url_html}"
            style="display:inline-block;padding:12px 22px;background:#2B9E7E;
                   color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">
           View project
@@ -1238,6 +1252,14 @@ def send_campaign_status_email(*, campaign, user_email: str, prev_status: str) -
     </div>
     """.strip()
 
+    text_body = (
+        f"Project update: {status_label}\n\n"
+        f"Your scoping request for {campaign.target_name or ''} has moved to {status_label}.\n"
+        f"{note_text}\n"
+        f"View project: {campaign_url}\n\n"
+        "Ranomics Tools. tools.ranomics.com"
+    )
+
     if not api_key:
         logger.info(
             "EMAIL (no key) campaign_status: user=%s status=%s id=%s",
@@ -1249,7 +1271,7 @@ def send_campaign_status_email(*, campaign, user_email: str, prev_status: str) -
         requests.post(
             RESEND_ENDPOINT,
             json={"from": from_addr, "to": [user_email], "subject": subject,
-                  "html": html_body, "text": html_body,
+                  "html": html_body, "text": text_body,
                   "tags": _resend_tags(
                       f"campaign_status user={getattr(campaign, 'user_id', '')}"
                   )},

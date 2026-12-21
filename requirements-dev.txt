@@ -11,12 +11,11 @@
 # does rather than a thinner CI-only subset.
 -r requirements.txt
 
-# The suite is plugin-free by design -- no pytest-randomly, no pytest-cov.
-# tests/conftest.py handles the only global setup (CSRF_PROTECT=0), and the
-# suite needs no other test-only package: verified by running it in a clean
-# 3.13 venv holding exactly requirements.txt + pytest (1277 passed, 15
-# skipped, matching the local baseline).
+# Minimal test-only plugin set -- no pytest-randomly, no pytest-cov.
+# pytest-xdist enables multi-core parallel execution in CI (see
+# .github/workflows/pytest.yml) without changing test behaviour or coverage.
 pytest>=9.0,<10.0
+pytest-xdist>=3.6,<4.0
 
 # PyYAML is a TEST dependency only, which is why it is here and not in
 # requirements.txt: the web tier never imports it. The only production reader

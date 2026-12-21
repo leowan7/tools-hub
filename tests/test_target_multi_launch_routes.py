@@ -30,14 +30,16 @@ from tests.test_idempotency import _as_dt  # noqa: E402
 from shared.targets import TARGET_READ_OK, DesignTarget, TargetRead
 
 
-@pytest.fixture
-def app(monkeypatch):
-    monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
-    from app import create_app
-    flask_app = create_app()
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    return flask_app
+@pytest.fixture(scope="module")
+def app(isolate_supabase_module):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SESSION_SECRET_KEY", "test-secret")
+        from app import create_app
+
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["WTF_CSRF_ENABLED"] = False
+        yield flask_app
 
 
 @pytest.fixture

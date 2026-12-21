@@ -526,10 +526,18 @@
         const ssLabel = ss === 'strand' ? '\u03b2' : ss === 'helix' ? '\u03b1' : 'L';
         const item = document.createElement('div');
         item.className = 'legend-item';
-        item.innerHTML =
-          '<span class="legend-swatch" style="background:' + color + '"></span>' +
-          '<span class="legend-label">Epitope ' + (i+1) + '</span>' +
-          '<span class="legend-meta">' + ep.residue_count + 'res \u00b7 ' + ssLabel + ' \u00b7 ' + ep.composite_score.toFixed(2) + '</span>';
+        const swatch = document.createElement('span');
+        swatch.className = 'legend-swatch';
+        swatch.style.background = color;
+        const label = document.createElement('span');
+        label.className = 'legend-label';
+        label.textContent = 'Epitope ' + (i + 1);
+        const meta = document.createElement('span');
+        meta.className = 'legend-meta';
+        meta.textContent = ep.residue_count + 'res \u00b7 ' + ssLabel + ' \u00b7 ' + ep.composite_score.toFixed(2);
+        item.appendChild(swatch);
+        item.appendChild(label);
+        item.appendChild(meta);
         legend.appendChild(item);
       });
 
@@ -541,11 +549,18 @@
         chainInfo.forEach(function(ci) {
           var item = document.createElement('div');
           item.className = 'legend-item legend-chain';
-          var nameStr = ci.name ? ' ' + ci.name : '';
-          item.innerHTML =
-            '<span class="legend-swatch" style="background:' + ci.color + '"></span>' +
-            '<span class="legend-label">Chain ' + ci.id + '</span>' +
-            '<span class="legend-meta">' + nameStr + '</span>';
+          var swatch = document.createElement('span');
+          swatch.className = 'legend-swatch';
+          swatch.style.background = ci.color;
+          var label = document.createElement('span');
+          label.className = 'legend-label';
+          label.textContent = 'Chain ' + (ci.id == null ? '' : ci.id);
+          var meta = document.createElement('span');
+          meta.className = 'legend-meta';
+          meta.textContent = ci.name ? ' ' + ci.name : '';
+          item.appendChild(swatch);
+          item.appendChild(label);
+          item.appendChild(meta);
           legend.appendChild(item);
         });
       }
@@ -619,34 +634,77 @@
         const residues = ep.residues || '';
         const truncated = residues.length > 50 ? residues.substring(0, 50) + '\u2026' : residues;
 
-        // Quality flags
-        var flagsHtml = '';
+        var tr = document.createElement('tr');
+
+        var rankTd = document.createElement('td');
+        var dot = document.createElement('span');
+        dot.style.display = 'inline-block';
+        dot.style.width = '8px';
+        dot.style.height = '8px';
+        dot.style.borderRadius = '2px';
+        dot.style.background = color;
+        dot.style.marginRight = '0.4rem';
+        dot.style.verticalAlign = 'middle';
+        rankTd.appendChild(dot);
+        rankTd.appendChild(document.createTextNode(String(i + 1)));
+        tr.appendChild(rankTd);
+
+        var scoreTd = document.createElement('td');
+        scoreTd.style.fontWeight = '600';
+        scoreTd.textContent = ep.composite_score.toFixed(2);
+        tr.appendChild(scoreTd);
+
+        var ssTd = document.createElement('td');
+        ssTd.textContent = ssLabel;
+        tr.appendChild(ssTd);
+
+        var countTd = document.createElement('td');
+        countTd.textContent = ep.residue_count + ' (' + ep.mean_rsa.toFixed(2) + ')';
+        tr.appendChild(countTd);
+
+        var resTd = document.createElement('td');
+        resTd.className = 'mono-cell';
+        resTd.textContent = truncated;
+        tr.appendChild(resTd);
+
+        var flagsTd = document.createElement('td');
+        flagsTd.className = 'flags-cell';
         var flags = (ep.quality_flags || '').split('|').filter(Boolean);
         if (flags.length > 0) {
-          flags.forEach(function(f) { allFlags.add(f.trim()); });
-          flagsHtml = flags.map(function(f) {
-            var cls = FLAG_BADGE_CLASS[f.trim()] || 'badge-neutral';
-            return '<span class="badge ' + cls + '">' + f.trim() + '</span>';
-          }).join(' ');
+          flags.forEach(function(f, idx) {
+            var trimmed = f.trim();
+            allFlags.add(trimmed);
+            var cls = Object.prototype.hasOwnProperty.call(FLAG_BADGE_CLASS, trimmed)
+              ? FLAG_BADGE_CLASS[trimmed]
+              : 'badge-neutral';
+            var badge = document.createElement('span');
+            badge.className = 'badge ' + cls;
+            badge.textContent = trimmed;
+            if (idx > 0) flagsTd.appendChild(document.createTextNode(' '));
+            flagsTd.appendChild(badge);
+          });
         } else {
-          flagsHtml = '<span class="no-flags">\u2014</span>';
+          var noneSpan = document.createElement('span');
+          noneSpan.className = 'no-flags';
+          noneSpan.textContent = '\u2014';
+          flagsTd.appendChild(noneSpan);
         }
+        tr.appendChild(flagsTd);
 
         // ``chain`` is the chain the backend scored, NOT the live dropdown: the
         // dropdown stays enabled during a run, so re-reading it here could pair
         // one chain's epitope_id with another chain's id.
-        var feasibilityHref = '/scout/feasibility?job_id=' + document.getElementById('job-id').value + '&epitope_id=' + ep.epitope_id + '&chain=' + encodeURIComponent(chain || document.getElementById('chain-select').value);
-        var feasibilityCell = '<td><a href="' + feasibilityHref + '" class="feasibility-link">Assess feasibility</a></td>';
+        var feasibilityTd = document.createElement('td');
+        var feasibilityLink = document.createElement('a');
+        feasibilityLink.href = '/scout/feasibility?job_id='
+          + encodeURIComponent(document.getElementById('job-id').value)
+          + '&epitope_id=' + encodeURIComponent(ep.epitope_id == null ? '' : ep.epitope_id)
+          + '&chain=' + encodeURIComponent(chain || document.getElementById('chain-select').value);
+        feasibilityLink.className = 'feasibility-link';
+        feasibilityLink.textContent = 'Assess feasibility';
+        feasibilityTd.appendChild(feasibilityLink);
+        tr.appendChild(feasibilityTd);
 
-        var tr = document.createElement('tr');
-        tr.innerHTML =
-          '<td><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' + color + ';margin-right:0.4rem;vertical-align:middle;"></span>' + (i+1) + '</td>' +
-          '<td style="font-weight:600;">' + ep.composite_score.toFixed(2) + '</td>' +
-          '<td>' + ssLabel + '</td>' +
-          '<td>' + ep.residue_count + ' (' + ep.mean_rsa.toFixed(2) + ')</td>' +
-          '<td class="mono-cell">' + truncated + '</td>' +
-          '<td class="flags-cell">' + flagsHtml + '</td>' +
-          feasibilityCell;
         tbody.appendChild(tr);
       });
 
@@ -668,15 +726,35 @@
       }
 
       flagSet.forEach(function(flag) {
+        if (!Object.prototype.hasOwnProperty.call(FLAG_DESCRIPTIONS, flag)) return;
         var info = FLAG_DESCRIPTIONS[flag];
-        if (!info) return;
-        var cls = FLAG_BADGE_CLASS[flag] || 'badge-neutral';
+        var cls = Object.prototype.hasOwnProperty.call(FLAG_BADGE_CLASS, flag)
+          ? FLAG_BADGE_CLASS[flag]
+          : 'badge-neutral';
         var item = document.createElement('div');
         item.className = 'flag-ref-item';
-        item.innerHTML =
-          '<div class="flag-ref-header"><span class="badge ' + cls + '">' + flag + '</span></div>' +
-          '<div class="flag-ref-meaning">' + info.meaning + '</div>' +
-          '<div class="flag-ref-implication"><strong>Design implication:</strong> ' + info.implication + '</div>';
+
+        var header = document.createElement('div');
+        header.className = 'flag-ref-header';
+        var badge = document.createElement('span');
+        badge.className = 'badge ' + cls;
+        badge.textContent = flag;
+        header.appendChild(badge);
+
+        var meaning = document.createElement('div');
+        meaning.className = 'flag-ref-meaning';
+        meaning.textContent = info.meaning;
+
+        var implication = document.createElement('div');
+        implication.className = 'flag-ref-implication';
+        var strong = document.createElement('strong');
+        strong.textContent = 'Design implication:';
+        implication.appendChild(strong);
+        implication.appendChild(document.createTextNode(' ' + info.implication));
+
+        item.appendChild(header);
+        item.appendChild(meaning);
+        item.appendChild(implication);
         grid.appendChild(item);
       });
 
@@ -688,13 +766,15 @@
     // -----------------------------------------------------------------------
     // Chain ids reach this table from SAbDab's summary CSV, and the rows are
     // built with innerHTML (see tr.innerHTML below).
-    function escText(s) {
-      return String(s).replace(/[&<>"]/g, function(c) {
-        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
-      });
-    }
 
     function renderKnownBinders(binders, epitopes) {
+      // Local escaper so this function stays self-contained when extracted
+      // standalone by tests/test_scout_known_binder_table.py.
+      function _esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+      }
       var section = document.getElementById('known-binders-section');
       var tbody = document.getElementById('known-binders-body');
       var countEl = document.getElementById('known-binders-count');
@@ -716,8 +796,10 @@
 
       shown.forEach(function(b) {
         var tr = document.createElement('tr');
-        var pdbLink = '<a href="https://www.rcsb.org/structure/' + b.pdb_id + '" target="_blank" rel="noopener" class="pdb-link">' + b.pdb_id + '</a>';
-        var res = b.resolution != null ? b.resolution.toFixed(1) + ' \u00c5' : 'N/A';
+        var pdbId = b.pdb_id == null ? '' : String(b.pdb_id);
+        var pdbLink = '<a href="https://www.rcsb.org/structure/' + encodeURIComponent(pdbId) + '" target="_blank" rel="noopener noreferrer" class="pdb-link">' + _esc(pdbId) + '</a>';
+        var resNum = b.resolution != null && b.resolution !== '' ? Number(b.resolution) : NaN;
+        var res = isFinite(resNum) ? resNum.toFixed(1) + ' \u00c5' : 'N/A';
         // An ABSENT contact_residues and a PRESENT empty one mean different
         // things, and `b.contact_residues || []` collapses them. What each one
         // means is written down once, in scout/epitope_db.py's module
@@ -746,15 +828,15 @@
           // the refusal exists to avoid.
           contactDisplay =
             '<span style="color:var(--muted)">chain not resolved (candidates '
-            + unresolved.map(escText).join(', ') + ')</span>';
+            + unresolved.map(_esc).join(', ') + ')</span>';
         } else if (contacts.length > 0) {
-          contactDisplay = contacts.slice(0, 10).join(', ')
+          contactDisplay = contacts.slice(0, 10).map(_esc).join(', ')
             + (contacts.length > 10 ? '\u2026 (+' + (contacts.length - 10) + ')' : '');
           // Which chain these residue numbers belong to. Residue numbering
           // restarts per chain, so the numbers alone do not say.
           if (b.contact_chain) {
             contactDisplay += '<span style="color:var(--muted)"> (chain '
-              + escText(b.contact_chain) + ')</span>';
+              + _esc(b.contact_chain) + ')</span>';
           }
         } else if (computed) {
           contactDisplay =
@@ -782,10 +864,10 @@
 
         tr.innerHTML =
           '<td>' + pdbLink + '</td>' +
-          '<td><span class="binder-type-badge">' + (b.binder_type || 'Unknown') + '</span></td>' +
-          '<td style="color:var(--muted);font-size:0.73rem;">' + (b.species || '\u2014') + '</td>' +
-          '<td>' + res + '</td>' +
-          '<td style="color:var(--muted);font-size:0.73rem;">' + (b.affinity || '\u2014') + '</td>' +
+          '<td><span class="binder-type-badge">' + _esc(b.binder_type || 'Unknown') + '</span></td>' +
+          '<td style="color:var(--muted);font-size:0.73rem;">' + _esc(b.species || '\u2014') + '</td>' +
+          '<td>' + _esc(res) + '</td>' +
+          '<td style="color:var(--muted);font-size:0.73rem;">' + _esc(b.affinity || '\u2014') + '</td>' +
           '<td class="mono-cell">' + contactDisplay + '</td>' +
           '<td>' + overlapDisplay + '</td>';
         tbody.appendChild(tr);
