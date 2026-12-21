@@ -3,6 +3,15 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .git/
+.env
+.env.*
+tests/
+docs/
+docker/
+infrastructure/
+supabase/
+.github/
+scripts/
 graphify-out/
 .graphify_cached.json
 .graphify_uncached.txt

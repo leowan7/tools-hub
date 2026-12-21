@@ -729,7 +729,8 @@ class TestAnonymousCanRunFeasibility:
         body = client.get("/scout/").get_data(as_text=True)
         assert "Sign in to assess" not in body
         assert "SCOUT_AUTHENTICATED" not in body
-        assert ">Assess feasibility</a>" in body
+        assert "feasibilityLink.textContent = 'Assess feasibility'" in body
+        assert "/scout/feasibility?job_id=" in body
 
 
 class TestFeasibilityJobsAreOwnerScoped:
