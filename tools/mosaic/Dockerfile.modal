@@ -2,11 +2,17 @@
 # Boltz-2 (MIT code + MIT weights via jfold) and SolubleMPNN (MIT code + MIT
 # weights bundled in-tree).
 #
-# Strict 100% MIT stack:
-# - ZERO PyRosetta
-# - ZERO non-commercial weights (no AF3, no ESM3, no Protenix-v2, no OpenDDE v2)
+# Licensing posture:
+# - 100% MIT model code & weights: escalante-bio/mosaic, escalante-bio/jfold,
+#   escalante-bio/boltz, bjing2016/tinyprot, Boltz-2 boltz2_conf.ckpt, and
+#   SolubleMPNN soluble_v_48_020.
+# - Commercially permissive runtime dependencies only (MIT / Apache-2.0 /
+#   BSD-3-Clause / MPL-2.0 / NVIDIA CUDA EULA).
+# - ZERO PyRosetta, ZERO GPL, ZERO non-commercial weights (no AF3, no ESM3,
+#   no Protenix-v2, no OpenDDE v2).
 # - Reuses the existing ``boltz2-weights`` Modal Volume at ``/root/.boltz``
-#   rather than duplicating Boltz-2 checkpoints in the image.
+#   (converting ``boltz2_conf.ckpt`` locally offline via ``jfold`` with
+#   ``hub=False``) rather than duplicating weights in the image.
 #
 # PIN: base image pinned by SHA-256 digest (same Python 3.12.12 slim bookworm
 # digest proven in tools/rfd4/Dockerfile.modal). All git dependencies are pinned
@@ -26,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 1. JAX with CUDA 12 wheels matching escalante-bio/mosaic pyproject.toml
-#    [dependency-groups.jax-cuda] (MIT/Apache-2.0).
+#    [dependency-groups.jax-cuda] plus core jfold/mosaic runtime deps.
 RUN pip install --no-cache-dir --upgrade "pip<27" \
     && pip install --no-cache-dir \
         "jax[cuda12]>=0.11.1,<0.12" \
@@ -35,35 +41,32 @@ RUN pip install --no-cache-dir --upgrade "pip<27" \
         "equinox>=0.13.0" \
         "gemmi>=0.6.5" \
         "httpx>=0.28.1" \
-        "numpy>=2.1,<3" \
+        "numpy>=2.1,<2.6" \
         "optax>=0.2.4" \
         "scipy>=1.15.1" \
         "jaxtyping>=0.3.0" \
-        "huggingface-hub>=0.36.2" \
+        "huggingface-hub>=0.36.2,<1" \
         "kalign-python>=3.6.0" \
         "safetensors>=0.8.0" \
         "requests==2.32.3"
 
-# 2. CPU-only PyTorch + escalante-bio/boltz (MIT, no cuequivariance extra):
-#    needed ONLY for jfold's one-time conversion of /root/.boltz/boltz2_conf.ckpt
-#    into the persistent jfold safetensors cache on the shared weights Volume.
-#    Subsequent runs load directly from the jfold safetensors cache without torch.
+# 2. CPU-only PyTorch + escalante-bio/boltz (MIT, WITHOUT [cuda] / cuequivariance):
+#    required for jfold's offline one-time conversion of /root/.boltz/boltz2_conf.ckpt
+#    into the persistent jfold safetensors cache (hub=False). Pinning torch==2.11.0
+#    with the CPU extra-index ensures boltz's runtime deps (rdkit, modelcif, ihm,
+#    biopython, chembl_structure_pipeline, numba, pandas, scikit-learn, etc. — all
+#    MIT/BSD/Apache-2.0) resolve cleanly without replacing CPU torch with CUDA torch.
 RUN pip install --no-cache-dir \
         --index-url https://download.pytorch.org/whl/cpu \
         "torch==2.11.0" \
-    && pip install --no-cache-dir --no-deps \
-        "boltz @ git+https://github.com/escalante-bio/boltz.git@6e405c65237fee0c55eb6daf5c0e964897f9cc41" \
     && pip install --no-cache-dir \
-        "pytorch-lightning>=2.5.0" \
-        "einops>=0.8.0" \
-        "einx>=0.3.0" \
-        "fairscale>=0.4.13" \
-        "mashumaro>=3.14" \
-        "hydra-core>=1.3.2"
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.11.0" \
+        "boltz @ git+https://github.com/escalante-bio/boltz.git@6e405c65237fee0c55eb6daf5c0e964897f9cc41"
 
-# 3. Mosaic + jfold + tinyprot (all 100% MIT, pinned to immutable 40-char SHAs).
-#    Install with --no-deps after explicit deps above so no non-MIT extra (e.g.
-#    AF2/ESM/Protenix/OpenDDE) is ever pulled into the image.
+# 3. Mosaic + jfold + tinyprot (all MIT, pinned to immutable 40-char SHAs).
+#    Installed with --no-deps after explicit deps above so no non-MIT optional
+#    extra (e.g. AF2/ESM/Protenix/OpenDDE) is ever pulled into the image.
 RUN pip install --no-cache-dir --no-deps \
         "tinyprot @ git+https://github.com/bjing2016/tinyprot.git@dd2178b650899460223af1a72eb5d85f9ee19619" \
         "jfold @ git+https://github.com/escalante-bio/jfold.git@cd6aa00d5dbf6adc506d829059cac5d5fa9770ff" \
@@ -73,18 +76,23 @@ RUN pip install --no-cache-dir --no-deps \
 RUN python3 -m pip install --no-cache-dir "certifi==2026.10.23"
 
 # Layer-1 build-time checks (docs/ATOMIC-TOOLS.md):
-# Fail `modal deploy` before any GPU is spent if mosaic, jfold, Boltz2 class,
-# SolubleMPNN in-tree weights, losses, or optimizers fail to import/load.
+# Fail `modal deploy` before any GPU is spent if mosaic, jfold, boltz local
+# checkpoint converter, Boltz2 class, SolubleMPNN in-tree weights, losses, or
+# optimizers fail to import/load.
 RUN python3 -c "\
 import jax, equinox, gemmi, jfold, mosaic; \
+import boltz.main as bm; \
+from boltz.model.models.boltz2 import Boltz2 as TorchBoltz2; \
+from jfold import pretrained; \
+from jfold.featurize import Template; \
 from mosaic.models.boltz2 import Boltz2; \
 from mosaic.proteinmpnn.mpnn import load_mpnn_sol; \
 import mosaic.losses.structure_prediction as sp; \
 from mosaic.losses.protein_mpnn import InverseFoldingSequenceRecovery; \
-from mosaic.losses.transformations import NoCys; \
+from mosaic.losses.transformations import ClippedLoss, NoCys; \
 from mosaic.optimizers import simplex_APGM; \
 mpnn = load_mpnn_sol(); \
-assert mpnn is not None; \
-print('layer1 ok: mosaic + jfold + boltz2 + soluble_mpnn | jax', jax.__version__)"
+assert mpnn is not None and TorchBoltz2 is not None and bm is not None; \
+print('layer1 ok: mosaic + jfold + boltz2 converter + soluble_mpnn | jax', jax.__version__)"
 
 WORKDIR /opt

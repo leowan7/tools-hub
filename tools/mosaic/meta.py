@@ -3,10 +3,10 @@
 Plain data only. The About panel, citation blocks, and catalog import these
 constants without touching the adapter contract.
 
-Licence provenance (100% MIT code and weights):
-- Code: ``escalante-bio/mosaic`` (MIT LICENSE, pinned commit
+Licence provenance (100% MIT model code and weights):
+- Model code: ``escalante-bio/mosaic`` (MIT LICENSE, pinned commit
   ``42724be8d00d0e15ccefdd611142fdc4e870ab9f``), ``escalante-bio/jfold`` (MIT),
-  ``bjing2016/tinyprot`` (MIT).
+  ``escalante-bio/boltz`` (MIT), ``bjing2016/tinyprot`` (MIT).
 - Structure backend weights: Boltz-2 (``boltz-community/boltz-2``,
   ``boltz2_conf.ckpt``, MIT).
 - Sequence / inverse-folding weights: SolubleMPNN (``soluble_v_48_020``,
@@ -38,7 +38,7 @@ about: dict = {
         "Designs de-novo protein minibinders by continuous gradient "
         "optimization through Boltz-2 and SolubleMPNN in JAX. In single-target "
         "mode it maximizes contacts, interface confidence, and sequence "
-        "recoverability on the epitope you name. In contrastive mode it adds a "
+        "recoverability on the target chain. In contrastive mode it adds a "
         "paralog or counter-target structure into the same differentiable loss "
         "to push off-target binding down while optimizing on-target binding. "
         "Mosaic, Boyd &amp; Guns, Escalante Bio."
@@ -54,15 +54,15 @@ about: dict = {
             "filtering afterwards."
         ),
         (
-            "You want a fully permissive MIT code and weights stack running on "
+            "You want a permissive MIT model code and weights stack running on "
             "Boltz-2 and SolubleMPNN."
         ),
     ],
     "prerequisites": [
         "Target structure (<code>.pdb</code> or <code>.cif</code>).",
         "Chain ID of the target (default <code>A</code>).",
-        "Hotspot residue numbers on the target chain, verified by residue "
-        "identity against the uploaded structure.",
+        "Optional: hotspot residue numbers on the target chain, verified by "
+        "author numbering and residue identity against the uploaded structure.",
         "Optional: a counter-target paralog structure, chain ID, and hotspot "
         "residues for contrastive negative design.",
     ],
@@ -77,18 +77,18 @@ about: dict = {
         {
             "name": "Target chain",
             "explanation": (
-                "Single chain ID on the target structure (default "
-                "<code>A</code>)."
+                "Chain ID on the target structure (default <code>A</code>)."
             ),
         },
         {
-            "name": "Hotspot residues",
+            "name": "Hotspot residues (optional)",
             "explanation": (
                 "Author-numbered residues on the target chain defining the "
                 "epitope (bare integers, chain-qualified such as "
-                "<code>A54</code>, or residue-identity-qualified such as "
-                "<code>A:L54</code>). Verified directly against the structure "
-                "without silent renumbering."
+                "<code>A54</code> or <code>A:54</code>, or residue-identity "
+                "qualified such as <code>A:L54</code> or <code>LEU54</code>). "
+                "Verified directly against the structure without silent "
+                "renumbering."
             ),
         },
         {
@@ -116,11 +116,12 @@ about: dict = {
         },
     ],
     "output_summary": (
-        "Per-design predicted complex structures (<code>.cif</code> and "
-        "<code>.pdb</code>), full L&times;L PAE matrices, confidence metrics "
-        "(ipTM, chain-pair ipTM, pLDDT, interface PAE), per-step loss "
-        "trajectories, and counter-target predictions when contrastive mode is "
-        "enabled. All raw outputs are archived without filtering."
+        "Per-design predicted on-target complex structures (<code>.cif</code>) "
+        "and summary confidence metrics (ipTM, chain-pair ipTM, binder pLDDT, "
+        "interface PAE, and selectivity ipTM delta in contrastive mode). Full "
+        "raw outputs including <code>.pdb</code> files, L&times;L PAE "
+        "matrices, per-step loss trajectories, and counter-target predictions "
+        "are archived on the raw run volume for downstream analysis."
     ),
     "paper_citation": paper_citation,
     "paper_url": paper_url,

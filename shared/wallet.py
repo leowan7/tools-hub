@@ -177,6 +177,11 @@ PER_JOB_HARD_CAP_USD: Mapping[str, Decimal] = {
     # A100-80GB rate). $50 sits above physical, so it bounds a pricing bug
     # rather than a run. Mirrors TOOL_SPECS absolute_cap_usd.
     "germinal":    Decimal("50.00"),
+    # mosaic: one A100-80GB container per job, no fan-out, physically capped
+    # at _MAX_SESSION_S = 3600 s ($6.29 of marked-up compute at this file's
+    # A100-80GB rate). $40 sits above physical and bounds a pricing bug rather
+    # than a run. Mirrors TOOL_SPECS["mosaic"].absolute_cap_usd.
+    "mosaic":      Decimal("40.00"),
 }
 
 

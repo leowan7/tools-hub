@@ -176,7 +176,7 @@ _RESULTS_PATH = "/tmp/smoke_results.json"
 # spelling survives normalisation into a position the templates read as the path.
 _ELIDED = "<elided>"
 
-# Pinned by hand. Every one of these ten spawns a pipeline subprocess and reads
+# Pinned by hand. Every one of these twelve spawns a pipeline subprocess and reads
 # its verdict back. This is a FILE-SET pin, not a text search: see
 # ``test_the_wrapper_file_set_is_exactly_the_pinned_set``.
 _EXPECTED_TOOLS = frozenset(

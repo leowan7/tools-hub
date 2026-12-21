@@ -163,6 +163,7 @@ PAPER_YEAR: dict[str, tuple[str, ...]] = {
     # af2 carries both.
     "germinal": ("2025",),
     "iggm": ("2025",),
+    # Zenodo record 10.5281/zenodo.23193038 / escalante-bio/mosaic v0.1.0 (2026).
     "mosaic": ("2026",),
     "mpnn": ("2022",),
     "opendde": ("2026",),
@@ -539,6 +540,19 @@ def test_every_tool_meta_is_covered_here() -> None:
             "tools/*/meta.py and %s disagree: only in repo=%s, only in map=%s"
             % (name, sorted(on_disk - set(mapping)),
                sorted(set(mapping) - on_disk))
+        )
+
+
+def test_tools_without_templates_yet_really_have_none() -> None:
+    """``_TOOLS_WITHOUT_TEMPLATES_YET`` expires automatically when templates land."""
+    for slug in sorted(_TOOLS_WITHOUT_TEMPLATES_YET):
+        assert (REPO / "tools" / slug / "meta.py").is_file(), (
+            f"{slug!r} in _TOOLS_WITHOUT_TEMPLATES_YET has no tools/{slug}/meta.py"
+        )
+        templates = sorted((REPO / "templates" / "tools").glob(f"{slug}_*.html"))
+        assert not templates, (
+            f"{slug!r} now has templates {[p.name for p in templates]} -- "
+            "drop it from _TOOLS_WITHOUT_TEMPLATES_YET"
         )
 
 

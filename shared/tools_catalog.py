@@ -87,8 +87,8 @@ _HARDCODED_TOOLS: tuple[dict, ...] = (
 # call: ``_build_tools_catalog`` reads the live registry, so an entry for
 # an unregistered slug renders nothing and only takes effect at
 # registration. ``rfd4`` was in that state until step 7A registered it;
-# no slug is today, and tests/test_tool_categories.py::UNREGISTERED_SLUGS
-# -- the exception list that named it -- is empty, which
+# ``mosaic`` is in that state while staging, tracked in
+# tests/test_tool_categories.py::UNREGISTERED_SLUGS, which
 # test_the_unregistered_exception_list_is_still_true keeps honest.
 _TOOL_CATEGORIES: dict[str, str] = {
     "rfdiffusion": "Make new binders for my target",

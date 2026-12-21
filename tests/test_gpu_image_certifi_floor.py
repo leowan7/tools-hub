@@ -32,16 +32,10 @@ def _floor() -> tuple[int, ...]:
 
 
 def test_every_image_is_discovered():
-    # Eleven: the nine tools/*/Dockerfile.modal files, esmfold2_design's
-    # modal_app.py (no Dockerfile — it builds via modal.Image.micromamba), and
-    # tools/rfd4/Dockerfile.modal, which is an image without a deployed app yet
-    # (docs/scoping/RFD4-PROTEINA-SCOPE-2026-10-30.md §8 step 1). The floor binds
-    # on an image, not on a deploy, so rfd4 is in scope from the moment the
-    # Dockerfile exists -- and so is germinal, the eleventh, added 2026-12-16
-    # (docs/scoping/GERMINAL-SCOPE-2026-12-16.md).
-    # Twelve: the ten tools/*/Dockerfile.modal files (including rfd4, germinal,
-    # and mosaic) plus esmfold2_design's modal_app.py (no Dockerfile — it builds
-    # via modal.Image.micromamba).
+    # Twelve: eleven tools/*/Dockerfile.modal files (af2, boltz2, colabfold,
+    # esmfold, germinal, iggm, mosaic, mpnn, opendde, proteina, rfd4) plus
+    # esmfold2_design's modal_app.py (no Dockerfile — builds via
+    # modal.Image.micromamba). The floor binds on an image, not on a deploy.
     assert len(_IMAGE_FILES) == 12, [str(p) for p in _IMAGE_FILES]
 
 

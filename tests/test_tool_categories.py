@@ -52,9 +52,8 @@ KNOWN_LOGIN_WALLED_ROUTES = {"/scout/", "/developability"}
 # throw away the "an adapter is unregistered" half of the alarm below for
 # every OTHER slug. ``test_the_unregistered_exception_list_is_still_true``
 # fails the moment one of these registers, so the exception cannot outlive
-# the gap it covers. Empty today -- rfd4, its only ever entry, registered
-# in the commit that added its README row, and both consumers below are
-# written to hold on an empty set.
+# the gap it covers. Currently holds ``mosaic`` while its GPU pipeline and
+# metadata stage ahead of web-tier adapter registration.
 UNREGISTERED_SLUGS: set[str] = {"mosaic"}
 
 # Matches the href of a tool-catalog card on either page. The homepage
