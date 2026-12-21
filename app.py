@@ -356,15 +356,25 @@ def create_app() -> Flask:
     def _enforce_csrf():  # noqa: ANN202
         if request.method not in _CSRF_PROTECT_METHODS:
             return None
+        # No matched route → let Flask raise its own 404/405 instead of 403.
+        if request.endpoint is None:
+            return None
+        # Guard /account/api-keys/* against non-ASCII _csrf values before
+        # delegating to tools.platform_api.account_bp._csrf_ok(), where
+        # hmac.compare_digest(str, str) raises TypeError on non-ASCII strings.
+        # Legitimate session tokens are secrets.token_urlsafe(32) (ASCII only).
+        # Runs before the CSRF_PROTECT kill-switch because account_bp._csrf_ok
+        # always executes regardless of CSRF_PROTECT.
+        if (request.path or "").startswith("/account/api-keys"):
+            api_keys_csrf = request.form.get("_csrf") or ""
+            if api_keys_csrf and not api_keys_csrf.isascii():
+                abort(403, description="CSRF token missing or invalid.")
         # Operational kill-switch (default ON). Read at request time so an
         # operator can disable enforcement without a redeploy if this blanket
         # control unexpectedly breaks a form in prod. The test suite sets
         # CSRF_PROTECT=0 globally (tests/conftest.py) and the dedicated CSRF
         # suite flips it back on per-test.
         if os.environ.get("CSRF_PROTECT", "1").strip() == "0":
-            return None
-        # No matched route → let Flask raise its own 404/405 instead of 403.
-        if request.endpoint is None:
             return None
         if _csrf_request_is_exempt():
             return None
@@ -377,7 +387,9 @@ def create_app() -> Flask:
         if (
             not expected
             or not submitted
-            or not _hmac.compare_digest(str(expected), str(submitted))
+            or not _hmac.compare_digest(
+                str(expected).encode("utf-8"), str(submitted).encode("utf-8")
+            )
         ):
             logger.warning(
                 "CSRF validation failed: path=%s endpoint=%s "
@@ -389,6 +401,18 @@ def create_app() -> Flask:
             )
             abort(403, description="CSRF token missing or invalid.")
         return None
+
+    @flask_app.after_request
+    def _security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Referrer-Policy", "strict-origin-when-cross-origin"
+        )
+        path = request.path or ""
+        if path.startswith("/account/api-keys") or path == "/reset-password":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     # GPU label sync: best-effort refresh of TOOL_RULES.gpu from Modal-side
     # metadata. Today this is a stub that always falls back to the hardcoded

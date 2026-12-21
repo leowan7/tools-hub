@@ -15,9 +15,9 @@ Configuration
 ``PII_RETENTION_DAYS``  default 365 — rows with ``created_at`` older than
                         this are purged.
 
-Deletes are batched (1000 ids per statement) so a large first run does not
-build one giant statement or response. Both tables have an indexed
-``created_at`` (migrations 0015/0016), so the age filter is cheap.
+Deletes are batched (100 ids per statement) so a large first run does not
+build one giant statement or exceed PostgREST URL length limits. Both tables
+have an indexed ``created_at`` (migrations 0015/0016), so the age filter is cheap.
 
 CLI entry point::
 
@@ -41,9 +41,11 @@ logger = logging.getLogger(__name__)
 # The event logs that carry PII and are safe to age out row-by-row.
 _PII_EVENT_TABLES = ("user_events", "signup_rejections")
 
-_BATCH = 1000
+# Keep each DELETE IN(...) batch under PostgREST URL length limits (~100 UUIDs
+# is ~3.7 KB in the query string, vs ~37 KB at 1000 which triggers HTTP 414).
+_BATCH = 100
 # Backstop so a pathological delete loop cannot spin forever. 100k batches
-# * 1000 = 100M rows, far above any real purge; hitting it signals a fault.
+# * 100 = 10M rows, far above any real purge; hitting it signals a fault.
 _MAX_BATCHES = 100_000
 
 
@@ -64,7 +66,15 @@ def purge_old_events(
 
     days = retention_days
     if days is None:
-        days = int(os.environ.get("PII_RETENTION_DAYS", "365") or 365)
+        raw_days = (os.environ.get("PII_RETENTION_DAYS") or "").strip()
+        try:
+            days = int(raw_days) if raw_days else 365
+        except ValueError:
+            logger.warning(
+                "pii-purge: invalid PII_RETENTION_DAYS=%r; defaulting to 365",
+                raw_days,
+            )
+            days = 365
     # Guardrail: a stray 0/negative window would wipe the whole table.
     # Floor at 30 days so a misconfiguration cannot nuke recent data.
     days = max(30, days)

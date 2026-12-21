@@ -315,7 +315,12 @@ def _wallet(user_id: str) -> Optional[dict]:
 
 
 def _create_wallet(client, user_id: str) -> Optional[dict]:
-    """Insert a fresh wallet row at a $0 balance and send the welcome email."""
+    """Insert a fresh wallet row at a $0 balance and send the welcome email.
+
+    Race-safe: if a concurrent first request already inserted the wallet row
+    (PK violation 23505), re-read and return the existing row without sending
+    a duplicate welcome email.
+    """
     try:
         response = (
             client.table("user_wallets")
@@ -334,10 +339,18 @@ def _create_wallet(client, user_id: str) -> Optional[dict]:
         )
         data = getattr(response, "data", None) or []
         if not data:
+            existing = _wallet(user_id)
+            if existing is not None:
+                return existing
             logger.error("_create_wallet: empty insert response.")
             return None
         wallet = data[0]
     except Exception:
+        # Concurrent first requests can race into PK violation on user_id.
+        # Re-read before treating the insert failure as an error.
+        existing = _wallet(user_id)
+        if existing is not None:
+            return existing
         logger.error(
             "Could not create wallet row for %s", user_id, exc_info=True
         )
@@ -374,25 +387,28 @@ def top_up_wallet(
     if client is None:
         logger.error("top_up_wallet: Supabase service client missing.")
         return None
-    try:
-        dup = (
-            client.table("wallet_transactions")
-            .select("id")
-            .eq("stripe_event_id", stripe_event_id)
-            .limit(1)
-            .execute()
-        )
-        if getattr(dup, "data", None):
-            logger.info(
-                "top_up_wallet: idempotent skip for event=%s user=%s",
-                stripe_event_id, user_id,
+    clean_event_id = (stripe_event_id or "").strip() or None
+    clean_pi_id = (stripe_payment_intent_id or "").strip() or None
+    if clean_event_id:
+        try:
+            dup = (
+                client.table("wallet_transactions")
+                .select("id")
+                .eq("stripe_event_id", clean_event_id)
+                .limit(1)
+                .execute()
             )
-            return _wallet(user_id)
-    except Exception:
-        logger.warning(
-            "top_up_wallet: dup check failed event=%s",
-            stripe_event_id, exc_info=True,
-        )
+            if getattr(dup, "data", None):
+                logger.info(
+                    "top_up_wallet: idempotent skip for event=%s user=%s",
+                    clean_event_id, user_id,
+                )
+                return _wallet(user_id)
+        except Exception:
+            logger.warning(
+                "top_up_wallet: dup check failed event=%s",
+                clean_event_id, exc_info=True,
+            )
     try:
         client.rpc(
             "credit_wallet",
@@ -400,8 +416,8 @@ def top_up_wallet(
                 "p_user_id": user_id,
                 "p_amount_usd": float(amount_usd),
                 "p_kind": kind,
-                "p_stripe_event_id": stripe_event_id,
-                "p_stripe_payment_intent_id": stripe_payment_intent_id,
+                "p_stripe_event_id": clean_event_id,
+                "p_stripe_payment_intent_id": clean_pi_id,
             },
         ).execute()
         logger.info(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from flask import (
@@ -393,7 +394,7 @@ def billing_portal():
     if ctx is None:
         return redirect(url_for("auth.login"))
 
-    base = request.url_root.rstrip("/")
+    base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or request.url_root.rstrip("/")
     return_url = base + url_for("auth.account")
 
     # create_portal_session requires the wallet's Stripe customer id;
@@ -973,6 +974,8 @@ def wallet_checkout():
 
     try:
         amount = Decimal(amount_raw)
+        if not amount.is_finite():
+            raise ValueError("non-finite amount")
     except (InvalidOperation, ValueError):
         return redirect(
             "/account/wallet/topup?topup_error="
@@ -1364,6 +1367,8 @@ def wallet_auto_reload():
         if not raw:
             return default
         try:
+            if not Decimal(raw).is_finite():
+                return default
             return Decimal(raw)
         except (InvalidOperation, ValueError):
             return default
@@ -1378,19 +1383,16 @@ def wallet_auto_reload():
         "auto_reload_monthly_cap_usd", "monthly_cap_usd", Decimal("1000")
     )
 
-    # Clamp to plan documented safe bounds. Threshold must be at
-    # least $5 (below that auto reload runs constantly); amount must
-    # be at least MIN_AUTO_RELOAD_USD; monthly cap must be at least
-    # $100 so a typo cannot disable the safety net entirely.
-    if threshold < Decimal("5"):
-        threshold = Decimal("5")
-    if amount < MIN_AUTO_RELOAD_USD:
-        amount = MIN_AUTO_RELOAD_USD
-    if monthly_cap < Decimal("100"):
-        monthly_cap = Decimal("100")
+    # Clamp to documented safe bounds (both floors and ceilings so a runaway
+    # form post cannot set a 1 cent threshold or a million dollar cap).
+    threshold = min(max(threshold, Decimal("5")), Decimal("10000"))
+    amount = min(max(amount, MIN_AUTO_RELOAD_USD), Decimal("10000"))
+    monthly_cap = min(max(monthly_cap, Decimal("100")), Decimal("50000"))
 
     from shared.credits import get_service_client  # noqa: PLC0415
 
+    # Ensure the wallet row exists before updating its auto-reload settings.
+    get_or_create_wallet(ctx.user_id)
     client = get_service_client()
     if client is not None:
         try:

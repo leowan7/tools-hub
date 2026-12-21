@@ -578,27 +578,56 @@ function renderFeasibilityResults(data) {
   badge.style.color = '#fff';
 
   // Composite score
-  document.getElementById('composite-score').textContent = data.composite_feasibility.toFixed(2);
+  var compScore = Number(data.composite_feasibility);
+  document.getElementById('composite-score').textContent = isFinite(compScore) ? compScore.toFixed(2) : '0.00';
   var tierEl = document.getElementById('score-tier');
   tierEl.textContent = data.tier;
   tierEl.style.color = data.tier_color;
 
-  // Dimension bars
-  var barsHtml = '';
-  var dims = data.dimensions;
+  // Dimension bars (DOM nodes + textContent to avoid HTML injection)
+  var barsEl = document.getElementById('dimensions-bars');
+  barsEl.textContent = '';
+  var dims = data.dimensions || {};
   var descs = data.dimension_descriptions || {};
   for (var dim in DIMENSION_LABELS) {
-    var score = dims[dim] || 0;
-    var pct = Math.round(score * 100);
+    if (!Object.prototype.hasOwnProperty.call(DIMENSION_LABELS, dim)) continue;
+    var rawScore = Number(dims[dim]);
+    var score = isFinite(rawScore) ? rawScore : 0;
+    var pct = Math.max(0, Math.min(100, Math.round(score * 100)));
     var color = score >= 0.65 ? '#2B9E7E' : score >= 0.35 ? '#D4A843' : '#D44343';
     var desc = descs[dim] || '';
-    barsHtml += '<div class="dim-row">'
-      + '<div class="dim-header"><span class="dim-label">' + DIMENSION_LABELS[dim] + '</span><span class="dim-score">' + score.toFixed(2) + '</span></div>'
-      + '<div class="dim-track"><div class="dim-fill" style="width:' + pct + '%;background:' + color + ';"></div></div>'
-      + '<p class="dim-desc">' + desc + '</p>'
-      + '</div>';
+
+    var row = document.createElement('div');
+    row.className = 'dim-row';
+
+    var header = document.createElement('div');
+    header.className = 'dim-header';
+    var labelEl = document.createElement('span');
+    labelEl.className = 'dim-label';
+    labelEl.textContent = DIMENSION_LABELS[dim];
+    var scoreEl = document.createElement('span');
+    scoreEl.className = 'dim-score';
+    scoreEl.textContent = score.toFixed(2);
+    header.appendChild(labelEl);
+    header.appendChild(scoreEl);
+
+    var track = document.createElement('div');
+    track.className = 'dim-track';
+    var fill = document.createElement('div');
+    fill.className = 'dim-fill';
+    fill.style.width = pct + '%';
+    fill.style.background = color;
+    track.appendChild(fill);
+
+    var descEl = document.createElement('p');
+    descEl.className = 'dim-desc';
+    descEl.textContent = desc;
+
+    row.appendChild(header);
+    row.appendChild(track);
+    row.appendChild(descEl);
+    barsEl.appendChild(row);
   }
-  document.getElementById('dimensions-bars').innerHTML = barsHtml;
 
   // Recommendations
   document.getElementById('rec-approach').textContent = data.recommended_approach;
@@ -609,11 +638,15 @@ function renderFeasibilityResults(data) {
 
   // Risk factors
   var risks = data.risk_factors || [];
+  var riskListEl = document.getElementById('risk-factors-list');
+  riskListEl.textContent = '';
   if (risks.length > 0) {
     document.getElementById('risk-factors-section').hidden = false;
-    var listHtml = '';
-    risks.forEach(function(r) { listHtml += '<li>' + r + '</li>'; });
-    document.getElementById('risk-factors-list').innerHTML = listHtml;
+    risks.forEach(function(r) {
+      var li = document.createElement('li');
+      li.textContent = r == null ? '' : String(r);
+      riskListEl.appendChild(li);
+    });
   } else {
     document.getElementById('risk-factors-section').hidden = true;
   }
@@ -636,16 +669,44 @@ function renderFeasibilityResults(data) {
     document.getElementById('binder-overlaps-section').hidden = false;
     document.getElementById('binder-overlap-count').textContent = overlaps.length + ' found';
     var tbody = document.getElementById('binder-overlap-body');
-    tbody.innerHTML = '';
+    tbody.textContent = '';
     overlaps.forEach(function(b) {
       var tr = document.createElement('tr');
-      tr.innerHTML =
-        '<td><a href="https://www.rcsb.org/structure/' + b.pdb_id + '" target="_blank" rel="noopener" style="color:var(--accent);">' + b.pdb_id + '</a></td>' +
-        '<td>' + (b.binder_type || '') + '</td>' +
-        '<td>' + (b.species || '') + '</td>' +
-        '<td>' + (b.resolution ? b.resolution.toFixed(1) + ' \u00c5' : '') + '</td>' +
-        '<td>' + (b.affinity || '') + '</td>' +
-        '<td>' + b.overlap_count + ' residues</td>';
+
+      var pdbTd = document.createElement('td');
+      var pdbId = b.pdb_id == null ? '' : String(b.pdb_id);
+      var link = document.createElement('a');
+      link.href = 'https://www.rcsb.org/structure/' + encodeURIComponent(pdbId);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.color = 'var(--accent)';
+      link.textContent = pdbId;
+      pdbTd.appendChild(link);
+      tr.appendChild(pdbTd);
+
+      var typeTd = document.createElement('td');
+      typeTd.textContent = b.binder_type || '';
+      tr.appendChild(typeTd);
+
+      var speciesTd = document.createElement('td');
+      speciesTd.textContent = b.species || '';
+      tr.appendChild(speciesTd);
+
+      var resTd = document.createElement('td');
+      var resNum = Number(b.resolution);
+      resTd.textContent = (b.resolution != null && b.resolution !== '' && isFinite(resNum))
+        ? resNum.toFixed(1) + ' \u00c5'
+        : '';
+      tr.appendChild(resTd);
+
+      var affTd = document.createElement('td');
+      affTd.textContent = b.affinity || '';
+      tr.appendChild(affTd);
+
+      var overlapTd = document.createElement('td');
+      overlapTd.textContent = (b.overlap_count == null ? '' : b.overlap_count) + ' residues';
+      tr.appendChild(overlapTd);
+
       tbody.appendChild(tr);
     });
   } else {

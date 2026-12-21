@@ -99,8 +99,9 @@ def test_merge_stamps_nothing_for_a_single_seed_design():
 class _VersionStore:
     """Models a single tool_jobs row with version-gated jsonb updates."""
 
-    def __init__(self):
+    def __init__(self, status: str = "running"):
         self.inputs: dict = {}
+        self.status: str = status
         self.inject_lost_race = 0     # force N CAS updates to report 0 rows
         self.inject_filter_error = 0  # raise on N CAS-filtered updates
         self.reads = 0
@@ -118,7 +119,9 @@ class _VersionStore:
 
             def execute(self):
                 store.reads += 1
-                return MagicMock(data={"inputs": dict(store.inputs)})
+                return MagicMock(
+                    data={"inputs": dict(store.inputs), "status": store.status}
+                )
 
         class _Update:
             def __init__(self, payload):
@@ -126,11 +129,17 @@ class _VersionStore:
                 self.cas_present = False
                 self.cas_is_null = False
                 self.cas_val = None
+                self.allowed_statuses = None
 
             def eq(self, col, val):
                 if col != "id":
                     self.cas_present = True
                     self.cas_val = val
+                return self
+
+            def in_(self, col, values):
+                if col == "status":
+                    self.allowed_statuses = list(values)
                 return self
 
             def is_(self, col, _val):
@@ -143,6 +152,11 @@ class _VersionStore:
                 if self.cas_present and store.inject_filter_error > 0:
                     store.inject_filter_error -= 1
                     raise RuntimeError("jsonb filter unsupported")
+                if (
+                    self.allowed_statuses is not None
+                    and store.status not in self.allowed_statuses
+                ):
+                    return MagicMock(data=[])
                 if self.cas_present:
                     if store.inject_lost_race > 0:
                         store.inject_lost_race -= 1

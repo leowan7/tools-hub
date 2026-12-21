@@ -84,19 +84,20 @@ def test_hold_refuses_past_balance_under_lock_in_sql():
     """The race-safe half of the invariant lives in SQL, not in the fake."""
     body = _latest_definition("try_hold_for_job")
     lock = body.index("FOR UPDATE")
-    check = body.index("IF v_balance < p_amount_usd THEN")
+    check = body.index("IF v_balance < v_amount THEN")
     assert lock < check
     assert body[check:].lstrip().split("\n")[1].strip() == "RETURN NULL;"
 
 
 def test_settle_overrun_never_takes_balance_below_zero_in_sql():
     """With holds now well under a full container session, an overrun is
-    expected; settle must debit it only while the balance covers it."""
+    expected; settle must clamp any overrun debit to the remaining positive
+    balance (never going negative) and book uncovered variance as absorbed."""
     body = _latest_definition("settle_hold")
     assert "LEAST(p_actual_usd, p_hard_cap_usd)" in body
-    debit = body.index("IF v_balance + v_diff >= 0 THEN")
-    absorbed = body.index("'absorbed_variance', 0, v_balance", debit)
-    assert "ELSE" in body[debit:absorbed]
+    clamp = body.index("v_charge := GREATEST(LEAST(v_overrun, v_balance), 0);")
+    absorbed = body.index("'absorbed_variance', 0, v_balance", clamp)
+    assert "IF v_absorbed > 0 THEN" in body[clamp:absorbed]
 
 
 @pytest.mark.parametrize("num_designs", [2, 4, 16])

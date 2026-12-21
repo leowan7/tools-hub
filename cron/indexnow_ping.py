@@ -14,11 +14,51 @@ No-ops if ``INDEXNOW_KEY`` is unset.
 """
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from typing import List
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# Tool adapter packages that register themselves in tools.base._REGISTRY on
+# import. Kept in sync with app.py so ``python -m cron.indexnow_ping`` can
+# enumerate enabled tool URLs without booting app.py, shared.metrics, or
+# APScheduler.
+_TOOL_ADAPTER_MODULES: tuple[str, ...] = (
+    "tools.af2",
+    "tools.bindcraft",
+    "tools.boltz2",
+    "tools.boltzgen",
+    "tools.colabfold",
+    "tools.esmfold",
+    "tools.esmfold2_design",
+    "tools.germinal",
+    "tools.iggm",
+    "tools.mpnn",
+    "tools.opendde",
+    "tools.proteina",
+    "tools.pxdesign",
+    "tools.rfantibody",
+    "tools.rfd4",
+    "tools.rfdiffusion",
+)
+
+
+def _register_tool_adapters() -> None:
+    """Import every tool adapter package so tools.base.all_adapters() is populated.
+
+    Failures are isolated per module so one broken adapter cannot suppress
+    IndexNow URL enumeration for the remaining healthy tools.
+    """
+    for mod in _TOOL_ADAPTER_MODULES:
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            logger.warning(
+                "indexnow: failed to import tool adapter %s", mod, exc_info=True
+            )
 
 
 def _build_url_list(base: str) -> List[str]:
@@ -43,6 +83,7 @@ def _build_url_list(base: str) -> List[str]:
     urls: List[str] = [f"{base}{path}" for path in static_paths]
 
     try:
+        _register_tool_adapters()
         for adapter in tool_base.all_adapters():
             if not tool_enabled(adapter.slug):
                 continue
@@ -64,11 +105,13 @@ def ping_high_value_urls() -> dict:
     """
     from shared.indexnow import DEFAULT_HOST, submit_urls  # noqa: PLC0415
 
-    base = os.environ.get(
-        "PUBLIC_BASE_URL", f"https://{DEFAULT_HOST}"
-    ).rstrip("/")
+    base = (
+        os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        or f"https://{DEFAULT_HOST}"
+    )
+    host = urlparse(base).hostname or DEFAULT_HOST
     urls = _build_url_list(base)
-    return submit_urls(urls, host=DEFAULT_HOST)
+    return submit_urls(urls, host=host)
 
 
 if __name__ == "__main__":
