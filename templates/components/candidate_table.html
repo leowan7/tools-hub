@@ -1338,7 +1338,7 @@
           {% endif %}
         </tr>
 
-        <tr class="viewer-row" id="viewer-row-{{ idx }}" style="display:none;">
+        <tr class="viewer-row" id="viewer-row-{{ scope }}-{{ idx }}" style="display:none;">
           {# ``span`` is computed once at the top of the macro: fixed cells are
              #, star, 3D, PDB = 4, and multi-tool adds Tool, Score and Pctile in
              place of `columns`, so its span is 4 + 3 = 7 and `columns` is
@@ -1367,7 +1367,7 @@
               <code class="cand-seq">{{ row_seq }}</code>
             </div>
             {% endif %}
-            <div id="mol-viewer-{{ idx }}" class="mol-viewer-container"></div>
+            <div id="mol-viewer-{{ scope }}-{{ idx }}" class="mol-viewer-container"></div>
 
             {# ── Measured surface screen, ON REQUEST ──────────────────────
                A BUTTON AND AN EMPTY DIV, deliberately: no figure is rendered
@@ -1394,12 +1394,12 @@
               <div style="padding:.75rem 1.25rem;">
                 <button class="cand-surface-btn btn-secondary"
                         style="padding:.2rem .5rem;font-size:.8rem;"
-                        data-target="cand-surface-body-{{ idx }}"
+                        data-target="cand-surface-body-{{ scope }}-{{ idx }}"
                         data-surface-url="/api/jobs/{{ src_job }}/surface/{{ pdb_key | urlencode }}">
                   Measure exposed hydrophobic surface
                 </button>
               </div>
-              <div id="cand-surface-body-{{ idx }}"></div>
+              <div id="cand-surface-body-{{ scope }}-{{ idx }}"></div>
             </div>
             {% endif %}
           </td>
