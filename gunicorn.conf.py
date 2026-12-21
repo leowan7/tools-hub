@@ -10,8 +10,12 @@ holds its own state and scrape results depend on which worker accepts
 the /metrics request.
 """
 
+import errno
+import logging
 import os
 import shutil
+import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -215,3 +219,136 @@ def child_exit(_server, worker):  # noqa: ANN001 — gunicorn hook signature
         multiprocess.mark_process_dead(worker.pid)
     except ImportError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Fork-safe single-leader webhook retry scheduler
+# ---------------------------------------------------------------------------
+
+# Minted each time gunicorn execs this config file so a SIGHUP graceful
+# reload (which spawns new workers before stopping old ones under the same
+# server.pid) immediately elects a leader in the new generation rather than
+# losing flock to outgoing workers and dropping to zero schedulers.
+_SWEEP_LOCK_GEN = uuid.uuid4().hex[:12]
+_SWEEP_LOCK_FILE = None
+
+
+def _sweep_lock_path(server) -> Path:  # noqa: ANN001
+    pid = getattr(server, "pid", None) or os.getpid()
+    return (
+        Path(tempfile.gettempdir())
+        / f"ranomics-webhook-sweep-{pid}-{_SWEEP_LOCK_GEN}.lock"
+    )
+
+
+def _close_sweep_lock_file() -> None:
+    global _SWEEP_LOCK_FILE
+    fh = _SWEEP_LOCK_FILE
+    _SWEEP_LOCK_FILE = None
+    if fh is not None:
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+def post_fork(server, worker):  # noqa: ANN001 — gunicorn hook signature
+    """Elect one worker per master generation to run the webhook retry sweep.
+
+    Runs inside the child worker AFTER ``os.fork()`` so the preloaded master
+    remains strictly single-threaded (avoiding POSIX fork-with-threads
+    deadlocks). Non-blocking ``fcntl.flock`` guarantees at most one worker
+    starts APScheduler; if that leader crashes or recycles, the OS releases
+    the lock automatically and the replacement worker takes over in its own
+    ``post_fork``. Brief overlap across a ``SIGHUP`` reload is safe because
+    ``claim_due_webhook_deliveries`` holds an atomic 90s DB lease. Note:
+    ``SIGTTOU`` scale-down (not used on Railway) terminates the oldest worker
+    without spawning a replacement and can leave the fleet without a leader
+    until a worker recycles.
+    """
+    global _SWEEP_LOCK_FILE
+    fh = None
+    try:
+        from shared.webhooks import (  # noqa: PLC0415
+            start_webhook_sweep_scheduler,
+            webhook_sweep_enabled,
+        )
+
+        if not webhook_sweep_enabled():
+            return
+
+        try:
+            import fcntl  # noqa: PLC0415
+        except ImportError:
+            return
+        flock = getattr(fcntl, "flock", None)
+        lock_ex = getattr(fcntl, "LOCK_EX", None)
+        lock_nb = getattr(fcntl, "LOCK_NB", None)
+        if flock is None or lock_ex is None or lock_nb is None:
+            return
+
+        lock_path = _sweep_lock_path(server)
+        fh = open(lock_path, "a+")  # noqa: SIM115 — held open for worker lifetime
+        try:
+            flock(fh.fileno(), lock_ex | lock_nb)
+        except OSError as exc:
+            fh.close()
+            fh = None
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return
+            logging.getLogger(__name__).warning(
+                "Webhook sweep leader lock failed on %s: %s", lock_path, exc
+            )
+            return
+
+        if start_webhook_sweep_scheduler():
+            _SWEEP_LOCK_FILE = fh
+            fh = None
+        else:
+            fh.close()
+            fh = None
+    except Exception:
+        # Never abort worker boot over a non-fatal lockfile/tempdir error
+        # (raising from post_fork before worker.booted triggers
+        # WORKER_BOOT_ERROR and halts the gunicorn arbiter).
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        _close_sweep_lock_file()
+        logging.getLogger(__name__).error(
+            "Webhook sweep post_fork hook failed; continuing without sweep.",
+            exc_info=True,
+        )
+
+
+def worker_exit(_server, _worker):  # noqa: ANN001 — gunicorn hook signature
+    """Stop the webhook sweep scheduler and release the leader lock on exit.
+
+    Safe no-op for non-leader workers and for master-side ``ESRCH`` calls
+    where this process holds no leader lock.
+    """
+    if _SWEEP_LOCK_FILE is None:
+        return
+    try:
+        from shared.webhooks import stop_webhook_sweep_scheduler  # noqa: PLC0415
+
+        stop_webhook_sweep_scheduler()
+    except Exception:
+        pass
+    finally:
+        _close_sweep_lock_file()
+
+
+def on_exit(server):  # noqa: ANN001 — gunicorn hook signature
+    """Remove master-scoped webhook sweep lockfiles after all workers stop."""
+    pid = getattr(server, "pid", None)
+    if not pid:
+        return
+    tmp = Path(tempfile.gettempdir())
+    for lock_file in tmp.glob(f"ranomics-webhook-sweep-{pid}-*.lock"):
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass

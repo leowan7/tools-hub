@@ -1440,7 +1440,10 @@ def _tick(meter):
     from cron.tick_campaigns import tick_campaigns
 
     client = MagicMock()
-    client.table.return_value.select.return_value.in_.return_value.execute.return_value.data = []
+    (
+        client.table.return_value.select.return_value.in_.return_value
+        .order.return_value.range.return_value.execute.return_value.data
+    ) = []
     with patch("shared.credits.get_service_client", return_value=client), \
          patch("shared.jobs.meter_live_runs", meter), \
          patch("shared.compute_campaigns.sweep_paused_campaigns", return_value={}):

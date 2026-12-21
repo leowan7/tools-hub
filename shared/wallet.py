@@ -649,7 +649,7 @@ def settle_hold(
     actual_cost = compute_charge_usd(gpu_seconds, gpu_class)
 
     try:
-        client.rpc(
+        resp = client.rpc(
             "settle_hold",
             {
                 "p_hold_tx_id": hold_tx_id,
@@ -667,8 +667,16 @@ def settle_hold(
         )
         return None
 
+    settled_data = getattr(resp, "data", None)
+    if isinstance(settled_data, list):
+        settled_data = settled_data[0] if settled_data else None
     wallet = _wallet(user_id) if user_id else None
-    _post_settle_hooks(user_id, wallet, actual_cost)
+    # SQL settle_hold returns the new charge tx id (truthy) on first settle and
+    # NULL on idempotent replays (False in offline test doubles). Only fire
+    # post-settle hooks (low-balance email, auto-reload, funnel alerts) when
+    # this call actually performed the settlement.
+    if bool(settled_data):
+        _post_settle_hooks(user_id, wallet, actual_cost)
     return wallet
 
 
@@ -793,7 +801,8 @@ def settle_live_run(
         return None
     out = _decimals(data, ("final", "taken", "charged", "released", "absorbed", "balance_after"))
     out["settled_before"] = data.get("settled_before") is True
-    _post_settle_hooks(hold.get("user_id"), {"balance_usd": out["balance_after"]}, out["charged"])
+    if not out["settled_before"]:
+        _post_settle_hooks(hold.get("user_id"), {"balance_usd": out["balance_after"]}, out["charged"])
     return out
 
 

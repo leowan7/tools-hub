@@ -651,6 +651,7 @@ def delete_objects(
     paths: list[str],
     *,
     client: Optional[object] = None,
+    errors: Optional[list[str]] = None,
 ) -> int:
     """Delete ``paths`` from ``bucket_name`` in batches; return the count removed.
 
@@ -658,13 +659,17 @@ def delete_objects(
     Idempotent — removing an already-gone object is a no-op on Supabase's
     side, so re-running the sweeper is safe. Returns 0 (and logs) rather
     than raising when the client is unavailable, so a cleanup path never
-    fails a request over a missing client.
+    fails a request over a missing client. When ``errors`` is provided,
+    missing-client and per-batch removal failures are appended to it while
+    remaining batches still execute.
     """
     if not paths:
         return 0
     resolved = _resolve_client(client)
     if resolved is None:
         logger.warning("delete_objects: no service client; skipped %d paths", len(paths))
+        if errors is not None:
+            errors.append(f"{bucket_name}:delete:no service client")
         return 0
     bucket = resolved.storage.from_(bucket_name)
     removed = 0
@@ -673,9 +678,13 @@ def delete_objects(
         try:
             bucket.remove(batch)
             removed += len(batch)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "delete_objects: batch remove failed for %s (%d paths)",
                 bucket_name, len(batch), exc_info=True,
             )
+            if errors is not None:
+                errors.append(
+                    f"{bucket_name}:delete:batch[{start}:{start + len(batch)}]:{exc}"
+                )
     return removed

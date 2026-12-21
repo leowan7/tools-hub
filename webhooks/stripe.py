@@ -182,11 +182,21 @@ def _mark_processed(event_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _configured_stripe():
+    """Import ``stripe``, set ``api_key``, and apply bounded HTTP timeouts."""
+    import stripe  # noqa: PLC0415
+    from billing.checkout import _configure_stripe_http  # noqa: PLC0415
+
+    stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+    _configure_stripe_http(stripe)
+    return stripe
+
+
 def _amount_from_minor(value: Any) -> Decimal:
     """Convert Stripe's integer minor units (cents) into a Decimal USD."""
     try:
         cents = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return Decimal("0")
     return (Decimal(cents) / Decimal("100")).quantize(Decimal("0.01"))
 
@@ -224,8 +234,7 @@ def _persist_payment_method_from_session(
     if not payment_intent_id:
         return
     try:
-        import stripe  # noqa: PLC0415
-        stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+        stripe = _configured_stripe()
         pi = stripe.PaymentIntent.retrieve(payment_intent_id)
         payment_method = as_dict(pi).get("payment_method")
         customer_id = session_obj.get("customer")
@@ -278,8 +287,7 @@ def _user_id_from_charge(charge_obj: dict) -> Optional[str]:
         payment_intent_id = payment_intent_id.get("id")
     if not payment_intent_id:
         return None
-    import stripe  # noqa: PLC0415
-    stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+    stripe = _configured_stripe()
     try:
         pi = stripe.PaymentIntent.retrieve(payment_intent_id)
         user_id = _user_id_from_metadata(as_dict(pi))
@@ -322,7 +330,7 @@ def _apply_checkout_session_completed(event: dict) -> dict:
     obj = event.get("data", {}).get("object", {}) or {}
 
     payment_status = obj.get("payment_status")
-    if payment_status not in (None, "paid", "no_payment_required"):
+    if payment_status != "paid":
         logger.info(
             "checkout.session.completed with payment_status=%s; skipping.",
             payment_status,
@@ -353,10 +361,17 @@ def _apply_checkout_session_completed(event: dict) -> dict:
         amount_usd = Decimal(str(amount_meta)) if amount_meta is not None else None
     except Exception:
         amount_usd = None
-    if amount_usd is None or amount_usd <= 0:
-        # Fall back to amount_total (in cents).
-        amount_usd = _amount_from_minor(obj.get("amount_total"))
-    if amount_usd <= 0:
+    if amount_usd is None or not amount_usd.is_finite() or amount_usd <= 0:
+        # Prefer pre-tax amount_subtotal when present so collected Stripe Tax
+        # is never credited as wallet balance; fall back to amount_total only
+        # when amount_subtotal is absent.
+        minor = (
+            obj.get("amount_subtotal")
+            if obj.get("amount_subtotal") is not None
+            else obj.get("amount_total")
+        )
+        amount_usd = _amount_from_minor(minor)
+    if not amount_usd.is_finite() or amount_usd <= 0:
         logger.warning(
             "checkout.session.completed event %s had amount of zero or less.",
             event.get("id"),
@@ -630,8 +645,7 @@ def _apply_charge_dispute_created(event: dict) -> dict:
 
     charge_obj: dict
     try:
-        import stripe  # noqa: PLC0415
-        stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+        stripe = _configured_stripe()
         charge_obj = as_dict(stripe.Charge.retrieve(charge_id))
     except Exception:
         logger.error(

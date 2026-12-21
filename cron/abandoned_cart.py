@@ -158,17 +158,40 @@ def _live_tool_label(slug: str) -> str:
     return adapter.label
 
 
+# Pagination and .in_() chunking bounds. Page sizes stay strictly below
+# PostgREST's max_rows (1000) so a full page is never itself a silent clamp,
+# and hitting a page budget raises RuntimeError (fail closed) so active or
+# funded users are never silently omitted from exclusion sets.
+_POSTGREST_MAX_ROWS = 1000
+_ROWS_SINCE_PAGE = 500
+_MAX_ROWS_SINCE_PAGES = 200
+_ID_CHUNK = 100
+_IN_FLIGHT_PAGE = 500
+_MAX_IN_FLIGHT_PAGES = 200
+assert _ROWS_SINCE_PAGE < _POSTGREST_MAX_ROWS
+assert _IN_FLIGHT_PAGE < _POSTGREST_MAX_ROWS
+
+
 def _rows_since(client, table: str, columns: str, since: str, *filters) -> list[dict]:  # noqa: ANN001
     rows: list[dict] = []
-    page = 1000
-    while True:
+    for _ in range(_MAX_ROWS_SINCE_PAGES):
         q = client.table(table).select(columns).gte("created_at", since)
         for f in filters:
             q = f(q)
-        batch = q.order("created_at").range(len(rows), len(rows) + page - 1).execute().data or []
+        batch = (
+            q.order("created_at")
+            .order("id")
+            .range(len(rows), len(rows) + _ROWS_SINCE_PAGE - 1)
+            .execute()
+            .data
+            or []
+        )
         rows.extend(batch)
-        if len(batch) < page:
+        if len(batch) < _ROWS_SINCE_PAGE:
             return rows
+    raise RuntimeError(
+        f"abandoned_cart: {table} exceeded {_MAX_ROWS_SINCE_PAGES} pages"
+    )
 
 
 def _user_row(client, uid: str) -> Optional[dict]:  # noqa: ANN001
@@ -200,26 +223,84 @@ def find_candidates(*, now: datetime) -> list[Candidate]:
     events += _rows_since(client, "user_events", cols, since, has_user,
                           lambda q: q.eq("event_type", "page_view"),
                           lambda q: q.like("path", TOPUP_PATH + "%"))
-    # ponytail: ids go into GET .in_() filters; past a few hundred signed-in
-    # users a day the URL gets too long. Pre-filter to $0 wallets via an RPC then.
     ids = sorted({e["user_id"] for e in events if e.get("user_id")})
     if not ids:
         return []
-    wallets = (client.table("user_wallets").select("user_id,balance_usd,wallet_frozen")
-               .in_("user_id", ids).execute().data or [])
+
+    # Chunk .in_() filters at _ID_CHUNK so URL query strings stay well below
+    # PostgREST/proxy limits even on high-traffic days.
+    wallets: list[dict] = []
+    for start in range(0, len(ids), _ID_CHUNK):
+        chunk = ids[start:start + _ID_CHUNK]
+        wallets.extend(
+            client.table("user_wallets")
+            .select("user_id,balance_usd,wallet_frozen")
+            .in_("user_id", chunk)
+            .execute()
+            .data
+            or []
+        )
     balances = {w["user_id"]: float(w.get("balance_usd") or 0) for w in wallets}
+
     # A frozen wallet cannot top up; a run in flight holds the balance it needs.
-    in_flight = (client.table("tool_jobs").select("user_id")
-                 .in_("user_id", ids).in_("status", ["pending", "running"])
-                 .execute().data or [])
+    # Paginate per chunk below PostgREST's max_rows clamp and fail closed on
+    # page-budget overrun so active users are never omitted from ``skip``.
+    in_flight: list[dict] = []
+    for start in range(0, len(ids), _ID_CHUNK):
+        chunk = ids[start:start + _ID_CHUNK]
+        offset = 0
+        for _ in range(_MAX_IN_FLIGHT_PAGES):
+            batch = (
+                client.table("tool_jobs")
+                .select("user_id")
+                .in_("user_id", chunk)
+                .in_("status", ["pending", "running"])
+                .order("id")
+                .range(offset, offset + _IN_FLIGHT_PAGE - 1)
+                .execute()
+                .data
+                or []
+            )
+            in_flight.extend(batch)
+            if len(batch) < _IN_FLIGHT_PAGE:
+                break
+            offset += _IN_FLIGHT_PAGE
+        else:
+            raise RuntimeError(
+                "abandoned_cart: in-flight tool_jobs exceeded "
+                f"{_MAX_IN_FLIGHT_PAGES} pages"
+            )
+
     skip = ({w["user_id"] for w in wallets if w.get("wallet_frozen")}
             | {j["user_id"] for j in in_flight})
     events = [e for e in events if e.get("user_id") not in skip]
-    topups = _rows_since(client, "wallet_transactions", "user_id,created_at", since,
-                         lambda q: q.in_("kind", list(TOPUP_KINDS)),
-                         lambda q: q.in_("user_id", ids))
-    jobs = _rows_since(client, "tool_jobs", "user_id,created_at", since,
-                       lambda q: q.in_("user_id", ids))
+    active_ids = [uid for uid in ids if uid not in skip]
+    if not active_ids:
+        return []
+
+    topups: list[dict] = []
+    jobs: list[dict] = []
+    for start in range(0, len(active_ids), _ID_CHUNK):
+        chunk = active_ids[start:start + _ID_CHUNK]
+        topups.extend(
+            _rows_since(
+                client,
+                "wallet_transactions",
+                "user_id,created_at",
+                since,
+                lambda q: q.in_("kind", list(TOPUP_KINDS)),
+                lambda q, c=chunk: q.in_("user_id", c),
+            )
+        )
+        jobs.extend(
+            _rows_since(
+                client,
+                "tool_jobs",
+                "user_id,created_at",
+                since,
+                lambda q, c=chunk: q.in_("user_id", c),
+            )
+        )
     return select_candidates(
         events=events, balances=balances, topups=topups, jobs=jobs,
         get_user=lambda uid: _user_row(client, uid), now=now,

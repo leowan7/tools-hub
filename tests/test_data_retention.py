@@ -227,6 +227,8 @@ class _FakeTable:
             {"id": c["id"]} for c in self.campaigns
             if self.name == "lab_campaigns" and c["user_id"] == self._uid
         ]
+        if self._ordered:
+            rows = sorted(rows, key=lambda r: str((r or {}).get("id", "")))
         return SimpleNamespace(data=self._paginate(rows))
 
 

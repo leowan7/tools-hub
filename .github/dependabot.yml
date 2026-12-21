@@ -16,6 +16,15 @@ updates:
           - patch
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # requirements.txt pins modal==1.6.2 (1.6.3 breaks tests/_deploy_upload_probe.py);
+      # bump deliberately after verifying the upload probe. Scoping to version-update
+      # types keeps Dependabot security updates active for modal.
+      - dependency-name: "modal"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
 
   - package-ecosystem: github-actions
     directory: "/"

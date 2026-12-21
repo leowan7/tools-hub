@@ -41,6 +41,13 @@ _ACTIVE_STATES = ("funded", "running", "completing", "paused_insufficient_funds"
 _ROUND_ROBIN_DISPATCH_CAP = 4
 _MAX_ROUNDS = 16
 
+# Pagination bounds for active compute_campaigns lookup (strictly below
+# PostgREST max_rows = 1000 so a full page is never itself a silent clamp).
+_POSTGREST_MAX_ROWS = 1000
+_CAMPAIGN_PAGE_SIZE = 500
+_MAX_CAMPAIGN_PAGES = 200
+assert _CAMPAIGN_PAGE_SIZE < _POSTGREST_MAX_ROWS
+
 
 # Wall-clock budget for one collect pass. A poll is bounded at
 # gpu/modal_client.py::_MODAL_CALL_TIMEOUT_SEC, so the pass ends at most one
@@ -161,15 +168,32 @@ def tick_campaigns() -> dict:
         logger.warning("tick_campaigns: abandoned cart failed", exc_info=True)
         summary["errors"].append("abandoned cart failed")
 
+    rows: list[dict] = []
     try:
-        rows = (
-            client.table("compute_campaigns")
-            .select("id,user_id")
-            .in_("status", list(_ACTIVE_STATES))
-            .execute()
-            .data
-            or []
-        )
+        start = 0
+        for _ in range(_MAX_CAMPAIGN_PAGES):
+            batch = (
+                client.table("compute_campaigns")
+                .select("id,user_id")
+                .in_("status", list(_ACTIVE_STATES))
+                .order("id")
+                .range(start, start + _CAMPAIGN_PAGE_SIZE - 1)
+                .execute()
+                .data
+                or []
+            )
+            rows.extend(batch)
+            if len(batch) < _CAMPAIGN_PAGE_SIZE:
+                break
+            start += _CAMPAIGN_PAGE_SIZE
+        else:
+            logger.warning(
+                "tick_campaigns: active-campaign query exceeded %d pages",
+                _MAX_CAMPAIGN_PAGES,
+            )
+            summary["errors"].append(
+                f"active-campaign query exceeded {_MAX_CAMPAIGN_PAGES} pages"
+            )
     except Exception:
         logger.warning("tick_campaigns: active-campaign query failed", exc_info=True)
         summary["errors"].append("active-campaign query failed")
@@ -194,11 +218,12 @@ def tick_campaigns() -> dict:
         for campaign_id in campaign_ids:
             try:
                 reconciled += reconcile_campaign_children(campaign_id)
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "tick_campaigns: reconcile raised for %s",
                     campaign_id, exc_info=True,
                 )
+                summary["errors"].append(f"reconcile:{campaign_id}:{exc}")
     summary["reconciled"] = reconciled
 
     driven_ids: set = set()
@@ -232,8 +257,9 @@ def tick_campaigns() -> dict:
         sweep = sweep_paused_campaigns()
         summary["finalized"] = sweep.get("finalized", 0)
         summary["renotified"] = sweep.get("renotified", 0)
-    except Exception:
+    except Exception as exc:
         logger.warning("tick_campaigns: paused sweep failed", exc_info=True)
+        summary["errors"].append(f"paused_sweep:{exc}")
 
     summary["driven"] = len(driven_ids)
     return summary
