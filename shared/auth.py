@@ -632,7 +632,9 @@ def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN0
     """
     from httpx import QueryParams  # noqa: PLC0415
 
-    target = email.strip().lower()
+    target = (email or "").strip().lower()
+    if not target:
+        return None
     req_fn = getattr(getattr(getattr(client, "auth", None), "admin", None), "_request", None)
     if callable(req_fn):
         page = 1

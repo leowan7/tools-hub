@@ -164,6 +164,8 @@ def stage_pdb(
             )
 
             data = convert_cif_to_pdb_bytes(data, pdb_path.name)
+            if filename.lower().endswith((".cif", ".mmcif")):
+                filename = f"{Path(filename).stem}.pdb"
         except CifConversionError as exc:
             logger.warning(
                 "Could not convert Scout mmCIF %s to PDB: %s", pdb_path, exc

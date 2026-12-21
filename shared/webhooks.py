@@ -49,11 +49,12 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
-from urllib.parse import urlparse
 
 import certifi
 import requests
 import urllib3
+from urllib3.exceptions import LocationParseError
+from urllib3.util.url import parse_url as _urllib3_parse_url
 
 from shared.credits import get_service_client
 
@@ -126,8 +127,10 @@ class _PinnedIPHTTPSAdapter(requests.adapters.HTTPAdapter):
         cert=None,
         proxies=None,
     ):
-        orig_host, pinned_ip = _resolve_and_validate_webhook_url(request.url or "")
-        if isinstance(timeout, tuple):
+        orig_host, pinned_ips = _resolve_and_validate_webhook_url(request.url or "")
+        if isinstance(timeout, urllib3.Timeout):
+            u3_timeout = timeout
+        elif isinstance(timeout, tuple):
             u3_timeout = urllib3.Timeout(connect=timeout[0], read=timeout[1])
         elif timeout is not None:
             u3_timeout = urllib3.Timeout(connect=timeout, read=timeout)
@@ -137,62 +140,98 @@ class _PinnedIPHTTPSAdapter(requests.adapters.HTTPAdapter):
                 read=_REQUEST_TIMEOUT_SECONDS,
             )
 
+        tls_host = orig_host.rstrip(".")
         host_header = f"[{orig_host}]" if ":" in orig_host else orig_host
-        hdrs = dict(request.headers or {})
+        hdrs = {
+            k: v
+            for k, v in (request.headers or {}).items()
+            if k.lower() != "host"
+        }
         hdrs["Host"] = host_header
 
         ca_certs = verify if isinstance(verify, str) else certifi.where()
-        pool = urllib3.HTTPSConnectionPool(
-            host=pinned_ip,
-            port=443,
-            assert_hostname=orig_host,
-            server_hostname=orig_host,
-            cert_reqs="CERT_REQUIRED",
-            ca_certs=ca_certs,
-            maxsize=1,
-        )
-        try:
-            raw_resp = pool.urlopen(
-                request.method,
-                request.path_url,
-                body=request.body,
-                headers=hdrs,
-                retries=False,
-                redirect=False,
-                assert_same_host=False,
-                preload_content=False,
-                decode_content=False,
-                timeout=u3_timeout,
+
+        # Try each validated IP in order (IPv4 preferred ahead of IPv6 for
+        # dual-stack hosts on IPv4-only egress), failing over ONLY on
+        # pre-transmit connect errors (never on TLS or read-timeout errors).
+        for idx, pinned_ip in enumerate(pinned_ips):
+            is_last = idx == len(pinned_ips) - 1
+            pool = urllib3.HTTPSConnectionPool(
+                host=pinned_ip,
+                port=443,
+                assert_hostname=tls_host,
+                server_hostname=tls_host,
+                cert_reqs="CERT_REQUIRED",
+                ca_certs=ca_certs,
+                maxsize=1,
             )
-            resp = self.build_response(request, raw_resp)
-        except UnsafeWebhookURLError:
-            pool.close()
-            raise
-        except urllib3.exceptions.SSLError as exc:
-            pool.close()
-            raise requests.exceptions.SSLError(exc, request=request) from exc
-        except urllib3.exceptions.TimeoutError as exc:
-            pool.close()
-            raise requests.exceptions.Timeout(exc, request=request) from exc
-        except (urllib3.exceptions.HTTPError, OSError) as exc:
-            pool.close()
-            raise requests.exceptions.ConnectionError(
-                exc, request=request
-            ) from exc
-        except Exception:
-            pool.close()
-            raise
-
-        orig_close = resp.close
-
-        def _close_with_pool() -> None:
             try:
-                orig_close()
-            finally:
+                raw_resp = pool.urlopen(
+                    request.method,
+                    request.path_url,
+                    body=request.body,
+                    headers=hdrs,
+                    retries=False,
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    timeout=u3_timeout,
+                )
+                resp = self.build_response(request, raw_resp)
+            except UnsafeWebhookURLError:
                 pool.close()
+                raise
+            except urllib3.exceptions.SSLError as exc:
+                pool.close()
+                raise requests.exceptions.SSLError(exc, request=request) from exc
+            except urllib3.exceptions.ConnectTimeoutError as exc:
+                pool.close()
+                if not is_last:
+                    continue
+                raise requests.exceptions.ConnectTimeout(
+                    exc, request=request
+                ) from exc
+            except urllib3.exceptions.ReadTimeoutError as exc:
+                pool.close()
+                raise requests.exceptions.ReadTimeout(
+                    exc, request=request
+                ) from exc
+            except urllib3.exceptions.TimeoutError as exc:
+                pool.close()
+                raise requests.exceptions.Timeout(
+                    exc, request=request
+                ) from exc
+            except (urllib3.exceptions.NewConnectionError, OSError) as exc:
+                pool.close()
+                if not is_last:
+                    continue
+                raise requests.exceptions.ConnectionError(
+                    exc, request=request
+                ) from exc
+            except urllib3.exceptions.HTTPError as exc:
+                pool.close()
+                raise requests.exceptions.ConnectionError(
+                    exc, request=request
+                ) from exc
+            except Exception:
+                pool.close()
+                raise
 
-        resp.close = _close_with_pool  # type: ignore[method-assign]
-        return resp
+            orig_close = resp.close
+
+            def _close_with_pool(_orig=orig_close, _pool=pool) -> None:
+                try:
+                    _orig()
+                finally:
+                    _pool.close()
+
+            resp.close = _close_with_pool  # type: ignore[method-assign]
+            return resp
+
+        raise UnsafeWebhookURLError(
+            "webhook_url host could not be resolved: no address records"
+        )
 
 
 # Process-wide HTTP session pinned to validated IPs; trust_env=False prevents
@@ -319,6 +358,10 @@ def verify_signature(
 def _ip_is_private_or_special(
     ip: "ipaddress.IPv4Address | ipaddress.IPv6Address",
 ) -> bool:
+    # Scoped IPv6 addresses (e.g. %eth0) target link/interface-local scope and
+    # must never be accepted even when the base prefix looks global.
+    if getattr(ip, "scope_id", None):
+        return True
     # Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d) and judge the embedded IPv4 by the
     # IPv4 rules below, which are the ones that actually describe the
     # destination. Do NOT trust the wrapper's own flags: CPython has drifted
@@ -350,6 +393,7 @@ def _ip_is_private_or_special(
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)
         or not ip.is_global
     ):
         return True
@@ -414,35 +458,46 @@ def _resolve_addrinfo_bounded(host: str, timeout: float) -> list:
     return box.get("addrinfo") or []
 
 
-def _resolve_and_validate_webhook_url(url: str) -> tuple[str, str]:
-    """Validate ``url`` and return ``(hostname, pinned_ip)`` for safe dispatch."""
-    if not url:
+def _resolve_and_validate_webhook_url(url: str) -> tuple[str, list[str]]:
+    """Validate ``url`` and return ``(hostname, ordered_pinned_ips)`` for safe dispatch."""
+    if not isinstance(url, str) or not url:
         raise UnsafeWebhookURLError("webhook_url is empty")
+    if "\\" in url or any(c <= "\x20" or "\x7f" <= c <= "\x9f" for c in url):
+        raise UnsafeWebhookURLError("webhook_url contains disallowed characters")
     try:
-        parsed = urlparse(url)
-    except Exception as exc:
-        raise UnsafeWebhookURLError(f"webhook_url is not a valid URL: {exc}")
+        parsed = _urllib3_parse_url(url)
+        port = parsed.port
+    except (LocationParseError, ValueError) as exc:
+        raise UnsafeWebhookURLError(f"webhook_url is not a valid URL: {exc}") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme != "https":
         raise UnsafeWebhookURLError(
             "webhook_url must use https:// (cleartext http is rejected)"
         )
-    if parsed.username or parsed.password:
+    if parsed.auth is not None or "@" in url.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
         raise UnsafeWebhookURLError(
             "webhook_url must not embed credentials"
         )
-    host = parsed.hostname
-    if not host:
-        raise UnsafeWebhookURLError("webhook_url is missing a host")
+    # Validate port BEFORE DNS resolution so malformed or non-443 ports fail
+    # fast without issuing outbound DNS queries.
+    if port is not None and port != 443:
+        raise UnsafeWebhookURLError(
+            "webhook_url must use the default https port (443)"
+        )
+    raw_host = (parsed.host or "").strip()
+    host = (
+        raw_host[1:-1]
+        if raw_host.startswith("[") and raw_host.endswith("]")
+        else raw_host
+    )
+    if not host or not host.rstrip(".") or "%" in host:
+        raise UnsafeWebhookURLError("webhook_url is missing a valid host")
 
     # IP-literal vs hostname dispatch. The `try` is narrow — only the
     # `ip_address()` call goes inside — because UnsafeWebhookURLError IS a
     # ValueError; if we wrap the rejection raise in the same try/except,
     # the rejection gets swallowed and execution falls through to the DNS
-    # path. The current shape would still reject (DNS just echoes the
-    # literal back), but the security claim "we check literals first"
-    # would be wrong, error text would be misleading, and the port check
-    # below would be unreachable. See validation re-review finding #1.
+    # path.
     try:
         ipaddress.ip_address(host)
         is_literal = True
@@ -454,44 +509,50 @@ def _resolve_and_validate_webhook_url(url: str) -> tuple[str, str]:
             raise UnsafeWebhookURLError(
                 "webhook_url targets a private or special-use IP"
             )
-        pinned_ip = host
-    else:
-        # FIX HI-05: socket.getaddrinfo has no per-call timeout argument and
-        # inherits the OS resolver's default (often 30s on Linux). A
-        # malicious caller can submit a hostname whose authoritative DNS is
-        # intentionally slow and stall the request thread for the full
-        # default. FIX #15 (cso/REVIEW audit): bound the lookup in a worker
-        # thread joined with a timeout, NOT via socket.setdefaulttimeout —
-        # that is process-wide, and under concurrent webhook dispatch the
-        # save/restore raced and could leave every other socket op in the
-        # process (Supabase/Stripe/Modal) stuck with a 2s default.
-        addrinfo = _resolve_addrinfo_bounded(host, _DNS_LOOKUP_TIMEOUT_SECONDS)
-        if not addrinfo:
-            raise UnsafeWebhookURLError(
-                "webhook_url host could not be resolved: no address records"
-            )
-        # Every record must be public. A multi-A response with a single
-        # private entry is treated as unsafe (a sometimes-public DNS
-        # rebinding attack lands here).
-        pinned_ip = ""
-        for entry in addrinfo:
-            addr = entry[4][0]
-            if _is_private_or_special_ip(addr):
-                raise UnsafeWebhookURLError(
-                    f"webhook_url host resolves to a private IP ({addr})"
-                )
-            if not pinned_ip:
-                pinned_ip = addr
+        return host, [host]
 
-    # Restrict ports. Runs for both literal and hostname paths so we
-    # don't accept, e.g., https://1.1.1.1:9999/ — even though the IP
-    # itself is public.
-    port = parsed.port
-    if port is not None and port != 443:
+    # FIX HI-05: socket.getaddrinfo has no per-call timeout argument and
+    # inherits the OS resolver's default (often 30s on Linux). A
+    # malicious caller can submit a hostname whose authoritative DNS is
+    # intentionally slow and stall the request thread for the full
+    # default. FIX #15 (cso/REVIEW audit): bound the lookup in a worker
+    # thread joined with a timeout, NOT via socket.setdefaulttimeout —
+    # that is process-wide, and under concurrent webhook dispatch the
+    # save/restore raced and could leave every other socket op in the
+    # process (Supabase/Stripe/Modal) stuck with a 2s default.
+    addrinfo = _resolve_addrinfo_bounded(host, _DNS_LOOKUP_TIMEOUT_SECONDS)
+    if not addrinfo:
         raise UnsafeWebhookURLError(
-            "webhook_url must use the default https port (443)"
+            "webhook_url host could not be resolved: no address records"
         )
-    return host, pinned_ip
+    # Every record must be public. A multi-A / dual-stack response with a
+    # single private entry is treated as unsafe (a sometimes-public DNS
+    # rebinding attack lands here). Preserve all unique validated IPs with
+    # IPv4 ordered before IPv6 so dual-stack hosts work cleanly on IPv4-only
+    # container egress while retaining failover across multiple records.
+    v4_ips: list[str] = []
+    v6_ips: list[str] = []
+    seen: set[str] = set()
+    for entry in addrinfo:
+        addr = entry[4][0]
+        if _is_private_or_special_ip(addr):
+            raise UnsafeWebhookURLError(
+                f"webhook_url host resolves to a private IP ({addr})"
+            )
+        if addr in seen:
+            continue
+        seen.add(addr)
+        parsed_ip = ipaddress.ip_address(addr)
+        if isinstance(parsed_ip, ipaddress.IPv4Address):
+            v4_ips.append(addr)
+        else:
+            v6_ips.append(addr)
+    ordered_ips = v4_ips + v6_ips
+    if not ordered_ips:
+        raise UnsafeWebhookURLError(
+            "webhook_url host could not be resolved: no address records"
+        )
+    return host, ordered_ips
 
 
 def validate_webhook_url_safe(url: str) -> None:

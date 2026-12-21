@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 import re
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
+from urllib3.exceptions import LocationParseError
+from urllib3.util.url import parse_url as _urllib3_parse_url
 
 from scout.epitope_db import RCSB_SEARCH_URL
 
@@ -67,21 +69,31 @@ class EntryTooLarge(Exception):
 
 _RCSB_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _RCSB_MAX_REDIRECTS = 3
+_DNS_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*$")
 
 
 def _is_allowed_rcsb_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    # Reject backslashes and whitespace/controls so urllib.parse vs urllib3
+    # authority parsing can never diverge (e.g. https://evil.com\.rcsb.org/).
+    if "\\" in url or any(c <= "\x20" or "\x7f" <= c <= "\x9f" for c in url):
+        return False
     try:
-        parsed = urlparse(url)
-    except ValueError:
+        parsed = _urllib3_parse_url(url)
+        port = parsed.port
+    except (LocationParseError, ValueError):
         return False
     if (parsed.scheme or "").lower() != "https":
         return False
-    if parsed.username or parsed.password:
+    if parsed.auth is not None or "@" in url.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
         return False
-    host = (parsed.hostname or "").lower()
+    host = (parsed.host or "").lower()
+    if not host or not _DNS_HOST_RE.match(host):
+        return False
     if host != "files.rcsb.org" and not host.endswith(".rcsb.org"):
         return False
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         return False
     return True
 

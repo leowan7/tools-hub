@@ -69,10 +69,26 @@
           jVal = e.j != null ? String(e.j) : null;
           rawI = e.i;
         }
-        var idx = typeof rawI === 'number' ? rawI : Number(rawI);
-        if (typeof rawI === 'boolean' || rawI === null || rawI === '' || !Number.isInteger(idx) || idx < 0) {
-          continue;
+        var idx = -1;
+        if (typeof rawI === 'number') {
+          if (Number.isSafeInteger(rawI) && rawI >= 0) {
+            idx = rawI === 0 ? 0 : rawI;
+          }
+        } else if (typeof rawI === 'string' && rawI.length > 0) {
+          var allDigits = true;
+          for (var d = 0; d < rawI.length; d++) {
+            var cc = rawI.charCodeAt(d);
+            if (cc < 48 || cc > 57) {
+              allDigits = false;
+              break;
+            }
+          }
+          if (allDigits) {
+            var parsed = Number(rawI);
+            if (Number.isSafeInteger(parsed) && parsed >= 0) idx = parsed;
+          }
         }
+        if (idx < 0) continue;
         out.push({ j: jVal, i: idx });
       }
       return out;

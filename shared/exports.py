@@ -25,6 +25,7 @@ import base64
 import csv
 import io
 import logging
+import math
 import re
 import zipfile
 from collections.abc import Mapping
@@ -969,22 +970,39 @@ def candidate_table(
     return leading, all_score_keys, rows
 
 
-_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r", "\n", "\ufeff")
 _CSV_NUMERIC_RE = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_CSV_LEADING_WS_CTRL_RE = re.compile(r"^[\s\x00-\x1f\ufeff]+")
 
 
 def _csv_safe_cell(value):  # noqa: ANN001, ANN202
-    """Neutralize spreadsheet formula leaders on non-numeric string cells."""
-    if not isinstance(value, str) or not value:
+    """Neutralize spreadsheet formula leaders while preserving finite numbers."""
+    if value is None or value == "":
         return value
-    if _CSV_NUMERIC_RE.fullmatch(value):
+    if isinstance(value, bool):
         return value
-    stripped = value.lstrip(" \t\r\n")
-    if value[0] in _CSV_FORMULA_LEADERS or (
-        stripped and stripped[0] in ("=", "+", "-", "@")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        text = str(value)
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+        if not text:
+            return text
+    if _CSV_NUMERIC_RE.fullmatch(text):
+        return text
+    stripped = _CSV_LEADING_WS_CTRL_RE.sub("", text)
+    if (
+        text[0] in _CSV_FORMULA_LEADERS
+        or ord(text[0]) < 0x20
+        or (stripped and stripped[0] in ("=", "+", "-", "@"))
     ):
-        return "'" + value
-    return value
+        return "'" + text
+    return text
 
 
 def _csv_safe_row(row: dict) -> dict:
@@ -1021,12 +1039,13 @@ def candidates_to_csv(
         candidates, fetch_bytes=fetch_bytes, default_job_id=default_job_id,
         target_chain=target_chain,
     )
+    fieldnames = leading + metrics + sequence_columns(rows)
     buf = io.StringIO()
     writer = csv.DictWriter(
-        buf, fieldnames=leading + metrics + sequence_columns(rows),
+        buf, fieldnames=fieldnames,
         extrasaction="ignore",
     )
-    writer.writeheader()
+    writer.writerow({k: _csv_safe_cell(k) for k in fieldnames})
     writer.writerows(_csv_safe_row(r) for r in rows)
     return buf.getvalue()
 
@@ -1051,7 +1070,7 @@ def sequences_to_csv(sequences) -> str:
     fields = ["rank", "score", "recovery", *extra, "sequence"]
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
-    writer.writeheader()
+    writer.writerow({k: _csv_safe_cell(k) for k in fields})
     for i, row in enumerate(rows):
         out = {k: row.get(k) for k in ("score", "recovery", *extra)
                if _is_metric_value(row.get(k))}

@@ -118,6 +118,9 @@
     this.surfaceRepr = null;
     this.hotspotRepr = null;
     this.currentChain = null;
+    this._loadSeq = 0;
+    this._resizeBound = false;
+    this._clickBound = false;
   }
 
   HotspotPicker.prototype.init = function () {
@@ -186,6 +189,8 @@
     this.viewerEl.style.display = 'block';
 
     if (!this.stage) {
+      // viewerEl carries no static child markup (empty placeholder lives in
+      // sibling emptyEl), so clearing removes any prior error banner safely.
       this.viewerEl.innerHTML = '';
       this.stage = new NGL.Stage(this.viewerEl, {
         backgroundColor: '#0D1520',
@@ -219,8 +224,16 @@
 
     var ext = (file.name.split('.').pop() || 'pdb').toLowerCase();
     var fmt = ext === 'cif' || ext === 'mmcif' ? 'cif' : 'pdb';
+    var seq = ++this._loadSeq;
+    var stage = this.stage;
 
-    this.stage.loadFile(file, { ext: fmt }).then(function (comp) {
+    stage.loadFile(file, { ext: fmt }).then(function (comp) {
+      if (seq !== self._loadSeq || self.stage !== stage) {
+        if (stage && typeof stage.removeComponent === 'function') {
+          try { stage.removeComponent(comp); } catch (_) {}
+        }
+        return;
+      }
       self.component = comp;
       self.currentChain = self._chain();
 
@@ -254,6 +267,7 @@
 
       self._refreshHotspotRepr();
     }).catch(function (err) {
+      if (seq !== self._loadSeq) return;
       console.error('[hotspot_picker] NGL load failed:', err);
       if (self.stage && typeof self.stage.dispose === 'function') {
         try { self.stage.dispose(); } catch (_) {}

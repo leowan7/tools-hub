@@ -777,11 +777,10 @@ def jobs_history_csv():
 
 
 def _csv_text(value):  # noqa: ANN001, ANN202
-    """``value`` with a leading ``= + - @`` neutralised, so a spreadsheet
-    does not run a group name as a formula."""
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + value
-    return value
+    """Neutralize spreadsheet formula leaders via the canonical CSV helper."""
+    from shared.exports import _csv_safe_cell  # noqa: PLC0415
+
+    return _csv_safe_cell(value)
 
 
 @jobs_bp.route("/jobs/compare", methods=["GET"])

@@ -16,7 +16,10 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
+
+from urllib3.exceptions import LocationParseError
+from urllib3.util.url import parse_url as _urllib3_parse_url
 
 from shared.pdb_inspect import (
     CifConversionError,
@@ -55,22 +58,31 @@ _AF_MAX_METADATA_BYTES = 2 * 1024 * 1024
 _AF_MAX_PDB_BYTES = 20 * 1024 * 1024
 _AF_MAX_REDIRECTS = 3
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DNS_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*$")
 
 
 def _is_valid_alphafold_url(url: str) -> bool:
     if not isinstance(url, str) or not url:
         return False
+    # Parse with urllib3 (matching requests) and reject backslashes/controls so
+    # parser differentials can never redirect off alphafold.ebi.ac.uk.
+    if "\\" in url or any(c <= "\x20" or "\x7f" <= c <= "\x9f" for c in url):
+        return False
     try:
-        parsed = urlparse(url)
-    except ValueError:
+        parsed = _urllib3_parse_url(url)
+        port = parsed.port
+    except (LocationParseError, ValueError):
         return False
     if (parsed.scheme or "").lower() != "https":
         return False
-    if parsed.username or parsed.password:
+    if parsed.auth is not None or "@" in url.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
         return False
-    if (parsed.hostname or "").lower() != _AF_ALLOWED_HOST:
+    host = (parsed.host or "").lower()
+    if not host or not _DNS_HOST_RE.match(host):
         return False
-    if parsed.port not in (None, 443):
+    if host != _AF_ALLOWED_HOST:
+        return False
+    if port not in (None, 443):
         return False
     return True
 
@@ -82,8 +94,8 @@ def _bounded_alphafold_get(
 
     Returns ``(status_code, body_bytes, raw_resp)`` where ``body_bytes`` is
     ``None`` when the response is oversized or failed; ``raw_resp`` is only
-    kept for unit-test doubles that define ``.json()`` without ``.content`` or
-    ``.iter_content()``.
+    kept (still open for caller cleanup) for unit-test doubles that define
+    ``.json()`` without ``.content`` or ``.iter_content()``.
     """
     import requests  # noqa: PLC0415
 
@@ -100,20 +112,16 @@ def _bounded_alphafold_get(
             stream=True,
         )
         close_fn = getattr(resp, "close", None)
-        status = getattr(resp, "status_code", None)
-        if status in _REDIRECT_STATUSES:
-            headers = getattr(resp, "headers", None) or {}
-            loc = headers.get("Location") or headers.get("location")
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-            if not isinstance(loc, str) or not loc.strip():
-                return None, None, None
-            current = urljoin(current, loc.strip())
-            continue
+        keep_open = False
         try:
+            status = getattr(resp, "status_code", None)
+            if status in _REDIRECT_STATUSES:
+                headers = getattr(resp, "headers", None) or {}
+                loc = headers.get("Location") or headers.get("location")
+                if not isinstance(loc, str) or not loc.strip():
+                    return None, None, None
+                current = urljoin(current, loc.strip())
+                continue
             if status != 200:
                 return status, None, None
             iter_fn = getattr(resp, "iter_content", None)
@@ -137,9 +145,10 @@ def _bounded_alphafold_get(
                 if len(raw_content) > max_bytes:
                     return 200, None, None
                 return 200, bytes(raw_content), None
+            keep_open = True
             return 200, None, resp
         finally:
-            if callable(close_fn):
+            if not keep_open and callable(close_fn):
                 try:
                     close_fn()
                 except Exception:
@@ -187,6 +196,14 @@ def _fetch_alphafold_bytes(accession: str) -> Optional[bytes]:
         logger.warning("alphafold metadata %s shape unexpected: %s",
                        accession, exc)
         return None
+    finally:
+        if api_fallback is not None:
+            close_fn = getattr(api_fallback, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
     if not _is_valid_alphafold_url(pdb_url):
         logger.warning("alphafold metadata %s returned disallowed pdbUrl: %r",
                        accession, pdb_url)

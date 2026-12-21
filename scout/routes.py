@@ -37,6 +37,7 @@ from flask import (
 )
 
 from shared.auth import login_required
+from shared.exports import _csv_safe_cell
 from shared.metrics import observe_scout_refusal
 
 from scout.errors import ScoutInputError
@@ -947,23 +948,7 @@ def index():
 # Upload + fetch + example
 # ---------------------------------------------------------------------------
 
-_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
-_CSV_NUMERIC_RE = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _FILENAME_SAFE_CHAIN_RE = re.compile(r"[^A-Za-z0-9_-]")
-
-
-def _csv_safe_cell(value: str) -> str:
-    """Neutralize spreadsheet formula leaders while preserving signed numbers."""
-    if not value:
-        return value
-    if _CSV_NUMERIC_RE.fullmatch(value):
-        return value
-    stripped = value.lstrip(" \t\r\n")
-    if value[0] in _CSV_FORMULA_LEADERS or (
-        stripped and stripped[0] in ("=", "+", "-", "@")
-    ):
-        return "'" + value
-    return value
 
 
 def _sanitize_csv_bytes(raw: bytes) -> bytes:
@@ -971,24 +956,39 @@ def _sanitize_csv_bytes(raw: bytes) -> bytes:
 
     On-disk Scout CSVs stay untouched so chain_id lookups and tests see exact
     parser values; neutralization happens strictly on the HTTP download wire.
+    Strips NUL bytes and opens StringIO with ``newline=""`` so lone CRs and
+    embedded newlines parse cleanly; never fails open to raw unsanitized bytes.
     """
+    text = raw.decode("utf-8", errors="replace").replace("\x00", "")
     try:
-        text = raw.decode("utf-8", errors="replace")
-        reader = csv_module.reader(io.StringIO(text))
-        out = io.StringIO()
+        reader = csv_module.reader(io.StringIO(text, newline=""))
+        out = io.StringIO(newline="")
         writer = csv_module.writer(out)
         for row in reader:
             writer.writerow([_csv_safe_cell(cell) for cell in row])
         return out.getvalue().encode("utf-8")
     except csv_module.Error:
-        return raw
+        fallback = io.StringIO(newline="")
+        writer = csv_module.writer(fallback)
+        for line in text.splitlines():
+            cells = []
+            for raw_cell in line.split(","):
+                cell = raw_cell
+                if len(cell) >= 2 and cell[0] == '"' and cell[-1] == '"':
+                    cell = cell[1:-1].replace('""', '"')
+                elif cell.startswith('"'):
+                    cell = cell[1:]
+                cells.append(_csv_safe_cell(cell))
+            writer.writerow(cells)
+        return fallback.getvalue().encode("utf-8")
 
 
 def _save_bounded_upload(uploaded_file, save_path: Path, job_dir: Path) -> "tuple[dict, int] | None":
     """Stream-write ``uploaded_file`` into ``save_path``, aborting once past cap.
 
     Closes the destination handle before removing ``job_dir`` so cleanup works
-    reliably on Windows as well as POSIX.
+    reliably on Windows as well as POSIX, and cleans up ``job_dir`` if the
+    client stream raises mid-upload.
     """
     cap = MAX_UPLOAD_BYTES if _signed_in_owner_key() else ANON_MAX_UPLOAD_BYTES
     stream = getattr(uploaded_file, "stream", None)
@@ -997,16 +997,20 @@ def _save_bounded_upload(uploaded_file, save_path: Path, job_dir: Path) -> "tupl
         return _reject_oversized(save_path, job_dir)
     total = 0
     over_cap = False
-    with save_path.open("wb") as fh:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > cap:
-                over_cap = True
-                break
-            fh.write(chunk)
+    try:
+        with save_path.open("wb") as fh:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    over_cap = True
+                    break
+                fh.write(chunk)
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
     if over_cap:
         shutil.rmtree(job_dir, ignore_errors=True)
         return {
@@ -1106,23 +1110,47 @@ def fetch_pdb():
     # runs for anonymous callers, and some real PDB entries (whole ribosomes)
     # are hundreds of megabytes — reading one straight into memory would let a
     # 4-character request pull far more than the upload cap allows.
+    from urllib.parse import urljoin  # noqa: PLC0415
+    from shared.rcsb import (  # noqa: PLC0415
+        _RCSB_MAX_REDIRECTS,
+        _RCSB_REDIRECT_STATUSES,
+        _is_allowed_rcsb_url,
+    )
+
     size_cap = MAX_UPLOAD_BYTES if _signed_in_owner_key() else ANON_MAX_UPLOAD_BYTES
     content = None
     suffix = ".pdb"
     for url, ext in download_urls:
         try:
-            with http_requests.get(url, timeout=30, stream=True) as resp:
-                if resp.status_code != 200:
-                    continue
-                chunks: list[bytes] = []
-                total = 0
-                over_cap = False
-                for chunk in resp.iter_content(65536):
-                    total += len(chunk)
-                    if total > size_cap:
-                        over_cap = True
+            current = url
+            chunks: list[bytes] = []
+            total = 0
+            over_cap = False
+            fetched = False
+            for _ in range(_RCSB_MAX_REDIRECTS + 1):
+                if not _is_allowed_rcsb_url(current):
+                    logger.warning("Scout RCSB fetch refused redirect to %r", current)
+                    break
+                with http_requests.get(
+                    current, timeout=30, stream=True, allow_redirects=False
+                ) as resp:
+                    if resp.status_code in _RCSB_REDIRECT_STATUSES:
+                        headers = getattr(resp, "headers", None) or {}
+                        loc = headers.get("Location") or headers.get("location")
+                        if not isinstance(loc, str) or not loc.strip():
+                            break
+                        current = urljoin(current, loc.strip())
+                        continue
+                    if resp.status_code != 200:
                         break
-                    chunks.append(chunk)
+                    for chunk in resp.iter_content(65536):
+                        total += len(chunk)
+                        if total > size_cap:
+                            over_cap = True
+                            break
+                        chunks.append(chunk)
+                    fetched = True
+                    break
             if over_cap:
                 return jsonify({
                     "error": (
@@ -1131,7 +1159,7 @@ def fetch_pdb():
                         "it down to the chains you care about, and upload that."
                     )
                 }), 413
-            if total > 100:
+            if fetched and total > 100:
                 content = b"".join(chunks)
                 suffix = ext
                 break
@@ -2179,8 +2207,9 @@ def feasibility_download(job_id):
     # a bad one: that falls through to the results.csv heuristic below.
     #
     # The comparison further down would refuse an unsafe id anyway by
-    # mismatching, but the contract is what keeps it out of a log line or a CSV
-    # cell, and CSV formula injection is a tracked, still-open gap here.
+    # mismatching, while this contract keeps unsafe chain IDs out of log lines
+    # and filenames (CSV formula leaders are also neutralized on the wire by
+    # _sanitize_csv_bytes below).
     asked_for = (request.args.get("chain") or "").strip() or None
     if asked_for is not None and not _valid_chain(asked_for):
         return jsonify({"error": "job_id and a valid chain id are required."}), 400
