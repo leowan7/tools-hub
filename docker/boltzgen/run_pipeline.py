@@ -723,7 +723,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 def download_input(url: str, dest_path: str) -> None:
@@ -810,9 +810,6 @@ def _record_webhook_outcome(delivered: bool, detail: str) -> None:
             json.dump({"delivered": delivered, "detail": detail}, fh)
     except OSError as exc:
         logger.error("Failed to write webhook outcome file: %s", exc)
-
-
-_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
 
 
 def _redact_url(url: str) -> str:

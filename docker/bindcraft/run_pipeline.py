@@ -345,7 +345,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 def download_input(url: str, dest_path: str) -> None:

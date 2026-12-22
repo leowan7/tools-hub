@@ -375,7 +375,9 @@ def send_heartbeat(
     if not webhook_url:
         return
     parsed = urlparse(webhook_url)
-    heartbeat_url = urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    heartbeat_url = urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -392,7 +394,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 def download_input(url: str, dest_path: str) -> None:

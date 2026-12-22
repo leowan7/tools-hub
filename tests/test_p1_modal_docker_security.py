@@ -704,18 +704,51 @@ class TestGpuPipelineSecurity:
         assert bg_data["runtime_seconds"] == 23
         assert "SECRET999" not in bg_data["error"]["detail"]
 
-        # Heartbeat URL strips query/fragment and no-ops on empty webhook_url
+    @pytest.mark.parametrize(
+        "pipeline_path",
+        [
+            "docker/bindcraft/run_pipeline.py",
+            "docker/boltzgen/run_pipeline.py",
+            "docker/boltzgen_turbo/run_pipeline.py",
+            "docker/pxdesign/run_pipeline.py",
+            "docker/rfantibody/run_pipeline.py",
+            "docker/rfdiffusion/run_pipeline.py",
+        ],
+    )
+    def test_all_composite_send_heartbeat_strip_query_and_redact_errors(
+        self, pipeline_path, monkeypatch, caplog
+    ):
+        mod_name = "_test_hb_" + pipeline_path.split("/")[1]
+        mod = _load_module_from_path(mod_name, pipeline_path)
+
         posted_urls: list[str] = []
 
         def _fake_post(url, **_kw):
             posted_urls.append(url)
             return SimpleNamespace(status_code=200)
 
-        monkeypatch.setattr(bg_rp.requests, "post", _fake_post)
-        bg_rp.send_heartbeat("", "j1", "running")
+        monkeypatch.setattr(mod.requests, "post", _fake_post)
+        mod.send_heartbeat("", "j1", "running")
         assert posted_urls == []
-        bg_rp.send_heartbeat("https://hub.example/webhooks/modal/tok?secret=1#frag", "j1", "running")
+        mod.send_heartbeat(
+            "https://hub.example/webhooks/modal/job-1/tok;p=1?secret=LEAK123#frag",
+            "j1",
+            "running",
+        )
         assert posted_urls == ["https://hub.example/webhooks/heartbeat"]
+
+        def _fail_post(url, **_kw):
+            raise RuntimeError(
+                "POST failed https://hub.example/webhooks/modal/job-1/SECRET_TOK?sig=SECRET_SIG Bearer SUPER_SECRET"
+            )
+
+        monkeypatch.setattr(mod.requests, "post", _fail_post)
+        with caplog.at_level("WARNING"):
+            mod.send_heartbeat("https://hub.example/webhooks/modal/job-1/tok", "j1", "running")
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SECRET_TOK" not in joined
+        assert "SECRET_SIG" not in joined
+        assert "SUPER_SECRET" not in joined
 
     def test_bindcraft_post_webhook_guards_empty_url_and_writes_outcome(self, tmp_path, monkeypatch):
         bc_rp = _load_module_from_path("_test_bc_rp", "docker/bindcraft/run_pipeline.py")
