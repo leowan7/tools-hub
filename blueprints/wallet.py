@@ -993,11 +993,13 @@ def wallet_checkout():
     ).strip().lower()
     save_payment_method = save_pm_raw in {"on", "true", "1", "yes"}
 
+    existing_customer_id = (wallet.get("stripe_customer_id") or "").strip() or None
     result, err = create_topup_session(
         ctx.user_id,
         ctx.email,
         amount,
         save_payment_method=save_payment_method,
+        stripe_customer_id=existing_customer_id,
     )
     if err or not result:
         return redirect(

@@ -227,6 +227,94 @@ def _product_id() -> Optional[str]:
     return None
 
 
+def _configure_stripe_http(stripe_mod) -> None:
+    """Bound the Stripe HTTP client (15s socket timeout, 1 network retry).
+
+    Prevents a slow/stale Stripe connection from pinning a gunicorn worker on
+    request or webhook paths (same wedge class as the 2026-06-10 Supabase
+    incident). The SDK default is an ~80s socket timeout + 2 network retries
+    (3 attempts); ``timeout=15`` (15s connect/read per socket phase) with
+    ``max_network_retries=1`` (at most 2 attempts per API call) substantially
+    reduces single-call hang exposure relative to gunicorn's 120s default
+    timeout (though multi-call webhook paths or long ``Retry-After`` delays
+    can still approach the 60s gunicorn floor).
+
+    Best-effort and SDK-version-guarded: resolves ``RequestsClient`` from
+    top-level ``stripe.RequestsClient`` first (the lazy-loaded public API in
+    ``stripe>=12..15+``), then legacy ``stripe.http_client`` / private
+    ``stripe._http_client`` attributes, and finally ``importlib`` for the real
+    ``stripe`` module. Logs a warning if no ``RequestsClient`` can be found.
+    Reuses an existing ``RequestsClient`` already configured at ``timeout=15``
+    to preserve thread-local connection pools.
+    """
+    try:
+        stripe_mod.max_network_retries = 1
+        requests_client = getattr(stripe_mod, "RequestsClient", None)
+        if requests_client is None:
+            http_client_mod = getattr(stripe_mod, "http_client", None) or getattr(
+                stripe_mod, "_http_client", None
+            )
+            requests_client = getattr(http_client_mod, "RequestsClient", None)
+        if (
+            requests_client is None
+            and getattr(stripe_mod, "__name__", None) == "stripe"
+        ):
+            import importlib  # noqa: PLC0415
+
+            try:
+                http_client_mod = importlib.import_module("stripe._http_client")
+                requests_client = getattr(
+                    http_client_mod, "RequestsClient", None
+                )
+            except Exception:
+                requests_client = None
+        if requests_client is None:
+            logger.warning(
+                "Could not locate stripe RequestsClient; using SDK default HTTP timeouts."
+            )
+            return
+        existing = getattr(stripe_mod, "default_http_client", None)
+        if not (
+            isinstance(existing, requests_client)
+            and getattr(existing, "_timeout", None) == 15
+        ):
+            stripe_mod.default_http_client = requests_client(timeout=15)
+    except Exception:  # pragma: no cover - SDK shape guard
+        logger.warning(
+            "Could not bound the Stripe HTTP client; using SDK defaults.",
+            exc_info=True,
+        )
+
+
+def _is_missing_customer_error(exc: Exception, stripe_mod) -> bool:
+    """True when ``exc`` indicates Stripe rejected a stale ``customer`` id.
+
+    SDK-agnostic so offline test doubles that omit ``InvalidRequestError`` or
+    ``stripe.error`` never raise ``AttributeError``.
+    """
+    is_invalid_request = type(exc).__name__ == "InvalidRequestError"
+    if not is_invalid_request:
+        err_mod = getattr(stripe_mod, "error", None)
+        candidates = tuple(
+            cls
+            for cls in (
+                getattr(stripe_mod, "InvalidRequestError", None),
+                getattr(err_mod, "InvalidRequestError", None),
+            )
+            if isinstance(cls, type)
+        )
+        if candidates:
+            is_invalid_request = isinstance(exc, candidates)
+    if not is_invalid_request:
+        return False
+    if "no such customer" in str(exc).lower():
+        return True
+    inner = getattr(exc, "error", None)
+    code = getattr(exc, "code", None) or getattr(inner, "code", None)
+    param = getattr(exc, "param", None) or getattr(inner, "param", None)
+    return code == "resource_missing" and param == "customer"
+
+
 def _stripe_client():
     """Return the configured ``stripe`` module, or ``None`` if missing.
 
@@ -245,28 +333,7 @@ def _stripe_client():
         logger.error("stripe package is not installed.")
         return None
     stripe.api_key = api_key
-    # Bound the Stripe HTTP client so a slow/stale Stripe connection cannot pin
-    # a gunicorn worker on the wallet/topup/billing-portal request path (same
-    # wedge class as the 2026-06-10 Supabase incident). The SDK default is an
-    # ~80s socket timeout + 2 network retries; 15s is generous for a Checkout
-    # Session create/retrieve and sits well under the gunicorn timeout floor so
-    # a worker is never force-killed mid-call. Best-effort + version-guarded:
-    # the http-client module is `stripe.http_client` on older SDKs and
-    # `stripe._http_client` on newer ones; if the shape differs, fall back to
-    # SDK defaults rather than crash.
-    try:
-        stripe.max_network_retries = 1
-        http_client_mod = getattr(stripe, "http_client", None) or getattr(
-            stripe, "_http_client", None
-        )
-        requests_client = getattr(http_client_mod, "RequestsClient", None)
-        if requests_client is not None:
-            stripe.default_http_client = requests_client(timeout=15)
-    except Exception:  # pragma: no cover - SDK shape guard
-        logger.warning(
-            "Could not bound the Stripe HTTP client; using SDK defaults.",
-            exc_info=True,
-        )
+    _configure_stripe_http(stripe)
     return stripe
 
 
@@ -331,6 +398,7 @@ def create_topup_session(
     amount_usd,
     *,
     save_payment_method: bool = False,
+    stripe_customer_id: Optional[str] = None,
     product_id: Optional[str] = None,
     base_url: Optional[str] = None,
     min_topup_usd: Optional[Decimal] = None,
@@ -345,7 +413,8 @@ def create_topup_session(
         Session metadata so the webhook handler can credit the right
         wallet.
     user_email
-        Used to prefill the Checkout Session.
+        Used to prefill the Checkout Session when no existing Stripe
+        Customer is attached.
     amount_usd
         The dollar amount the user wants to add. Accepted as a
         ``Decimal``, ``int``, ``float``, or numeric string. Bounded by
@@ -355,6 +424,12 @@ def create_topup_session(
         reload PaymentIntents can charge it later. The webhook stores
         ``stripe_payment_method_id`` on the wallet row when the Session
         completes.
+    stripe_customer_id
+        Optional existing Stripe Customer id (``cus_...``) from the user's
+        wallet row. When supplied, Checkout attaches to that Customer
+        (with ``customer_update.address="auto"`` for ``automatic_tax``)
+        instead of creating a duplicate Customer record. If Stripe reports
+        the Customer id is missing, retries once with ``customer_email``.
     product_id, base_url, min_topup_usd, max_topup_usd
         Optional overrides. Mainly used by tests; production paths read
         these from the environment.
@@ -399,12 +474,17 @@ def create_topup_session(
         )
     )
 
+    customer_id = (
+        stripe_customer_id.strip()
+        if isinstance(stripe_customer_id, str) and stripe_customer_id.strip()
+        else None
+    )
+
     session_args = {
         # One time payment. Auto reload uses PaymentIntent.create off
         # session and never touches this code path.
         "mode": "payment",
         "payment_method_types": ["card"],
-        "customer_email": user_email,
         "line_items": [
             {
                 "price_data": {
@@ -434,14 +514,26 @@ def create_topup_session(
             "metadata": {"user_id": user_id, "kind": "topup"},
         },
     }
+    if customer_id:
+        # Attach to the existing Stripe Customer rather than minting a
+        # duplicate. ``customer_update.address="auto"`` is required when
+        # combining an existing ``customer`` with ``automatic_tax`` in case
+        # the Customer does not yet have a saved tax-applicable address;
+        # Stripe forbids passing ``customer_email`` or ``customer_creation``
+        # alongside ``customer``.
+        session_args["customer"] = customer_id
+        session_args["customer_update"] = {"address": "auto"}
+    else:
+        session_args["customer_email"] = user_email
+
     if save_payment_method:
         # Tag the underlying PaymentIntent so the webhook knows to
-        # persist stripe_payment_method_id on the wallet row. The
-        # ``customer_creation`` flag tells Stripe to attach the PM to
-        # a Customer object even though this is a one-off mode=payment
-        # Session; without it, off-session PaymentIntents have nothing
-        # to charge against and auto-reload fails.
-        session_args["customer_creation"] = "always"
+        # persist stripe_payment_method_id on the wallet row. When no
+        # existing Customer is attached, ``customer_creation="always"``
+        # tells Stripe to attach the PM to a new Customer object so
+        # off-session auto-reload PaymentIntents have a Customer to charge.
+        if not customer_id:
+            session_args["customer_creation"] = "always"
         session_args["payment_intent_data"]["setup_future_usage"] = "off_session"
         session_args["payment_intent_data"]["metadata"]["save_pm"] = "true"
         session_args["metadata"]["save_pm"] = "true"
@@ -449,14 +541,39 @@ def create_topup_session(
     try:
         stripe_session = stripe.checkout.Session.create(**session_args)
     except Exception as exc:  # stripe.error.* + network
-        logger.error(
-            "Stripe Checkout Session.create failed for user=%s amount=%s: %s",
-            user_id,
-            amount,
-            exc,
-            exc_info=True,
-        )
-        return None, "Could not create the Checkout Session. Try again."
+        if "customer" in session_args and _is_missing_customer_error(exc, stripe):
+            logger.warning(
+                "Stripe rejected stale customer=%s for user=%s; retrying "
+                "Checkout Session without customer id.",
+                customer_id,
+                user_id,
+            )
+            session_args.pop("customer", None)
+            session_args.pop("customer_update", None)
+            session_args["customer_email"] = user_email
+            if save_payment_method:
+                session_args["customer_creation"] = "always"
+            try:
+                stripe_session = stripe.checkout.Session.create(**session_args)
+            except Exception as retry_exc:  # stripe.error.* + network
+                logger.error(
+                    "Stripe Checkout Session.create retry failed for user=%s "
+                    "amount=%s: %s",
+                    user_id,
+                    amount,
+                    retry_exc,
+                    exc_info=True,
+                )
+                return None, "Could not create the Checkout Session. Try again."
+        else:
+            logger.error(
+                "Stripe Checkout Session.create failed for user=%s amount=%s: %s",
+                user_id,
+                amount,
+                exc,
+                exc_info=True,
+            )
+            return None, "Could not create the Checkout Session. Try again."
 
     session_id = _attr(stripe_session, "id")
     session_url = _attr(stripe_session, "url")
