@@ -253,8 +253,9 @@ def sweep_stuck_jobs(
             .data
             or []
         )
-    except Exception:
+    except Exception as exc:
         logger.warning("sweep: stuck-pending query failed", exc_info=True)
+        summary["errors"].append(f"pending_query:{exc}")
         stuck_pending = []
 
     for row in stuck_pending:
@@ -287,8 +288,9 @@ def sweep_stuck_jobs(
             .data
             or []
         )
-    except Exception:
+    except Exception as exc:
         logger.warning("sweep: stuck-running query failed", exc_info=True)
+        summary["errors"].append(f"running_query:{exc}")
         stuck_running = []
 
     for row in stuck_running:

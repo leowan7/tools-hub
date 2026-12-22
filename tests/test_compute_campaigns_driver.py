@@ -45,6 +45,8 @@ class _Query:
         self._head = False
         self._lt = []
         self._is = []
+        self._orders = []
+        self._range = None
 
     def select(self, *_a, **_k):
         self._count = _k.get("count")
@@ -78,7 +80,12 @@ class _Query:
     def gte(self, *_a, **_k):
         return self
 
-    def order(self, *_a, **_k):
+    def order(self, col, desc=False, **_k):
+        self._orders.append((col, bool(desc)))
+        return self
+
+    def range(self, start, end):
+        self._range = (start, end)
         return self
 
     def limit(self, *_a, **_k):
@@ -117,6 +124,21 @@ class _Query:
                 r.update(self._update)
             return _Result(matched)
         matched = [r for r in rows if self._match(r)]
+        for col, desc in reversed(self._orders):
+            non_null = [r for r in matched if r.get(col) is not None]
+            nulls = [r for r in matched if r.get(col) is None]
+            try:
+                non_null = sorted(
+                    non_null, key=lambda r, c=col: r.get(c), reverse=desc
+                )
+            except TypeError:
+                non_null = sorted(
+                    non_null, key=lambda r, c=col: str(r.get(c)), reverse=desc
+                )
+            matched = (nulls + non_null) if desc else (non_null + nulls)
+        if self._range is not None:
+            start, end = self._range
+            matched = matched[start:end + 1]
         if self._count is not None:
             # count="exact" returns the row count; head=True omits the rows.
             return _Result([] if self._head else matched, count=len(matched))

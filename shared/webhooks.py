@@ -961,6 +961,108 @@ def sweep_due_deliveries(*, limit: int = 50) -> int:
     return dispatched
 
 
+_webhook_scheduler = None
+_webhook_scheduler_lock = threading.Lock()
+
+
+def webhook_sweep_enabled() -> bool:
+    """True when both the Platform API and webhook retry sweep are enabled.
+
+    ``WEBHOOK_SWEEP_ENABLED`` defaults to ``"1"`` whenever
+    ``ENABLE_PLATFORM_API="1"`` (with ``WEBHOOK_SWEEP_ENABLED="0"`` acting as
+    the kill switch), matching the historical ``app.py`` contract.
+    """
+    return (
+        os.environ.get("ENABLE_PLATFORM_API", "").strip() == "1"
+        and os.environ.get("WEBHOOK_SWEEP_ENABLED", "1").strip() == "1"
+    )
+
+
+def _resolve_sweep_interval_seconds() -> int:
+    raw = os.environ.get("WEBHOOK_SWEEP_INTERVAL_SECONDS", "").strip()
+    try:
+        interval = int(raw) if raw else 60
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid WEBHOOK_SWEEP_INTERVAL_SECONDS=%r; falling back to 60s.",
+            raw,
+        )
+        interval = 60
+    return max(10, interval)  # floor; below 10s risks hammering the DB
+
+
+def start_webhook_sweep_scheduler() -> bool:
+    """Start the in-process webhook retry APScheduler if enabled (idempotent).
+
+    Called after ``os.fork()`` by the single elected gunicorn leader worker
+    (``gunicorn.conf.py::post_fork``) rather than inside ``app.py::create_app``
+    so preloaded masters, short-lived ``flask`` CLI commands, and unit tests
+    never spawn background scheduler threads. Returns ``True`` iff a scheduler
+    is running in this process.
+    """
+    global _webhook_scheduler
+    if not webhook_sweep_enabled():
+        return False
+    with _webhook_scheduler_lock:
+        if _webhook_scheduler is not None and getattr(
+            _webhook_scheduler, "running", False
+        ):
+            return True
+        try:
+            from apscheduler.schedulers.background import (  # noqa: PLC0415
+                BackgroundScheduler,
+            )
+
+            sweep_interval = _resolve_sweep_interval_seconds()
+            scheduler = BackgroundScheduler(
+                timezone="UTC",
+                daemon=True,
+                job_defaults={
+                    "coalesce": True,  # drop missed ticks, don't pile up
+                    "max_instances": 1,  # one sweep at a time per replica
+                },
+            )
+            scheduler.add_job(
+                sweep_due_deliveries,
+                trigger="interval",
+                seconds=sweep_interval,
+                id="webhook-sweep",
+                next_run_time=datetime.now(timezone.utc)
+                + timedelta(seconds=sweep_interval),
+            )
+            scheduler.start()
+            _webhook_scheduler = scheduler
+            logger.info(
+                "Webhook sweep started (interval=%ds)",
+                sweep_interval,
+            )
+            return True
+        except Exception:
+            logger.error(
+                "Webhook sweep failed to start; "
+                "deliveries that backpressure or fail their first attempt "
+                "will not be retried until a manual sweep runs.",
+                exc_info=True,
+            )
+            return False
+
+
+def stop_webhook_sweep_scheduler() -> None:
+    """Stop the in-process webhook retry scheduler without blocking exit."""
+    global _webhook_scheduler
+    with _webhook_scheduler_lock:
+        scheduler = _webhook_scheduler
+        _webhook_scheduler = None
+    if scheduler is None:
+        return
+    try:
+        scheduler.shutdown(wait=False)
+    except Exception:
+        logger.warning(
+            "Webhook sweep scheduler shutdown failed.", exc_info=True
+        )
+
+
 def dispatch_webhook(
     *,
     campaign_id: str,

@@ -412,7 +412,10 @@ def purge_old_storage(
         if expired and not dry_run:
             try:
                 deleted = delete_objects(
-                    bucket, [e["path"] for e in expired], client=client
+                    bucket,
+                    [e["path"] for e in expired],
+                    client=client,
+                    errors=summary["errors"],
                 )
                 stats["deleted"] = deleted
                 summary["total_deleted"] += deleted
@@ -437,19 +440,34 @@ def _campaign_ids_for_user(user_id: str, client) -> list[str]:
     campaign folders become unreachable for enumeration. See the wiring note in
     ``purge_user_objects``.
 
-    Raises on a DB failure — the caller records it as an error so an
+    Paginated strictly below PostgREST's ``max_rows`` clamp so users with
+    large campaign histories are never silently truncated. Raises on a DB
+    failure or page-budget overrun — the caller records it as an error so an
     INCOMPLETE erasure (lab-campaigns skipped) is visible in the summary
     rather than being silently reported as a clean run.
     """
-    rows = (
-        client.table("lab_campaigns")
-        .select("id")
-        .eq("user_id", user_id)
-        .execute()
-        .data
-        or []
+    ids: list[str] = []
+    start = 0
+    for _ in range(_MAX_CAMPAIGN_PAGES):
+        rows = (
+            client.table("lab_campaigns")
+            .select("id")
+            .eq("user_id", user_id)
+            .order("id")
+            .range(start, start + _CAMPAIGN_PAGE_SIZE - 1)
+            .execute()
+            .data
+            or []
+        )
+        ids.extend(r["id"] for r in rows if r.get("id"))
+        if len(rows) < _CAMPAIGN_PAGE_SIZE:
+            # Deduplicate in order in case concurrent inserts shift an offset
+            # boundary row onto the next page.
+            return list(dict.fromkeys(ids))
+        start += _CAMPAIGN_PAGE_SIZE
+    raise RuntimeError(
+        f"lab_campaigns lookup for {user_id} exceeded {_MAX_CAMPAIGN_PAGES} pages"
     )
-    return [r["id"] for r in rows if r.get("id")]
 
 
 def purge_user_objects(
@@ -549,7 +567,9 @@ def purge_user_objects(
         summary["buckets"][bucket]["found"] = len(paths)
         if paths and not dry_run:
             try:
-                deleted = delete_objects(bucket, paths, client=resolved)
+                deleted = delete_objects(
+                    bucket, paths, client=resolved, errors=summary["errors"]
+                )
                 summary["buckets"][bucket]["deleted"] = deleted
             except Exception as exc:  # noqa: BLE001
                 logger.warning("purge-user: delete failed for %s", bucket, exc_info=True)

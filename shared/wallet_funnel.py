@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 # Tier ordering so we only ever step up.
 _TIER_ORDER = ("active_project", "sales_qualified", "high_value")
 _TIER_INDEX = {name: idx for idx, name in enumerate(_TIER_ORDER)}
+# Sentinel distinguishing a failed funnel_alerts lookup from "no prior alert".
+_LOOKUP_FAILED = object()
 
 
 @dataclass(frozen=True)
@@ -82,7 +84,7 @@ def _maybe_trigger_funnel_alerts(
         return None
 
     last_tier = _last_funnel_tier(user_id)
-    if not _is_step_up(last_tier, candidate.tier):
+    if last_tier is _LOOKUP_FAILED or not _is_step_up(last_tier, candidate.tier):
         return None
 
     handler = _resolve_handler(candidate.email_handler)
@@ -91,6 +93,12 @@ def _maybe_trigger_funnel_alerts(
             "funnel handler missing: tier=%s handler=%s",
             candidate.tier, candidate.email_handler,
         )
+        return None
+    # Record before emitting so a DB write failure suppresses the alert instead
+    # of spamming the user/sales on every subsequent settlement. (Note:
+    # funnel_alerts has no UNIQUE(user_id, tier) constraint, so this guards
+    # against DB write failures rather than concurrent cross-worker races.)
+    if not _record_funnel_alert(user_id, candidate.tier, spent_30d):
         return None
     try:
         handler(user_id=user_id, spent_30d_usd=spent_30d)
@@ -110,7 +118,6 @@ def _maybe_trigger_funnel_alerts(
             candidate.tier, user_id, exc_info=True,
         )
         return None
-    _record_funnel_alert(user_id, candidate.tier, spent_30d)
     return candidate.tier
 
 
@@ -131,8 +138,10 @@ def _highest_eligible_tier(spent_30d: Decimal) -> Optional[FunnelTrigger]:
     return eligible
 
 
-def _is_step_up(last_tier: Optional[str], next_tier: str) -> bool:
+def _is_step_up(last_tier: object, next_tier: str) -> bool:
     """True if ``next_tier`` is strictly higher than ``last_tier``."""
+    if last_tier is _LOOKUP_FAILED:
+        return False
     if last_tier is None:
         return True
     if last_tier not in _TIER_INDEX or next_tier not in _TIER_INDEX:
@@ -155,11 +164,17 @@ def _wallet_30d_spend_usd(user_id: str) -> Decimal:
     return _net_spend_usd(user_id, cutoff)
 
 
-def _last_funnel_tier(user_id: str) -> Optional[str]:
-    """Look up the most recent ``funnel_alerts`` tier for the user."""
+def _last_funnel_tier(user_id: str) -> object:
+    """Look up the most recent ``funnel_alerts`` tier for the user.
+
+    Returns ``None`` when no alert has been recorded yet, or
+    ``_LOOKUP_FAILED`` when the service client is unavailable or the query
+    raises so callers fail closed instead of re-emitting alerts during a DB
+    outage.
+    """
     client = get_service_client()
     if client is None:
-        return None
+        return _LOOKUP_FAILED
     try:
         response = (
             client.table("funnel_alerts")
@@ -178,13 +193,13 @@ def _last_funnel_tier(user_id: str) -> Optional[str]:
             "last_funnel_tier lookup failed for %s",
             user_id, exc_info=True,
         )
-        return None
+        return _LOOKUP_FAILED
 
 
 def _record_funnel_alert(
     user_id: str, tier: str, spent_30d_usd: Decimal
 ) -> bool:
-    """Append a row to ``funnel_alerts`` after a successful emission."""
+    """Append a row to ``funnel_alerts`` before emitting the alert."""
     client = get_service_client()
     if client is None:
         return False
