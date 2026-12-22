@@ -2660,9 +2660,10 @@ def reconcile_campaign_children(campaign_id: str, *, max_poll: int = 64) -> int:
     the work succeeded (see ``_interpret_pipeline_return`` and
     ``shared.job_recovery``), with no ``error_bucket``. Those ``failed`` polls,
     and every ``error`` / ``running`` poll, are left untouched for the terminal
-    webhook and the careful stuck-job recovery sweeper. The only states this
-    writes are ``succeeded`` and ``failed`` (plus a cosmetic pending→running
-    when the FunctionCall is live but the first heartbeat was lost).
+    webhook and the careful stuck-job recovery sweeper. The states this writes
+    are ``succeeded``, ``failed``, and ``timeout`` (plus a cosmetic
+    pending→running when the FunctionCall is live but the first heartbeat was
+    lost).
 
     Best-effort: every fault is swallowed so a poll error can never break the
     caller (a status read or the cron tick). Returns the number of children
@@ -2674,7 +2675,7 @@ def reconcile_campaign_children(campaign_id: str, *, max_poll: int = 64) -> int:
     try:
         resp = (
             client.table("tool_jobs")
-            .select("id,status,modal_function_call_id")
+            .select("id,status,modal_function_call_id,gpu_seconds_used")
             .eq("campaign_id", campaign_id)
             .in_("status", ["pending", "running"])
             .execute()
@@ -2689,7 +2690,11 @@ def reconcile_campaign_children(campaign_id: str, *, max_poll: int = 64) -> int:
     if not rows:
         return 0
 
-    from shared.jobs import complete_job, mark_running  # noqa: PLC0415
+    from shared.jobs import (  # noqa: PLC0415
+        complete_job,
+        mark_running,
+        timeout_stuck_job,
+    )
     from gpu.modal_client import ModalClient  # noqa: PLC0415
 
     mc = ModalClient()
@@ -2747,6 +2752,23 @@ def reconcile_campaign_children(campaign_id: str, *, max_poll: int = 64) -> int:
             except Exception:
                 logger.warning(
                     "reconcile_campaign_children: complete_job raised for %s",
+                    r.get("id"), exc_info=True,
+                )
+        elif status == "timeout":
+            from shared.jobs import persist_timeout_gpu_seconds  # noqa: PLC0415
+
+            persist_timeout_gpu_seconds(
+                str(r["id"]),
+                current_gpu_seconds=r.get("gpu_seconds_used"),
+                poll_gpu_seconds=poll.get("gpu_seconds_used"),
+                client=client,
+            )
+            try:
+                timeout_stuck_job(str(r["id"]), probe_modal=False)
+                reconciled += 1
+            except Exception:
+                logger.warning(
+                    "reconcile_campaign_children: timeout_stuck_job raised for %s",
                     r.get("id"), exc_info=True,
                 )
         elif status == "running" and r.get("status") == "pending":

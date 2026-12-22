@@ -53,6 +53,7 @@ it testable offline, with no GPU and no Modal.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional, Sequence
 
@@ -1164,6 +1165,10 @@ def hotspot_atoms_for_residue(
     )
 
 
+_SAFE_LABEL_ASYM_RE = re.compile(r"^[A-Za-z0-9_]{1,8}$")
+_SAFE_LABEL_ATOM_RE = re.compile(r"^[A-Za-z0-9_]{1,4}$")
+
+
 def format_hotspot_selection(
     label_asym_id: str, label_seq_id: int, atom_names: Sequence[str],
 ) -> str:
@@ -1176,7 +1181,20 @@ def format_hotspot_selection(
     emitted literally. Step 2 will confirm the whole expression against the
     container; until then nothing here has been accepted by ``rfd4-generate``.
     """
-    if not atom_names:
+    if not isinstance(label_asym_id, str) or not _SAFE_LABEL_ASYM_RE.fullmatch(label_asym_id):
+        raise NumberingError(
+            f"invalid label_asym_id {label_asym_id!r} for RFD4 condition spec"
+        )
+    if isinstance(label_seq_id, bool) or not isinstance(label_seq_id, int) or label_seq_id <= 0:
+        raise NumberingError(
+            f"invalid label_seq_id {label_seq_id!r} for RFD4 condition spec"
+        )
+    if not atom_names or isinstance(atom_names, (str, bytes)):
         raise NumberingError("a hotspot selection needs at least one atom name")
+    for atom_name in atom_names:
+        if not isinstance(atom_name, str) or not _SAFE_LABEL_ATOM_RE.fullmatch(atom_name):
+            raise NumberingError(
+                f"invalid atom name {atom_name!r} for RFD4 hotspot selection"
+            )
     atoms = ",".join(atom_names)
     return f"sel('{label_asym_id}/*/{label_seq_id}/[{atoms}]')"

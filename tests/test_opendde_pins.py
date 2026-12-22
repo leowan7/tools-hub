@@ -56,11 +56,21 @@ def test_seeder_keeps_the_v1_weights_revision_and_files():
     assert '_CHECKPOINTS = ("opendde.pt", "opendde_abag.pt")' in text
 
 
+_OPENDDE_TEXT_SUFFIXES = {".py", ".modal", ".json", ".md", ".yaml", ".yml", ".txt", ".sh"}
+
+
 def test_v2_weights_are_never_named_in_code():
-    """opendde_v2*.pt are under the OpenDDE-v2 Community License, not Apache-2.0."""
-    for path in (_SEEDER, _ROOT / "tools" / "opendde" / "run_pipeline.py",
-                 _ROOT / "tools" / "opendde" / "modal_app.py"):
+    """Community-licensed v2 checkpoints must never be named anywhere under tools/opendde."""
+    opendde_dir = _ROOT / "tools" / "opendde"
+    scanned: list[pathlib.Path] = []
+    for path in sorted(opendde_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if "__pycache__" in path.parts or path.suffix.lower() not in _OPENDDE_TEXT_SUFFIXES:
+            continue
+        scanned.append(path)
         assert "opendde_v2" not in path.read_text(encoding="utf-8"), path
+    assert _DOCKERFILE in scanned and _SEEDER in scanned
 
 
 def _captured_cmd(monkeypatch, tmp_path, preset: str) -> list[str]:

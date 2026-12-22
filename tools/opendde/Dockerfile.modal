@@ -7,11 +7,11 @@
 # gemmi (best-effort mmCIF->PDB for the viewer), requests (presigned uploads) and
 # the certifi floor.
 #
-# WEIGHTS: this image ships no weights. We run the Apache-2.0 v1 checkpoints
-# (`-n opendde_v1`, run_pipeline.py MODEL_NAME) from the opendde-weights Volume,
-# pinned in tools/opendde/seed_volumes.py. The v2 checkpoints (opendde_v2.pt,
-# opendde_v2_co.pt) are under the OpenDDE-v2 Community License (upstream README
-# and LICENSE-OpenDDE-v2.md); they are not seeded or loaded.
+# WEIGHTS: this image ships no weights. We run only the Apache-2.0 v1
+# checkpoints (`-n opendde_v1`, run_pipeline.py MODEL_NAME) from the
+# opendde-weights Volume, pinned in tools/opendde/seed_volumes.py
+# (`opendde.pt` and `opendde_abag.pt`). Community-licensed weights are never
+# seeded, loaded, or referenced in this repository.
 #
 # PIN: the linux/amd64 manifest digest of `:v2` (index
 # sha256:3d283d2cbbef944fe4c428a3ab43f980a5cad03b5cdffcd359c39bdbbfeaafcc),

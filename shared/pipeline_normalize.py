@@ -96,13 +96,14 @@ class _PipelineSelect(Select):
     """Biopython PDBIO selector implementing the per-tool cleanup contract.
 
     ``keep_atoms`` is the per-atom altloc allowlist computed by
-    ``_pick_altloc_per_residue``: ``(chain_id, resnum, icode, atom_name) ->
-    chosen_altloc``. When an atom's altloc differs from the chosen one for
-    that name, ``accept_atom`` drops it. This is what collapses multi-altloc
-    crystal structures (e.g. 3IUT, 3KKU) down to a single-conformation PDB
-    before RFdiffusion's frame builder sees them — without it, downstream
-    tools encounter two CA records per residue and produce degenerate
-    rotation frames.
+    ``_pick_altloc_per_residue``: ``(chain_id, residue_id, atom_name) ->
+    chosen_altloc`` (where ``residue_id`` is Biopython's full
+    ``(hetflag, resseq, icode)`` tuple). When an atom's altloc differs from the
+    chosen one for that name, ``accept_atom`` drops it. This is what collapses
+    multi-altloc crystal structures (e.g. 3IUT, 3KKU) down to a
+    single-conformation PDB before RFdiffusion's frame builder sees them —
+    without it, downstream tools encounter two CA records per residue and
+    produce degenerate rotation frames.
     """
 
     def __init__(
@@ -128,21 +129,51 @@ class _PipelineSelect(Select):
 
     def accept_residue(self, residue):
         chain_id = residue.get_parent().get_id()
-        _, resnum, _ = residue.get_id()
-        return (chain_id, resnum) in self.keep_residues
+        return (chain_id, residue.get_id()) in self.keep_residues
 
     def accept_atom(self, atom):
         if not self.keep_hydrogens and atom.element == "H":
             return False
         residue = atom.get_parent()
         chain_id = residue.get_parent().get_id()
-        _, resnum, icode = residue.get_id()
         atom_name = atom.get_name().strip()
-        chosen = self.keep_atoms.get((chain_id, resnum, icode, atom_name))
+        chosen = self.keep_atoms.get((chain_id, residue.get_id(), atom_name))
         if chosen is None:
             return True
         atom_altloc = atom.get_altloc() or " "
         return atom_altloc == chosen
+
+
+def _rename_modres_atom(residue, atom, new_aname: str, new_elem: str) -> None:
+    """Rename a modified-residue atom (and any DisorderedAtom altlocs) safely."""
+    old_id = atom.get_id()
+    fullname = (
+        f" {new_aname:<3s}"
+        if len(new_aname) < 4 and len(new_elem) == 1
+        else f"{new_aname:<4s}"[:4]
+    )
+    if atom.is_disordered():
+        for child in atom.disordered_get_list():
+            child.id = new_aname
+            child.name = new_aname
+            child.fullname = fullname
+            child.element = new_elem
+            child.full_id = None
+            child.get_full_id()
+        atom.id = new_aname
+    else:
+        atom.id = new_aname
+        atom.name = new_aname
+        atom.fullname = fullname
+        atom.element = new_elem
+        atom.full_id = None
+        atom.get_full_id()
+    if (
+        old_id != new_aname
+        and old_id in residue.child_dict
+        and new_aname not in residue.child_dict
+    ):
+        residue.child_dict[new_aname] = residue.child_dict.pop(old_id)
 
 
 def _pick_altloc_per_residue(residue) -> tuple[dict, int]:
@@ -271,24 +302,30 @@ def normalize_for_pipeline(
     # Renames the residue and (where the modres dict specifies) repairs atom
     # names + elements. Also resets the residue id's hetflag from e.g. "H_MSE"
     # to " " (standard) so the downstream HETATM filter does not strip the
-    # newly-standardized residue.
+    # newly-standardized residue. If a standard ATOM residue already occupies
+    # (" ", resnum, icode) in the same chain, skip the colliding HETATM so the
+    # HETATM filter drops it cleanly instead of creating duplicate residue IDs.
     modres_renames = 0
     if convert_modres:
-        for residue in target_model.get_residues():
-            name = residue.get_resname().strip()
-            if name in MODRES_MAP:
-                new_name, atom_fixes = MODRES_MAP[name]
-                residue.resname = new_name
-                # Clear hetflag (standard ATOM going forward)
-                rid = residue.get_id()
-                residue.id = (" ", rid[1], rid[2])
-                for atom in list(residue):
-                    aname = atom.get_name().strip()
-                    if aname in atom_fixes:
-                        new_aname, new_elem = atom_fixes[aname]
-                        atom.name = f" {new_aname} " if len(new_aname) <= 2 else new_aname
-                        atom.element = new_elem
-                modres_renames += 1
+        for chain in target_model:
+            for residue in list(chain):
+                name = residue.get_resname().strip()
+                if name in MODRES_MAP:
+                    rid = residue.get_id()
+                    new_id = (" ", rid[1], rid[2])
+                    if new_id != rid and chain.has_id(new_id):
+                        continue
+                    new_name, atom_fixes = MODRES_MAP[name]
+                    residue.resname = new_name
+                    if new_id != rid:
+                        residue.id = new_id
+                        residue.get_full_id()
+                    for atom in list(residue):
+                        aname = atom.get_name().strip()
+                        if aname in atom_fixes:
+                            new_aname, new_elem = atom_fixes[aname]
+                            _rename_modres_atom(residue, atom, new_aname, new_elem)
+                    modres_renames += 1
     if modres_renames:
         report.changes.append(
             f"Converted {modres_renames} modified residue(s) to standard"
@@ -297,8 +334,8 @@ def normalize_for_pipeline(
     # --- Decide which chains/residues survive --------------------------------
     keep_chains: set = set()
     drop_chain_reasons: dict = {}
-    keep_residues: dict = {}  # (chain_id, resnum) -> True
-    keep_atoms: dict = {}     # (chain_id, resnum, icode, atom_name) -> chosen_altloc
+    keep_residues: dict = {}  # (chain_id, residue_id) -> True
+    keep_atoms: dict = {}     # (chain_id, residue_id, atom_name) -> chosen_altloc
     dropped_per_chain: dict = {}
     kept_per_chain: dict = {}
     renumber_map: dict = {}
@@ -381,9 +418,10 @@ def normalize_for_pipeline(
                     dropped_count += 1
                     continue
 
-            keep_residues[(chain_id, resnum)] = True
+            rid = residue.get_id()
+            keep_residues[(chain_id, rid)] = True
             for aname, alt in per_atom_altloc.items():
-                keep_atoms[(chain_id, resnum, icode, aname)] = alt
+                keep_atoms[(chain_id, rid, aname)] = alt
             total_altloc_collapsed += collapsed_here
             kept_count += 1
 
@@ -445,30 +483,14 @@ def normalize_for_pipeline(
     # their numbering BEFORE they pay — and the run does the renumbering
     # in-container, where nothing the user sees can reach.
     #
-    # The residues walked are the ones the writer's own ``_PipelineSelect``
-    # will emit, NOT the ones the filter loop above chose to keep: that
-    # selector's residue test keys on ``(chain_id, resnum)`` with the
-    # insertion code stripped, so a residue that failed a filter is still
-    # written whenever a same-resSeq sibling survived, and the renumber pass
-    # below then counts it and shifts every later residue. Preview has to
-    # predict what the run does, not what it ought to do, so it runs the
-    # selector rather than a paraphrase of it. Then: file order, 1..N, last
-    # write wins for two residues sharing a resSeq. Equality with the written
-    # map is asserted in tests/test_input_remap_visible.py
-    # ::test_preview_renumber_map_equals_the_written_map, whose
-    # ``icode-sibling-resurrects-a-dropped-residue`` and
-    # ``resurrected-residue-loses-every-atom`` cases are the two ways the
-    # paraphrase went wrong.
-    #
-    # KNOWN GAP, pre-dating this preview and not closed by it: ``convert_modres``
-    # above clears the hetflag in place, so a MODRES-mapped HETATM at a resSeq
-    # a polymer residue in the same chain already uses ends up a blank-altloc
-    # duplicate. Both are written, and the re-parse below then drops one on a
-    # PERMISSIVE ``PDBConstructionException``, which no selector predicate can
-    # foresee. Measured on a five-residue chain plus ``HETATM MSE A 102``:
-    # preview says 102 -> 6, the written file says 3. The atom loss in the
-    # write path is the half worth fixing; that is a change to what the
-    # container is handed, so it is not in this package.
+    # The residues walked are the exact ones the writer's ``_PipelineSelect``
+    # emits. ``keep_residues`` is keyed on full ``(chain_id, residue.get_id())``
+    # (including hetflag and insertion code) so dropped waters, HETATMs, and
+    # partial-backbone insertion-code siblings are never resurrected, and
+    # ``convert_modres`` skips colliding HETATMs so the re-parse never drops a
+    # duplicate residue. Running the same selector here guarantees the preview
+    # map equals the written map (pinned by
+    # tests/test_input_remap_visible.py::test_preview_renumber_map_equals_the_written_map).
     if output_path is None:
         if renumber_residues:
             preview_selector = _PipelineSelect(
@@ -548,14 +570,12 @@ def normalize_for_pipeline(
             f"(across {len(report.chains_kept)} chain(s))"
         )
 
-    # Blank altloc column on the output. _PipelineSelect already filtered
-    # multi-altloc records down to one per atom name, so each surviving
-    # atom is unambiguous and the altloc letter is superfluous. Some
-    # downstream parsers (rfantibody's RFdiffusion fork in particular) can
-    # build degenerate rotation frames from any leftover altloc disagreement,
-    # so we strip the letter entirely.
-    if total_altloc_collapsed:
-        _blank_altloc_column(output_path)
+    # Blank altloc column on the output unconditionally. _PipelineSelect
+    # already filtered multi-altloc records down to one per atom name, and a
+    # single-conformation residue tagged with e.g. altloc 'A' (collapsed == 0)
+    # must also have column 17 blanked so downstream parsers (notably
+    # rfantibody's RFdiffusion fork) never see stray altloc letters.
+    _blank_altloc_column(output_path)
 
     report.renumber_map = renumber_map
     return report

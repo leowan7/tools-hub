@@ -51,8 +51,8 @@ from tools.base import Preset, ToolAdapter, register
 # The ceiling is set by the container's session timeout, not by taste. The
 # session is capped at 21600 s (6 h), which modal_app.py must set as
 # ``_MAX_SESSION_S``; shared/pdb_preflight_rules.py::_GERMINAL mirrors the
-# wall-clock the pipeline actually dies at, which is that figure less the 30 s
-# its subprocess timeout reserves, i.e. ``runtime_ceiling_s=21570``. At the slow end of the README's range (8 min, and +50% of
+# wall-clock the pipeline actually dies at, which is that figure less the 120 s
+# its subprocess timeout reserves, i.e. ``runtime_ceiling_s=21480``. At the slow end of the README's range (8 min, and +50% of
 # that is already inside the range for a 40 GB card) a trajectory is ~480 s, so
 # 21600 s is ~45 trajectories of pure compute before overhead. 40 is that bound
 # with headroom for a cold start, the first trajectory's JAX compile, and the

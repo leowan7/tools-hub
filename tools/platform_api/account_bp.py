@@ -95,11 +95,16 @@ def _ensure_csrf_token() -> str:
 
 def _csrf_ok() -> bool:
     """Constant-time compare submitted ``_csrf`` against session value."""
-    expected = session.get(_CSRF_SESSION_KEY) or ""
-    submitted = (request.form.get("_csrf") or "").strip()
+    expected = session.get(_CSRF_SESSION_KEY)
+    submitted_raw = request.form.get("_csrf")
+    if not isinstance(expected, str) or not isinstance(submitted_raw, str):
+        return False
+    submitted = submitted_raw.strip()
     if not expected or not submitted:
         return False
-    return _hmac.compare_digest(expected, submitted)
+    return _hmac.compare_digest(
+        expected.encode("utf-8"), submitted.encode("utf-8")
+    )
 
 def _format_dt(value):
     if not value:

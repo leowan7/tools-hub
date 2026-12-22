@@ -115,6 +115,9 @@ def _write_result(payload: dict[str, Any]) -> None:
         logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
+_RUN_START_TS: float | None = None
+
+
 def _fail(
     bucket: str, check: str, detail: str, runtime_seconds: int | None = None
 ) -> None:
@@ -135,6 +138,8 @@ def _fail(
         "tier": os.environ.get("JOB_TIER", ""),
         "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is None and _RUN_START_TS is not None and bucket != "preflight":
+        runtime_seconds = int(time.time() - _RUN_START_TS)
     if runtime_seconds is not None:
         payload["runtime_seconds"] = runtime_seconds
     _write_result(payload)
@@ -912,6 +917,8 @@ def _fold_record(
 
 def _run_single(payload: dict[str, Any], start: float) -> None:
     """Existing single-fold path. Writes inline result; no streaming."""
+    global _RUN_START_TS
+    _RUN_START_TS = start
     tier = str(payload.get("tier") or "").lower() or "standalone"
 
     with tempfile.TemporaryDirectory(prefix="esmfold_", dir="/tmp") as _td:
@@ -1060,7 +1067,13 @@ def _run_batch_folds(
             )
         except SystemExit:
             # reject_stub() calls _fail() which writes a FAILED smoke
-            # result + sys.exit(1). For batch we want to keep going.
+            # result + sys.exit(1). Clear the stale file so a later crash or
+            # timeout does not return this single-record failure.
+            try:
+                if os.path.exists(SMOKE_RESULTS_PATH):
+                    os.unlink(SMOKE_RESULTS_PATH)
+            except OSError:
+                pass
             n_failures += 1
             logger.warning("design %s: stub-rejection killed the fold", name)
             continue
@@ -1159,7 +1172,9 @@ def _run_batch_folds(
 
 
 def main() -> None:
+    global _RUN_START_TS
     start = time.time()
+    _RUN_START_TS = start
     payload = parse_payload()
     preflight(payload)
 

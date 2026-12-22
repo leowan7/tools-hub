@@ -37,9 +37,10 @@ docs/infer_json_format.md) and HF card at build:
 - ``ligand`` / ``ion`` are OBJECTS whose inner key repeats the entity name, plus
   ``count`` (+ optional ``id``): ``{"ligand": {"ligand": "CCD_ATP", "count": 1}}``,
   ``{"ion": {"ion": "MG", "count": 1}}``. The ligand code is ``"CCD_ATP"`` /
-  ``"CCD_NAG_BMA_BGC"`` / ``"FILE_x.sdf"`` / a bare SMILES (no ``SMILES:`` prefix);
-  the ion code is a bare CCD component name (``"MG"``, not ``"CCD_MG"``). A bare
-  string here crashes OpenDDE's ``json_parser.build_ligand`` (verified O-2).
+  ``"CCD_NAG_BMA_BGC"`` / a bare SMILES (no ``SMILES:`` prefix); ``FILE_*``
+  local-path specs are blocked for container security. The ion code is a bare
+  CCD component name (``"MG"``, not ``"CCD_MG"``). A bare string here crashes
+  OpenDDE's ``json_parser.build_ligand`` (verified O-2).
 
 Cost model: this is a single H100 container physically capped at
 ``_MAX_SESSION_S`` (see modal_app.py), so the wallet holds a fixed
@@ -54,6 +55,7 @@ benchmark.
 from __future__ import annotations
 
 import json
+import re
 import string
 from typing import Any, Mapping, Optional
 
@@ -119,6 +121,43 @@ MODEL_NAME = "opendde_v1"  # -n value (the architecture, not a job id)
 
 # Chain-id pool for auto-assignment in guided mode.
 _CHAIN_ID_POOL = list(string.ascii_uppercase) + list(string.ascii_lowercase)
+_CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9]{1,4}$")
+_CCD_LIGAND_RE = re.compile(r"^CCD_[A-Z0-9]{1,5}(?:_[A-Z0-9]{1,5}){0,31}$")
+
+
+def _validate_ligand_code(raw: str, label: str = "A ligand entry") -> tuple[Optional[str], Optional[str]]:
+    """Validate an OpenDDE ligand code via exclusive prefix dispatch.
+
+    - Blocks ``FILE_`` (case-insensitive) to prevent local container file reads.
+    - For ``CCD_`` (case-insensitive), requires exact uppercase ``CCD_<comp>``
+      (including multi-residue glycans) with no fallback to SMILES.
+    - Otherwise treats the value as a bare SMILES string of printable
+      non-whitespace ASCII characters up to 512 chars.
+    """
+    token = (raw or "").strip()
+    if not token:
+        return None, f"{label} must be a non-empty string."
+    if len(token) > 512:
+        return None, f"{label} is too long (> 512 chars)."
+    upper = token.upper()
+    if upper.startswith("FILE_"):
+        return None, (
+            f"{label} uses a FILE_ path reference, which is not allowed. "
+            "Use a CCD code (such as CCD_ATP) or a bare SMILES string."
+        )
+    if upper.startswith("CCD_"):
+        if not _CCD_LIGAND_RE.fullmatch(token):
+            return None, (
+                f"{label} is not a valid CCD ligand code. Use uppercase "
+                "alphanumeric components like CCD_ATP or CCD_NAG_BMA_BGC."
+            )
+        return token, None
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token):
+        return None, (
+            f"{label} must be a CCD code or a bare SMILES string containing "
+            "only printable ASCII characters without spaces."
+        )
+    return token, None
 
 
 # ---------------------------------------------------------------------------
@@ -205,9 +244,10 @@ def _assemble_guided(form: Mapping[str, Any]) -> tuple[Optional[list], Optional[
                     f"A {field} sequence has invalid residues {sorted(bad)}; "
                     f"allowed: {''.join(sorted(alphabet))}."
                 )
-            # Respect a user-provided single-token id if unique, else auto-assign.
+            # Respect a user-provided single-token alphanumeric id if unique,
+            # else auto-assign.
             cid = (rec_id or "").strip()
-            if cid and (len(cid) > 4 or cid in used_ids):
+            if cid and (not _CHAIN_ID_RE.fullmatch(cid) or cid in used_ids):
                 cid = ""
             if not cid:
                 cid = _next_chain_id(used_ids)
@@ -219,19 +259,20 @@ def _assemble_guided(form: Mapping[str, Any]) -> tuple[Optional[list], Optional[
                 {entity_key: {"sequence": seq, "count": 1, "id": [cid]}}
             )
 
-    # Ligands — one per line: CCD_x / CCD_x_y_z / FILE_x.sdf / bare SMILES. OpenDDE
-    # wraps a ligand as an OBJECT {"ligand": {"ligand": <code>, "count", "id"}},
+    # Ligands — one per line: CCD_x / CCD_x_y_z / bare SMILES (FILE_* blocked).
+    # OpenDDE wraps a ligand as an OBJECT {"ligand": {"ligand": <code>, "count", "id"}},
     # NOT a bare string — a bare string crashes its json_parser.build_ligand.
     for line in (form.get("ligands") or "").splitlines():
         token = line.strip()
         if not token:
             continue
-        if len(token) > 512:
-            return None, "A ligand entry is too long (> 512 chars)."
+        norm, err = _validate_ligand_code(token, "A ligand entry")
+        if err:
+            return None, err
         cid = _next_chain_id(used_ids)
         if cid is None:
             return None, f"Too many chains (> {len(_CHAIN_ID_POOL)})."
-        sequences.append({"ligand": {"ligand": token, "count": 1, "id": [cid]}})
+        sequences.append({"ligand": {"ligand": norm, "count": 1, "id": [cid]}})
 
     # Ions are blocked pre-GPU (OpenDDE v1 preview cannot featurize them).
     if (form.get("ions") or "").strip():
@@ -281,16 +322,16 @@ def _validate_sequences(sequences: Any) -> tuple[Optional[list], Optional[str]]:
             if bad:
                 return None, f"Entity {i} ({key}) has invalid residues {sorted(bad)}."
             count = val.get("count", 1)
-            if not isinstance(count, int) or count < 1 or count > MAX_CHAINS:
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > MAX_CHAINS:
                 return None, f"Entity {i} ({key}) has an invalid 'count'."
             ids = val.get("id")
             if ids is not None:
                 if not isinstance(ids, list) or len(ids) != count or not all(
-                    isinstance(x, str) and x for x in ids
+                    isinstance(x, str) and _CHAIN_ID_RE.fullmatch(x) for x in ids
                 ):
                     return None, (
-                        f"Entity {i} ({key}) 'id' must be a list of {count} chain "
-                        f"letters (one per count)."
+                        f"Entity {i} ({key}) 'id' must be a list of {count} "
+                        f"alphanumeric chain IDs (1-4 chars each)."
                     )
             out.append({key: {"sequence": seq, "count": count, **({"id": ids} if ids else {})}})
         else:  # ligand / ion — OBJECT {"<key>": {"<key>": <code>, count, id}}.
@@ -306,21 +347,21 @@ def _validate_sequences(sequences: Any) -> tuple[Optional[list], Optional[str]]:
                 return None, f"Entity {i} ({key}) {key!r} must be a non-empty string."
             code = code.strip()
             count = val.get("count", 1)
-            if not isinstance(count, int) or count < 1 or count > MAX_CHAINS:
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > MAX_CHAINS:
                 return None, f"Entity {i} ({key}) has an invalid 'count'."
             ids = val.get("id")
             if ids is not None:
                 if not isinstance(ids, list) or len(ids) != count or not all(
-                    isinstance(x, str) and x for x in ids
+                    isinstance(x, str) and _CHAIN_ID_RE.fullmatch(x) for x in ids
                 ):
                     return None, (
-                        f"Entity {i} ({key}) 'id' must be a list of {count} chain "
-                        f"letters (one per count)."
+                        f"Entity {i} ({key}) 'id' must be a list of {count} "
+                        f"alphanumeric chain IDs (1-4 chars each)."
                     )
             if key == "ligand":
-                if len(code) > 512:
-                    return None, f"Entity {i} (ligand) is too long (> 512 chars)."
-                norm = code
+                norm, err = _validate_ligand_code(code, f"Entity {i} (ligand)")
+                if err:
+                    return None, err
             else:  # ion — CCD element name (optional oxidation-state digit)
                 norm = code.upper()
                 if not (norm[0].isalpha() and norm.isalnum()) or len(norm) > 4:

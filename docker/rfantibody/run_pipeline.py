@@ -29,6 +29,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -166,10 +168,14 @@ def send_heartbeat(
     # to fit a count. A run that returns more candidates than planned reports
     # the planned total with completed pinned to it, so the bar stops at full
     # instead of walking backwards.
+    if not webhook_url:
+        return
     if designs_total > 0 and designs_completed > designs_total:
         designs_completed = designs_total
     parsed = urlparse(webhook_url)
-    heartbeat_url = urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    heartbeat_url = urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -186,7 +192,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 @contextlib.contextmanager
@@ -530,6 +536,33 @@ _WEBHOOK_OUTCOME_PATH = "/tmp/webhook_outcome.json"
 _RAW_ARCHIVE_PATH = "/tmp/raw_archive.tgz"
 
 
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlparse(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunparse((parts.scheme, parts.netloc, path, "", "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _redact_text(text: str) -> str:
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
+def _target_raw_path(input_url: str, work_dir: str) -> str:
+    path = urlparse(str(input_url or "")).path.lower()
+    ext = ".cif" if path.endswith((".cif", ".mmcif")) else ".pdb"
+    return os.path.join(work_dir, f"target_raw{ext}")
+
+
 def archive_raw_outputs(work_dir: str, dest: str = _RAW_ARCHIVE_PATH) -> None:
     """Tar the ENTIRE work dir to ``dest`` so nothing dies with the rmtree.
 
@@ -560,6 +593,8 @@ def archive_raw_outputs(work_dir: str, dest: str = _RAW_ARCHIVE_PATH) -> None:
         work_dir: Directory to archive. A missing dir is logged and skipped.
         dest: Path to write the .tgz to. MUST be outside ``work_dir``.
     """
+    dest_abs = os.path.abspath(dest)
+    tmp_dest = f"{dest_abs}.tmp.{os.getpid()}"
     try:
         if not os.path.isdir(work_dir):
             logger.warning(
@@ -573,7 +608,6 @@ def archive_raw_outputs(work_dir: str, dest: str = _RAW_ARCHIVE_PATH) -> None:
         # but the guard is explicit: the day either path is repointed is the day
         # this silently recurses.
         work_abs = os.path.abspath(work_dir)
-        dest_abs = os.path.abspath(dest)
         if dest_abs == work_abs or dest_abs.startswith(work_abs + os.sep):
             logger.error(
                 "Raw capture: refusing to write archive %s inside the tree it "
@@ -581,11 +615,10 @@ def archive_raw_outputs(work_dir: str, dest: str = _RAW_ARCHIVE_PATH) -> None:
             )
             return
 
-        # Stream straight to the file. NEVER io.BytesIO — buffering a
-        # multi-hundred-MB Quiver tree in memory costs ~3-4x peak RSS versus ~1x
-        # streamed, on a container already holding GPU model weights.
-        with tarfile.open(dest_abs, "w:gz") as tar:
+        # Stream to a temp file then atomically rename into place.
+        with tarfile.open(tmp_dest, "w:gz") as tar:
             tar.add(work_abs, arcname=os.path.basename(work_abs) or "work")
+        os.replace(tmp_dest, dest_abs)
 
         logger.info(
             "Raw capture: archived %s -> %s (%d bytes)",
@@ -595,14 +628,12 @@ def archive_raw_outputs(work_dir: str, dest: str = _RAW_ARCHIVE_PATH) -> None:
         logger.error(
             "Raw capture failed (non-fatal): %s: %s", type(exc).__name__, exc,
         )
-        # A crash mid-write (e.g. ENOSPC) can leave a truncated but still-openable .tgz at
-        # the destination; the wrapper parks whatever exists. Remove the partial so a failed
-        # capture parks NOTHING rather than a tar that reports success but cannot be read.
-        try:
-            if os.path.exists(dest_abs):
-                os.remove(dest_abs)
-        except OSError:
-            pass
+        for partial in (tmp_dest, dest_abs):
+            try:
+                if os.path.exists(partial):
+                    os.remove(partial)
+            except OSError:
+                pass
 
 
 def _record_webhook_outcome(delivered: bool, detail: str) -> None:
@@ -642,15 +673,16 @@ def post_webhook(
             "message": payload["error"],
         }
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, json=body, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
         resp.raise_for_status()
         _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
-        _record_webhook_outcome(False, f"{type(exc).__name__}: {exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 def _classify_rfdiffusion_error(raw_message: str, preprocess_stats: dict) -> str:
@@ -1179,21 +1211,36 @@ SMOKE_TARGET_PDB = "/opt/smoke_target.pdb"
 SMOKE_RESULTS_PATH = "/tmp/smoke_results.json"
 
 
-def _write_smoke_failure(bucket: str, check: str, detail: str) -> None:
-    """Write a structured failure to ``/tmp/smoke_results.json`` and exit 1.
+_SMOKE_START_TS: float | None = None
+
+
+def _write_smoke_failure(
+    bucket: str,
+    check: str,
+    detail: str,
+    runtime_seconds: int | None = None,
+) -> None:
+    """Write a structured failure to ``/tmp/smoke_results.json`` (caller exits).
 
     Matches the shape required by docs/SMOKE-TEST-SPEC.md Layer 2.
     """
-    payload = {
+    safe_detail = _redact_text(detail)[:4000]
+    if runtime_seconds is None and _SMOKE_START_TS is not None and bucket != "preflight":
+        runtime_seconds = int(time.time() - _SMOKE_START_TS)
+    payload: dict = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": detail[:4000]},
+        "error": {"bucket": bucket, "check": check, "detail": safe_detail},
+        "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = int(runtime_seconds)
+        payload["gpu_seconds"] = int(runtime_seconds)
     try:
         with open(SMOKE_RESULTS_PATH, "w") as fh:
             json.dump(payload, fh)
     except OSError as exc:
         logger.error("Failed to write smoke_results.json: %s", exc)
-    logger.error("Smoke failure [%s/%s]: %s", bucket, check, detail[:500])
+    logger.error("Smoke failure [%s/%s]: %s", bucket, check, safe_detail[:500])
 
 
 def preflight(payload: dict) -> None:
@@ -1334,8 +1381,10 @@ def run_smoke_pipeline(tier: str) -> None:
     """
     import base64
 
+    global _SMOKE_START_TS
     preset = _get_smoke_preset(tier)
     pipeline_start = time.time()
+    _SMOKE_START_TS = pipeline_start
 
     work_dir = tempfile.mkdtemp(prefix="rfantibody_smoke_")
     target_pdb = os.path.join(work_dir, "target.pdb")
@@ -1516,6 +1565,8 @@ def run_smoke_pipeline(tier: str) -> None:
             "tier": tier,
             "gpu_seconds": gpu_seconds,
         }
+        if isinstance(result, dict):
+            result.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
         with open(SMOKE_RESULTS_PATH, "w") as fh:
             json.dump(result, fh)
         logger.info(
@@ -1525,8 +1576,18 @@ def run_smoke_pipeline(tier: str) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        logger.exception("Unhandled smoke-pipeline error")
-        _write_smoke_failure("unhandled", "exception", f"{exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error(
+            "Unhandled smoke-pipeline error: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
+        _write_smoke_failure(
+            "unhandled",
+            "exception",
+            safe_exc,
+            runtime_seconds=int(time.time() - pipeline_start),
+        )
         sys.exit(1)
     finally:
         # Ship the complete tree before it is destroyed. In the finally because
@@ -1631,7 +1692,7 @@ def main():
 
     pipeline_start = time.time()
     work_dir = tempfile.mkdtemp(prefix="rfantibody_job_")
-    raw_target_pdb = os.path.join(work_dir, "target_raw.pdb")
+    raw_target_pdb = _target_raw_path(input_url, work_dir)
     target_pdb = os.path.join(work_dir, "target.pdb")
 
     # Quiver file paths
@@ -1669,8 +1730,11 @@ def main():
             )
         except Exception as exc:
             logger.error("PDB sanitize failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"PDB sanitize failed: {exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -1704,8 +1768,11 @@ def main():
                 )
         except RuntimeError as exc:
             logger.error("RFdiffusion failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": _classify_rfdiffusion_error(str(exc), preprocess_stats),
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -1723,9 +1790,12 @@ def main():
                 )
         except RuntimeError as exc:
             logger.error("ProteinMPNN failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"ProteinMPNN failed: {exc}",
                 "partial": True,
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -1779,17 +1849,25 @@ def main():
             extract_scores(predictions_qv, scores_tsv)
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             logger.error("Score extraction failed: %s", exc)
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": f"Score extraction failed: {exc}",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         all_designs = parse_scores_tsv(scores_tsv)
         if not all_designs:
             logger.error("No designs found in scores TSV")
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": "RF2 produced no scored designs",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         # Extract PDB files from predictions quiver
@@ -2000,6 +2078,9 @@ def main():
             # Pinned by
             # test_an_rfantibody_timeout_still_fails_but_uploads_its_designs.
             result_payload = dict(early_failure)
+            elapsed_s = int(time.time() - pipeline_start)
+            result_payload["runtime_seconds"] = elapsed_s
+            result_payload["runtime_minutes"] = round(elapsed_s / 60.0, 2)
             if candidates:
                 result_payload["partial"] = True
                 result_payload["candidate_count"] = len(candidates)
@@ -2011,14 +2092,25 @@ def main():
 
     except KeyError as exc:
         logger.error("Missing required key in job payload: %s", exc)
+        elapsed_s = int(time.time() - pipeline_start)
         post_webhook(webhook_url, job_id, pod_id, {
             "error": f"Missing required key in job payload: {exc}",
+            "runtime_seconds": elapsed_s,
+            "runtime_minutes": round(elapsed_s / 60.0, 2),
         })
     except Exception as exc:
-        logger.exception("Unhandled pipeline error: %s", exc)
+        safe_exc = _redact_text(str(exc))
+        logger.error(
+            "Unhandled pipeline error: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
         try:
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
-                "error": f"Pipeline crashed: {exc}",
+                "error": f"Pipeline crashed: {safe_exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
         except Exception:
             logger.error("Failed to send error webhook")
