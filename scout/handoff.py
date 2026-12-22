@@ -5,8 +5,9 @@ result, Scout:
 
   1. Resolves the logged-in email to a Supabase user_id via the Auth
      admin API (requires the service-role key).
-  2. Uploads the target PDB from ``tmp/<scout_job_id>/input.pdb`` to the
-     shared ``tool-inputs`` bucket under
+  2. Uploads the target structure from ``tmp/<scout_job_id>/input.{pdb,cif}``
+     (converting mmCIF to PDB bytes so downstream tools and reuse preflight
+     receive valid PDB) to the shared ``tool-inputs`` bucket under
      ``{user_id}/scout-handoff-{handoff_id}/input.pdb``.
   3. Inserts a row into ``public.scout_handoffs`` recording the storage
      path + target chain + hotspot residues.
@@ -114,17 +115,15 @@ def resolve_user_id(email: str) -> Optional[str]:
     if client is None:
         return None
     try:
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
+        from shared.auth import find_auth_user_by_email  # noqa: PLC0415
 
-        for u in list_all_auth_users(client):
-            u_email = getattr(u, "email", None) or (
-                u.get("email") if isinstance(u, dict) else None
-            )
-            if u_email and u_email.lower() == email.lower():
-                uid = getattr(u, "id", None) or (
-                    u.get("id") if isinstance(u, dict) else None
-                )
-                return str(uid) if uid else None
+        user = find_auth_user_by_email(client, email)
+        if user is None:
+            return None
+        uid = getattr(user, "id", None) or (
+            user.get("id") if isinstance(user, dict) else None
+        )
+        return str(uid) if uid else None
     except Exception:
         logger.warning("Could not resolve user id for %s", email, exc_info=True)
     return None
@@ -137,8 +136,11 @@ def stage_pdb(
     pdb_path: Path,
     filename: str = "input.pdb",
 ) -> Optional[str]:
-    """Upload ``pdb_path`` into the shared tool-inputs bucket.
+    """Upload ``pdb_path`` into the shared tool-inputs bucket as PDB bytes.
 
+    If ``pdb_path`` is an mmCIF file (``.cif`` / ``.mmcif``), it is converted
+    to PDB bytes via :func:`shared.pdb_inspect.convert_cif_to_pdb_bytes` so
+    downstream reuse preflight and PDB-only tool pipelines work seamlessly.
     Returns the storage object path, or None on failure. The path is
     chosen so tools-hub's RLS owner-prefix match still holds when the
     service client later copies the file into the new job's prefix.
@@ -154,6 +156,28 @@ def stage_pdb(
     except Exception:
         logger.warning("Could not read PDB at %s", pdb_path, exc_info=True)
         return None
+    if pdb_path.suffix.lower() in (".cif", ".mmcif"):
+        try:
+            from shared.pdb_inspect import (  # noqa: PLC0415
+                CifConversionError,
+                convert_cif_to_pdb_bytes,
+            )
+
+            data = convert_cif_to_pdb_bytes(data, pdb_path.name)
+            if filename.lower().endswith((".cif", ".mmcif")):
+                filename = f"{Path(filename).stem}.pdb"
+        except CifConversionError as exc:
+            logger.warning(
+                "Could not convert Scout mmCIF %s to PDB: %s", pdb_path, exc
+            )
+            return None
+        except Exception:
+            logger.warning(
+                "Unexpected error converting Scout mmCIF %s to PDB",
+                pdb_path,
+                exc_info=True,
+            )
+            return None
     object_path = f"{user_id}/scout-handoff-{handoff_id}/{filename}"
     try:
         bucket = client.storage.from_(BUCKET)
@@ -206,6 +230,15 @@ def create_handoff(
             logger.warning("scout handoff failed: job_dir_invalid")
             return None
         path = job_dir / "input.pdb"
+        if not path.is_file():
+            cif_path = job_dir / "input.cif"
+            if cif_path.is_file():
+                path = cif_path
+    staged_filename = (
+        f"{path.stem}.pdb"
+        if path.suffix.lower() in (".cif", ".mmcif")
+        else path.name
+    )
     storage_path = stage_pdb(
         user_id=user_id,
         handoff_id=handoff_id,
@@ -223,7 +256,7 @@ def create_handoff(
         "id": handoff_id,
         "user_id": user_id,
         "pdb_storage_path": storage_path,
-        "pdb_filename": path.name,
+        "pdb_filename": staged_filename,
         "target_chain": (target_chain or "A").strip() or "A",
         "hotspot_residues": list(hotspot_residues or []),
         "scout_job_id": scout_job_id,

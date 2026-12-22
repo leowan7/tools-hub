@@ -16,6 +16,10 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urljoin
+
+from urllib3.exceptions import LocationParseError
+from urllib3.util.url import parse_url as _urllib3_parse_url
 
 from shared.pdb_inspect import (
     CifConversionError,
@@ -49,6 +53,110 @@ _AF_ACCESSION_RE = re.compile(
 )
 
 
+_AF_ALLOWED_HOST = "alphafold.ebi.ac.uk"
+_AF_MAX_METADATA_BYTES = 2 * 1024 * 1024
+_AF_MAX_PDB_BYTES = 20 * 1024 * 1024
+_AF_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DNS_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*$")
+
+
+def _is_valid_alphafold_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    # Parse with urllib3 (matching requests) and reject backslashes/controls so
+    # parser differentials can never redirect off alphafold.ebi.ac.uk.
+    if "\\" in url or any(c <= "\x20" or "\x7f" <= c <= "\x9f" for c in url):
+        return False
+    try:
+        parsed = _urllib3_parse_url(url)
+        port = parsed.port
+    except (LocationParseError, ValueError):
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.auth is not None or "@" in url.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
+        return False
+    host = (parsed.host or "").lower()
+    if not host or not _DNS_HOST_RE.match(host):
+        return False
+    if host != _AF_ALLOWED_HOST:
+        return False
+    if port not in (None, 443):
+        return False
+    return True
+
+
+def _bounded_alphafold_get(
+    url: str, *, timeout: int, max_bytes: int
+) -> tuple[Optional[int], Optional[bytes], Optional[object]]:
+    """GET an allowlisted AlphaFold-DB HTTPS URL with bounded redirects and size cap.
+
+    Returns ``(status_code, body_bytes, raw_resp)`` where ``body_bytes`` is
+    ``None`` when the response is oversized or failed; ``raw_resp`` is only
+    kept (still open for caller cleanup) for unit-test doubles that define
+    ``.json()`` without ``.content`` or ``.iter_content()``.
+    """
+    import requests  # noqa: PLC0415
+
+    current = url
+    for _ in range(_AF_MAX_REDIRECTS + 1):
+        if not _is_valid_alphafold_url(current):
+            logger.warning("alphafold fetch refused non-allowlisted URL: %r", current)
+            return None, None, None
+        resp = requests.get(
+            current,
+            timeout=timeout,
+            headers={"User-Agent": "ranomics-tools-hub/preflight"},
+            allow_redirects=False,
+            stream=True,
+        )
+        close_fn = getattr(resp, "close", None)
+        keep_open = False
+        try:
+            status = getattr(resp, "status_code", None)
+            if status in _REDIRECT_STATUSES:
+                headers = getattr(resp, "headers", None) or {}
+                loc = headers.get("Location") or headers.get("location")
+                if not isinstance(loc, str) or not loc.strip():
+                    return None, None, None
+                current = urljoin(current, loc.strip())
+                continue
+            if status != 200:
+                return status, None, None
+            iter_fn = getattr(resp, "iter_content", None)
+            if callable(iter_fn):
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in iter_fn(65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        logger.warning(
+                            "alphafold fetch exceeded %d byte cap for %s",
+                            max_bytes, current,
+                        )
+                        return 200, None, None
+                    chunks.append(chunk)
+                return 200, b"".join(chunks), None
+            raw_content = getattr(resp, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                if len(raw_content) > max_bytes:
+                    return 200, None, None
+                return 200, bytes(raw_content), None
+            keep_open = True
+            return 200, None, resp
+        finally:
+            if not keep_open and callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    logger.warning("alphafold fetch exceeded redirect cap for %s", url)
+    return None, None, None
+
+
 def _fetch_alphafold_bytes(accession: str) -> Optional[bytes]:
     """Fetch the latest AlphaFold-DB PDB for a UniProt accession.
 
@@ -59,42 +167,63 @@ def _fetch_alphafold_bytes(accession: str) -> Optional[bytes]:
     """
     if not _AF_ACCESSION_RE.match(accession or ""):
         return None
-    import requests  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
     try:
-        api = requests.get(
+        api_status, api_bytes, api_fallback = _bounded_alphafold_get(
             alphafold_api_url(accession),
             timeout=8,
-            headers={"User-Agent": "ranomics-tools-hub/preflight"},
+            max_bytes=_AF_MAX_METADATA_BYTES,
         )
     except Exception as exc:  # noqa: BLE001 - any network failure
         logger.warning("alphafold fetch metadata failed for %s: %s",
                        accession, exc)
         return None
-    if api.status_code != 200:
-        logger.info("alphafold metadata %s returned HTTP %d",
-                    accession, api.status_code)
+    if api_status != 200:
+        if api_status is not None:
+            logger.info("alphafold metadata %s returned HTTP %d",
+                        accession, api_status)
         return None
     try:
-        meta_list = api.json()
+        if api_bytes is not None:
+            meta_list = json.loads(api_bytes.decode("utf-8"))
+        elif api_fallback is not None:
+            meta_list = api_fallback.json()
+        else:
+            return None
         pdb_url = meta_list[0]["pdbUrl"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError) as exc:
         logger.warning("alphafold metadata %s shape unexpected: %s",
                        accession, exc)
         return None
+    finally:
+        if api_fallback is not None:
+            close_fn = getattr(api_fallback, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    if not _is_valid_alphafold_url(pdb_url):
+        logger.warning("alphafold metadata %s returned disallowed pdbUrl: %r",
+                       accession, pdb_url)
+        return None
     try:
-        pdb = requests.get(
-            pdb_url, timeout=20,
-            headers={"User-Agent": "ranomics-tools-hub/preflight"},
+        pdb_status, pdb_bytes, _ = _bounded_alphafold_get(
+            pdb_url,
+            timeout=20,
+            max_bytes=_AF_MAX_PDB_BYTES,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("alphafold fetch pdb failed for %s: %s",
                        accession, exc)
         return None
-    if pdb.status_code != 200:
-        logger.info("alphafold pdb fetch %s returned HTTP %d",
-                    accession, pdb.status_code)
+    if pdb_status != 200:
+        if pdb_status is not None:
+            logger.info("alphafold pdb fetch %s returned HTTP %d",
+                        accession, pdb_status)
         return None
-    return pdb.content
+    return pdb_bytes
 
 
 def job_preflight_for_display(inputs) -> Optional[dict]:

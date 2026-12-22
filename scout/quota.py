@@ -78,24 +78,26 @@ def _get_service_client():
 
 
 def _resolve_user_id(email: str) -> Optional[str]:
-    """Resolve the Supabase auth user id for the given email.
+    """Resolve the Supabase auth user id for the given email via filtered lookup.
 
     Returns None if the user cannot be found or the service client is not
-    configured. List-and-filter is fine at Wave-0 cohort size; move to a
-    stored function when user counts climb.
+    configured.
     """
+    if not email:
+        return None
     client = _get_service_client()
     if client is None:
         return None
     try:
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
+        from shared.auth import find_auth_user_by_email  # noqa: PLC0415
 
-        for user in list_all_auth_users(client):
-            candidate = getattr(user, "email", None) or (
-                user.get("email") if isinstance(user, dict) else None
-            )
-            if candidate and candidate.lower() == email.lower():
-                return getattr(user, "id", None) or user.get("id")
+        user = find_auth_user_by_email(client, email)
+        if user is None:
+            return None
+        uid = getattr(user, "id", None) or (
+            user.get("id") if isinstance(user, dict) else None
+        )
+        return str(uid) if uid else None
     except Exception:
         logger.warning("Could not resolve Supabase user id.", exc_info=True)
     return None

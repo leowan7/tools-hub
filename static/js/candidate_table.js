@@ -56,11 +56,42 @@
     try {
       var raw = sessionStorage.getItem(storageKey(scope));
       var arr = raw ? JSON.parse(raw) : [];
-      // Coerce any legacy bare-int entries to {j,i} refs (j unknown → null).
-      return arr.map(function (e) {
-        if (e && typeof e === 'object') return { j: e.j != null ? String(e.j) : null, i: e.i };
-        return { j: null, i: e };
-      });
+      if (!Array.isArray(arr)) return [];
+      // Coerce any legacy bare-int entries to {j,i} refs (j unknown → null),
+      // dropping malformed or negative indices so tampered storage cannot
+      // inject non-numeric labels into the shortlist modal.
+      var out = [];
+      for (var n = 0; n < arr.length; n++) {
+        var e = arr[n];
+        var jVal = null;
+        var rawI = e;
+        if (e && typeof e === 'object') {
+          jVal = e.j != null ? String(e.j) : null;
+          rawI = e.i;
+        }
+        var idx = -1;
+        if (typeof rawI === 'number') {
+          if (Number.isSafeInteger(rawI) && rawI >= 0) {
+            idx = rawI === 0 ? 0 : rawI;
+          }
+        } else if (typeof rawI === 'string' && rawI.length > 0) {
+          var allDigits = true;
+          for (var d = 0; d < rawI.length; d++) {
+            var cc = rawI.charCodeAt(d);
+            if (cc < 48 || cc > 57) {
+              allDigits = false;
+              break;
+            }
+          }
+          if (allDigits) {
+            var parsed = Number(rawI);
+            if (Number.isSafeInteger(parsed) && parsed >= 0) idx = parsed;
+          }
+        }
+        if (idx < 0) continue;
+        out.push({ j: jVal, i: idx });
+      }
+      return out;
     } catch (_) { return []; }
   }
 
@@ -510,13 +541,13 @@
       var btn = e.target.closest('.view3d-btn');
       if (!btn) return;
       var idx       = btn.dataset.idx;
-      var viewerRow = document.getElementById('viewer-row-' + idx);
+      var viewerRow = document.getElementById('viewer-row-' + scope + '-' + idx);
       if (!viewerRow) return;
       var opening = viewerRow.style.display === 'none';
       viewerRow.style.display = opening ? '' : 'none';
       btn.textContent = opening ? 'Hide 3D' : 'View 3D';
       if (opening) {
-        var viewerId = 'mol-viewer-' + idx;
+        var viewerId = 'mol-viewer-' + scope + '-' + idx;
         // Defer one frame so the just-unhidden row has been laid out
         // before Mol* measures its container. Constructing against a
         // 0x0 (still-collapsing) container yields a blank canvas.
@@ -690,16 +721,19 @@
 
     var list = modal.querySelector('.shortlist-review');
     if (list) {
+      list.textContent = '';
       if (sl.length === 0) {
         // The button is no longer `disabled` (Phase 5.2), so the modal is
         // reachable with nothing starred. An empty <ul> under a
         // "Shortlisted candidates:" heading reads as a rendering fault; say
         // what happened instead.
-        list.innerHTML =
-          '<li>Nothing starred yet. Close this and star the designs you '
-          + 'want to send, or use Select all above the table.</li>';
+        var emptyLi = document.createElement('li');
+        emptyLi.textContent =
+          'Nothing starred yet. Close this and star the designs you '
+          + 'want to send, or use Select all above the table.';
+        list.appendChild(emptyLi);
       } else {
-        list.innerHTML = sl.map(function (r) {
+        sl.forEach(function (r) {
           var label = 'Candidate ' + (r.i + 1);
           // "sub-job" is a CAMPAIGN/TARGET word. Those tables interleave
           // rows from several jobs, so the id disambiguates; a single-job
@@ -708,8 +742,10 @@
           // `refsInput`, which stopped identifying scope the moment A91 gave
           // job mode a refs input of its own.
           if (!singleJob && r.j) label += ' · sub-job ' + String(r.j).slice(0, 8);
-          return '<li>' + label + '</li>';
-        }).join('');
+          var li = document.createElement('li');
+          li.textContent = label;
+          list.appendChild(li);
+        });
       }
     }
 
@@ -741,6 +777,12 @@
   };
 
   // ─── Boot ────────────────────────────────────────────────────────────────
+
+  // Guard global document/window listeners when candidate_table.html emits
+  // this script more than once on a multi-table page. Early return keeps
+  // the two listener blocks below at exact 2-space indent.
+  if (window.__candTableInit) return;
+  window.__candTableInit = true;
 
   document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('[data-cand-table-id]').forEach(initTable);

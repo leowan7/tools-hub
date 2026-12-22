@@ -1,7 +1,7 @@
 name: Deploy Modal pipeline apps
 
-# Deploys the five composite pipeline apps (one Modal deploy per matrix job):
-#   bindcraft, boltzgen, pxdesign, rfantibody, rfdiffusion
+# Deploys the six composite pipeline apps (one Modal deploy per matrix job):
+#   bindcraft, boltzgen, boltzgen_turbo, pxdesign, rfantibody, rfdiffusion
 #   app:   infrastructure/modal/<app>_app.py
 #   image: docker/<app>/Dockerfile.modal
 #
@@ -56,6 +56,7 @@ jobs:
         app:
           - bindcraft
           - boltzgen
+          - boltzgen_turbo
           - pxdesign
           - rfantibody
           - rfdiffusion

@@ -203,11 +203,11 @@
         {% if has_next or has_prev %}
           <div class="wallet-tx-pagination">
             {% if has_prev %}
-              <a class="btn-secondary" href="?{% if filter_kind %}kind={{ filter_kind }}&{% endif %}page={{ page - 1 }}">&larr; Newer</a>
+              <a class="btn-secondary" href="?{% if filter_kind %}kind={{ filter_kind | urlencode }}&{% endif %}page={{ page - 1 }}">&larr; Newer</a>
             {% endif %}
             <span class="wallet-tx-pagination-page">Page {{ page or 1 }}</span>
             {% if has_next %}
-              <a class="btn-secondary" href="?{% if filter_kind %}kind={{ filter_kind }}&{% endif %}page={{ (page or 1) + 1 }}">Older &rarr;</a>
+              <a class="btn-secondary" href="?{% if filter_kind %}kind={{ filter_kind | urlencode }}&{% endif %}page={{ (page or 1) + 1 }}">Older &rarr;</a>
             {% endif %}
           </div>
         {% endif %}

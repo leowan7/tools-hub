@@ -114,13 +114,36 @@ def safe_next(value: str | None, fallback: str = "/") -> str:
 
 
 def _client_ip() -> str | None:
-    return (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.remote_addr)
+    import ipaddress  # noqa: PLC0415
+    from shared.metrics import _client_ip as _metrics_client_ip  # noqa: PLC0415
+
+    raw = (_metrics_client_ip() or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return None
 
 
 def _start_session(email: str, user_id: str | None, props: dict | None = None) -> None:
-    """Sign the browser in and log a ``login`` user_event."""
-    session["user_email"] = email
+    """Sign the browser in, rotate session state, and log a ``login`` user_event."""
+    new_email = (email or "").strip().lower()
+    prior_email = (session.get("user_email") or "").strip().lower()
+    same_or_anon = (not prior_email) or (prior_email == new_email)
+    anon_session_id = session.get("anon_session_id") if same_or_anon else None
+    scout_anon_id = session.get("scout_anon_id") if same_or_anon else None
+    # Clear prior session keys (including CSRF tokens and any stale user_id)
+    # to prevent session fixation and cross-account bleed. Keep anonymous
+    # analytics and mid-flow Scout continuity ONLY when transitioning from
+    # anonymous or re-signing into the same account; switching accounts clears
+    # them so Account B never inherits Account A's anonymous Scout jobs.
+    session.clear()
+    if anon_session_id:
+        session["anon_session_id"] = anon_session_id
+    if scout_anon_id:
+        session["scout_anon_id"] = scout_anon_id
+    session["user_email"] = new_email
     if user_id:
         session["user_id"] = user_id
     try:
@@ -244,15 +267,14 @@ def signup():
     honeypot = request.form.get("website", "").strip()
     token = request.form.get("signup_token", "")
     terms_accepted = request.form.get("terms_accepted") == "on"
-    client_ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                 or request.remote_addr)
+    client_ip = _client_ip()
     user_agent = request.headers.get("User-Agent")
 
     # Password-pair check runs before register_user so the user sees
     # this error without re-typing their email. The
     # honeypot / timing checks still happen below — confirmation
     # mismatch is a UX problem, not a junk-filter problem.
-    if password and password2 and password != password2:
+    if password and password != password2:
         _log_signup_failed("password_mismatch", email)
         return render_template(
             "login.html",

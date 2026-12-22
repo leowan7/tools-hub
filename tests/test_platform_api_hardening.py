@@ -112,7 +112,7 @@ def test_dispatch_webhook_bakes_delivery_id_into_payload(monkeypatch, inline_dis
         status_code = 200
         text = "ok"
 
-    def _fake_post(url, data, headers, timeout, allow_redirects):
+    def _fake_post(url, data, headers, timeout, allow_redirects, **kwargs):
         captured["body"] = data
         captured["url"] = url
         return _FakeResp()
@@ -1393,7 +1393,7 @@ def test_dispatch_webhook_grafts_owner_user_id_into_payload(monkeypatch, inline_
 
     captured = {}
 
-    def _fake_post(url, data, headers, timeout, allow_redirects):
+    def _fake_post(url, data, headers, timeout, allow_redirects, **kwargs):
         captured["body"] = data
         return _FakeResp()
 
@@ -1452,7 +1452,7 @@ def test_dispatch_once_signs_with_per_tenant_secret(monkeypatch):
         status_code = 200
         text = "ok"
 
-    def _fake_post(url, data, headers, timeout, allow_redirects):
+    def _fake_post(url, data, headers, timeout, allow_redirects, **kwargs):
         captured["body"] = data
         captured["sig"] = headers["X-Ranomics-Signature"]
         return _FakeResp()
