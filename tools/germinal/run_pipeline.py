@@ -495,6 +495,50 @@ def install_hosted_configs() -> None:
         _fail("preflight", "configs", f"no .yaml files under {CONFIGS_SRC}")
 
 
+TARGET_NAME_IN_CONTAINER = "hosted_target"
+
+
+def clear_cached_starting_complexes(germinal_root: Path | None = None) -> int:
+    """Remove any cached ``hosted_target_*.pdb`` starting complexes on disk.
+
+    Upstream ``germinal/utils/config.py:155-173`` constructs
+    ``<pdb_dir>/<target_name>_<cdr_str>_<type>.pdb`` and SKIPS
+    ``create_starting_structure`` whenever that path already exists. Because
+    ``write_target_config`` uses the fixed ``TARGET_NAME_IN_CONTAINER`` and
+    Modal reuses warm containers across invocations, leaving that file in
+    ``/opt/germinal/pdbs/`` would make a second job silently design against
+    the first job's target structure. Shipped templates such as ``nb.pdb``
+    are never touched.
+    """
+    root = germinal_root if germinal_root is not None else GERMINAL_ROOT
+    pdb_dir = root / "pdbs"
+    if not pdb_dir.is_dir():
+        return 0
+    removed = 0
+    prefix = f"{TARGET_NAME_IN_CONTAINER}_"
+    for path in pdb_dir.glob(f"{prefix}*.pdb"):
+        if path.is_file():
+            try:
+                path.unlink()
+                removed += 1
+            except OSError as exc:
+                logger.warning("could not remove cached starting complex %s: %s", path, exc)
+    return removed
+
+
+def reset_work_dir(work_dir: Path | None = None) -> Path:
+    """Recreate an empty ``work_dir`` so warm containers never leak prior runs.
+
+    Without clearing ``WORK_DIR`` before each run, ``_ship_raw`` would archive
+    a previous job's ``results/`` directory from the same warm Modal container.
+    """
+    target = work_dir if work_dir is not None else WORK_DIR
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def write_target_config(pdb_path: Path, hotspots: str) -> None:
     """Write configs/target/hosted.yaml for this job.
 
@@ -510,7 +554,7 @@ def write_target_config(pdb_path: Path, hotspots: str) -> None:
     dest.write_text(
         "# @package target\n"
         "# Written per job by tools/germinal/run_pipeline.py. Not checked in.\n"
-        'target_name: "hosted_target"\n'
+        f'target_name: "{TARGET_NAME_IN_CONTAINER}"\n'
         f'target_pdb_path: "{pdb_path}"\n'
         f'target_chain: "{TARGET_CHAIN_IN_CONTAINER}"\n'
         f'binder_chain: "{BINDER_CHAIN_IN_CONTAINER}"\n'
@@ -716,26 +760,41 @@ def _sweep_designs_unlocked(
     return new
 
 
-def read_failure_counts(experiment: str) -> dict[str, int]:
+def read_failure_counts(experiment: str, work_dir: Path | None = None) -> dict[str, int]:
     """Why trajectories were rejected, from germinal's own failure_counts.csv.
 
     This is what turns "0 designs" from an unexplained outcome into an
     answerable one, and a zero-accept run is a NORMAL outcome on this tool
     (upstream reports roughly one passing design per GPU hour), so the reason
     matters as much as the count.
+
+    Upstream ``germinal/utils/io.py:473-493`` writes ``failure_counts.csv`` in
+    WIDE format via pandas ``to_csv(..., index=False)``: the header row carries
+    failure reason names (e.g. ``Trajectory_logits_pLDDT,Trajectory_Clashes``)
+    and the data row carries their counts (e.g. ``1,2``). Parsing with
+    ``csv.DictReader`` handles both 1-column and multi-column files; the prior
+    2-column ``csv.reader`` loop silently returned ``{}`` on 1-column files and
+    misread numeric values as keys on multi-column files.
     """
-    path = WORK_DIR / "results" / experiment / "failure_counts.csv"
+    base = work_dir if work_dir is not None else WORK_DIR
+    path = base / "results" / experiment / "failure_counts.csv"
     counts: dict[str, int] = {}
-    if not path.is_file():
+    if not path.is_file() or path.stat().st_size == 0:
         return counts
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
-            for row in csv.reader(fh):
-                if len(row) >= 2:
-                    try:
-                        counts[row[0].strip()] = int(float(row[1]))
-                    except (TypeError, ValueError):
+            for row in csv.DictReader(fh):
+                for key, raw in row.items():
+                    if not key:
                         continue
+                    name = key.strip()
+                    if not name or raw is None or not str(raw).strip():
+                        continue
+                    try:
+                        val = int(float(str(raw).strip()))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    counts[name] = counts.get(name, 0) + val
     except (OSError, csv.Error) as exc:
         logger.warning("could not read failure counts: %s", exc)
     return counts
@@ -766,7 +825,8 @@ def main() -> None:
 
     send_heartbeat(webhook_url, job_id, "preflight", 0, designs_total)
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    reset_work_dir()
+    clear_cached_starting_complexes()
     target_pdb = WORK_DIR / "target.pdb"
     download_target(payload.get("input_presigned_url", ""), target_pdb)
     target_chain = target_chain_of(job_spec)
@@ -825,6 +885,7 @@ def main() -> None:
     finally:
         stop.set()
         watcher.join(timeout=10)
+        clear_cached_starting_complexes()
 
     # One last sweep AFTER the process exits: the final design can land between
     # the last periodic sweep and the exit, and the watcher is stopped by then.

@@ -4,14 +4,23 @@
 # upstream's run configs land their keys at the TOP level -- which is why CLI
 # overrides are `weights_beta=0.3` and not `run.weights_beta=0.3`.
 #
-# Derived from upstream's configs/run/vhh.yaml. Every key here carries its
-# reason and everything unlisted is inherited unchanged, so this file stays
-# diffable against upstream rather than becoming a 137-line fork. Three of the
-# keys below -- multi_relax, save_design_trajectory_plots and
-# save_design_animations -- hold upstream's own value and are PINNED rather
+# Derived from upstream's configs/run/vhh.yaml via explicit Hydra `defaults`
+# inheritance (`vhh` BEFORE `_self_`). Without `defaults`, passing
+# `run=vhh_hosted` REPLACES `configs/config.yaml`'s `run: vhh` instead of
+# inheriting it, dropping the base keys from configs/run/vhh.yaml
+# (`cdr_lengths`, `fw_lengths`, loss weights, AbMPNN settings, etc.) and
+# crashing `initialize_germinal_run` on `cdr_lengths = None`. Listing `vhh` first and `_self_` second merges
+# upstream's full VHH config and then applies the hosted overrides below, so
+# this file stays diffable against upstream rather than becoming a 137-line
+# fork. Three of the keys below -- multi_relax, save_design_trajectory_plots
+# and save_design_animations -- hold upstream's own value and are PINNED rather
 # than changed: a config edit must not be able to reach a path this fork does
 # not implement, and the plots are the only artefact that explains a failed
 # trajectory. The rest differ from upstream.
+
+defaults:
+  - vhh
+  - _self_
 
 # ---- Licence-forced, not tuning ----
 

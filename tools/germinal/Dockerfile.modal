@@ -61,9 +61,8 @@ ARG GERMINAL_SHA=1e1c1a5b79884ae45abae030c9df90d9423a990a
 # openmm_relax. Leo approved the pin on 2026-12-16; that is an approval of the
 # pin, not a legal opinion.
 #
-# The production BindCraft image in llm-proteinDesigner clones this same repo
-# UNPINNED and is being pinned to this same SHA separately. If that pin lands on
-# a different commit, these two must be reconciled -- they are the same
+# The production BindCraft image in docker/bindcraft/Dockerfile.modal pins this
+# same SHA. If that pin moves, keep both reconciled -- they are the same
 # dependency.
 ARG FREEBINDCRAFT_SHA=5a469149aae943139b47ac9c61eb1f8818c4a939
 
@@ -76,12 +75,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
     # wrapper so it applies to the AbMPNN child process too, which is spawned
     # and does not inherit a wrapper-local export.
     XLA_PYTHON_CLIENT_PREALLOCATE=false \
-    XLA_CLIENT_MEM_FRACTION=0.5
+    XLA_CLIENT_MEM_FRACTION=0.5 \
+    # Prefer native CUDA 12 over OpenCL for OpenMM relaxation (matching
+    # docker/bindcraft/Dockerfile.modal). FreeBindCraft's openmm_relax defaults
+    # to ['OpenCL', 'CUDA'] when unset.
+    OPENMM_PLATFORM_ORDER=CUDA,OpenCL \
+    OPENMM_DEFAULT_PLATFORM=CUDA
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates build-essential \
+        ocl-icd-libopencl1 \
         python3.10 python3.10-dev python3.10-distutils python3-pip \
     && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/OpenCL/vendors \
+    && echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd \
     && ln -sf /usr/bin/python3.10 /usr/local/bin/python \
     && ln -sf /usr/bin/python3.10 /usr/local/bin/python3
 
@@ -100,6 +107,13 @@ RUN git init /opt/freebindcraft \
     && git -C /opt/freebindcraft remote add origin https://github.com/cytokineking/FreeBindCraft.git \
     && git -C /opt/freebindcraft fetch --depth 1 origin ${FREEBINDCRAFT_SHA} \
     && git -C /opt/freebindcraft checkout FETCH_HEAD \
+    # Ensure shape-complementarity (sc) and side-chain repacker (FASPR) binaries
+    # are executable so pr_alternative_utils never silently falls back to a
+    # hardcoded 0.70 shape-complementarity placeholder.
+    && chmod +x /opt/freebindcraft/functions/sc /opt/freebindcraft/functions/FASPR \
+    # Remove unlicensed DAlphaBall.gcc from the FreeBindCraft checkout too,
+    # matching the removal of /opt/germinal/params/DAlphaBall.gcc below.
+    && rm -f /opt/freebindcraft/functions/DAlphaBall.gcc \
     # Carry the MIT licence text with the code we actually use. CC BY and MIT
     # both require the notice to travel; this is the notice for the two modules
     # copied below.
@@ -149,7 +163,53 @@ RUN python -m pip install \
 # FreeBindCraft's replacement stack. openmm replaces FastRelax, freesasa and
 # biopython replace the SASA and interface analysis, pdbfixer is what
 # openmm_relax uses to add hydrogens.
-RUN python -m pip install "openmm==8.2.0" "pdbfixer==1.10" "freesasa==2.2.1"
+#
+# pdbfixer comes from a GIT SHA, which is what upstream itself pins: at
+# FreeBindCraft 5a469149aae943139b47ac9c61eb1f8818c4a939,
+# installation/linux-cuda12-requirements.txt:115 reads
+# pdbfixer @ git+https://github.com/openmm/pdbfixer.git@5e658a4f...
+# This line previously read "pdbfixer==1.10", which is not a release that has
+# ever existed: pdbfixer has had exactly ONE PyPI release in its history,
+# 1.12.0. The build could not resolve it and died on this step. 1.10 was not
+# invented, which is the reusable part: pdbfixer DOES carry a git tag v1.10
+# (c83d125f4), and v1.11 and v1.8.1 besides. A git tag was read as a PyPI
+# version for a project that publishes only one version to PyPI. Check that a
+# version you are about to pin exists ON THE INDEX, not just in the history.
+#
+# PyPI's 1.12.0 is NOT a substitute for that SHA. The SHA is one commit ahead
+# of it -- "Fix position of added OXT atom (#347)" -- and that commit changes
+# pdbfixer/pdbfixer.py:717 from
+#     newPositions.append((atomPositions['O']+2*v)*unit.nanometer)
+# to the same line with -2*v, read at both refs. openmm_relax
+# (functions/pr_alternative_utils.py::openmm_relax in the FreeBindCraft tree)
+# calls findMissingAtoms then addMissingAtoms on every structure it relaxes,
+# and that seeds OXT on any chain terminus lacking one, so the PyPI release
+# would place that atom on the wrong side of the carboxylate and relax from a
+# different structure than upstream's own environment does. Both setup.py files
+# report __version__ = '1.12.0', so the version string cannot tell them apart.
+# A SHA is also the only form of this pin that cannot drift: a ceiling such as
+# "pdbfixer<2" would let a rebuild swap the code under openmm_relax with no
+# diff in this repo, and designs either side of that rebuild would not be
+# comparable. git is installed at the apt layer above for the FreeBindCraft
+# clone and is what resolves this.
+#
+# install_requires at that SHA is numpy and openmm >= 8.2 (plus legacy-cgi on
+# 3.13+, and this image is Python 3.10).
+#
+# openmm[cuda12]==8.6.1 matches FreeBindCraft's exact upstream pin at
+# installation/linux-cuda12-requirements.txt:106-107 (which installs both
+# openmm==8.6.1 and OpenMM-CUDA-12==8.6.1, supplying libOpenMMCUDA.so). Bare
+# PyPI openmm==8.2.0 ships NO CUDA platform plugin, and FreeBindCraft's
+# openmm_relax(use_gpu_relax=True) tries ONLY GPU platforms (CUDA/OpenCL) with
+# no CPU fallback, so bare 8.2.0 would fail every relaxation call. Both openmm
+# 8.6.1 and openmm-cuda-12 8.6.1 publish cp310/py3 manylinux_2_34 wheels
+# (compatible with Ubuntu 22.04 glibc 2.35), and every nvidia-*-cu12 wheel
+# openmm-cuda-12 requires is already installed by torch + jax[cuda12_pip]
+# above. ocl-icd-libopencl1 + nvidia.icd are also installed at the apt layer
+# for OpenCL fallback. freesasa==2.2.1 is upstream's own pin (:36), unchanged.
+RUN python -m pip install "openmm[cuda12]==8.6.1" \
+        "pdbfixer @ git+https://github.com/openmm/pdbfixer.git@5e658a4fb8d2b90d65ca8408c845cbf104ce7099" \
+        "freesasa==2.2.1"
 
 # certifi at or above requirements.txt's floor, which exists because of the
 # eMudhra key compromise of October 2026: of the four emSign roots, only G1 is
@@ -162,8 +222,10 @@ RUN python -m pip install --no-cache-dir "certifi==2026.11.20"
 # colabfold is installed for its MSA client only; upstream's setup notes say to
 # ignore its dependency errors. The chai backend touches no MSA code at all,
 # which is one of three reasons this fork uses chai -- so this install exists
-# to satisfy germinal's unconditional top-level imports, not to be used.
-RUN python -m pip install --no-deps colabfold
+# to satisfy germinal's unconditional top-level imports, not to be used. Pinned
+# so rebuilds cannot silently float to a release that breaks Python 3.10 or
+# top-level imports.
+RUN python -m pip install --no-deps "colabfold==1.6.3"
 
 # ---------------------------------------------------------------------------
 # PATCH SERIES — the licence fork
@@ -217,14 +279,17 @@ RUN cd /opt/germinal \
     && rm params.tar \
     && test -f params/params_model_1_multimer_v3.npz
 
-# Chai fetches its checkpoints on first run_inference into its own cache. A
-# Modal container must not depend on outbound network mid-run, and a cold first
-# trajectory would otherwise pay the download on billed GPU time, so warm the
-# cache now. CHAI_DOWNLOADS_DIR is set so the warmed cache and the runtime cache
-# are the same directory.
+# Chai fetches its checkpoints (~6.98 GB total: conformers, 6 models_v2 .pt
+# components, and traced ESM2-3B) on first run_inference into CHAI_DOWNLOADS_DIR.
+# A Modal container must not depend on outbound network mid-run, and a cold
+# first trajectory would otherwise pay the download on billed GPU time, so warm
+# all 8 artifacts into CHAI_DOWNLOADS_DIR at build time using chai_lab's own
+# download helpers. Pre-create models_v2/ and esm/ because FileLock opens its
+# .download_lock file before download_if_not_exists calls parent.mkdir().
 ENV CHAI_DOWNLOADS_DIR=/opt/chai_downloads
-RUN mkdir -p ${CHAI_DOWNLOADS_DIR} \
-    && python -c "import chai_lab.chai1 as c; print('chai import ok', c.__file__)"
+RUN mkdir -p ${CHAI_DOWNLOADS_DIR}/models_v2 ${CHAI_DOWNLOADS_DIR}/esm \
+    && python -c "from chai_lab.utils.paths import cached_conformers, chai1_component, download_if_not_exists, downloads_path; from chai_lab.data.dataset.embeddings.esm import ESM_URL; cached_conformers.get_path(); [chai1_component(k) for k in ('feature_embedding.pt', 'bond_loss_input_proj.pt', 'token_embedder.pt', 'trunk.pt', 'diffusion_module.pt', 'confidence_head.pt')]; download_if_not_exists(ESM_URL, downloads_path / 'esm/traced_sdpa_esm2_t36_3B_UR50D_fp16.pt'); print('chai checkpoints warmed in', downloads_path)" \
+    && rm -f ${CHAI_DOWNLOADS_DIR}/*.download_lock ${CHAI_DOWNLOADS_DIR}/*/*.download_lock
 
 # ---------------------------------------------------------------------------
 # Wrapper
