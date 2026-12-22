@@ -22,7 +22,9 @@ import csv
 import datetime
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,7 @@ import tempfile
 import time
 from glob import glob
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 # pipeline_normalize.py is mounted alongside this script at /opt by
 # infrastructure/modal/rfdiffusion_app.py. Adding /opt to sys.path makes
@@ -74,25 +77,85 @@ IPAE_THRESHOLD = 10.0
 # Startup diagnostics
 # ===========================================================================
 
+_ALLOWED_CHECKPOINTS = frozenset(
+    {"Base_ckpt.pt", "Complex_base_ckpt.pt", "ActiveSite_ckpt.pt"}
+)
+_REDACTED_SUBPROC_ENV_KEYS = frozenset(
+    {"WEBHOOK_HMAC_SECRET", "JOB_TOKEN", "WEBHOOK_URL", "JOB_PAYLOAD"}
+)
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_url(url: str) -> str:
+    """Redact query string and webhook bearer token segment for safe logging."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _redact_text(text: str) -> str:
+    """Strip presigned query strings and webhook tokens from exception text."""
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
+def _download_target_with_ext(input_url: str, work_dir: str) -> str:
+    """Download target preserving .cif/.mmcif extension (including content sniff)."""
+    path_lower = urlsplit(str(input_url or "")).path.lower()
+    ext = ".cif" if path_lower.endswith((".cif", ".mmcif")) else ".pdb"
+    raw_target = os.path.join(work_dir, f"target_raw{ext}")
+    download_input(input_url, raw_target)
+    if ext == ".pdb":
+        try:
+            with open(raw_target, "r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(4096)
+            for ln in head.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("data_") or s.startswith("_atom_site."):
+                    cif_target = os.path.join(work_dir, "target_raw.cif")
+                    os.replace(raw_target, cif_target)
+                    return cif_target
+                break
+        except OSError:
+            pass
+    return raw_target
+
+
 def download_af2_weights():
     """Download AlphaFold2 multimer weights if not already present.
 
-    Weights are downloaded at startup rather than baked into the Docker image
-    to keep the image small (~8GB vs ~25GB). Downloads to COLABFOLD_CACHE_DIR
-    or falls back to the default ColabFold cache location.
+    Checks ColabFold's actual ``default_data_dir`` first (where Dockerfile.modal
+    bakes ``download_alphafold_params('alphafold2_multimer_v3')``), then
+    ``COLABFOLD_CACHE_DIR``, before falling back to a runtime download.
     """
-    cache_dir = os.environ.get("COLABFOLD_CACHE_DIR", "/opt/colabfold_weights")
-    params_dir = os.path.join(cache_dir, "params")
-    marker_file = os.path.join(params_dir, "params_model_1_multimer_v3.npz")
+    marker_name = "params_model_1_multimer_v3.npz"
+    candidate_dirs: list[str] = []
+    try:
+        from colabfold.download import default_data_dir  # noqa: PLC0415
 
-    if os.path.exists(marker_file):
-        logger.info("AF2 weights already present at %s", params_dir)
-        return
+        candidate_dirs.append(str(default_data_dir))
+    except Exception:
+        pass
+    cache_dir = os.environ.get("COLABFOLD_CACHE_DIR", "/opt/colabfold_weights")
+    if cache_dir not in candidate_dirs:
+        candidate_dirs.append(cache_dir)
+
+    for d in candidate_dirs:
+        params_dir = os.path.join(d, "params")
+        if os.path.exists(os.path.join(params_dir, marker_name)):
+            logger.info("AF2 weights already present at %s", params_dir)
+            return
 
     logger.info("Downloading AF2 multimer weights to %s (this takes 3-5 min)...", cache_dir)
     os.makedirs(cache_dir, exist_ok=True)
-
-    # Set ColabFold cache env so it downloads to our target directory
     os.environ["COLABFOLD_CACHE"] = cache_dir
 
     try:
@@ -108,16 +171,25 @@ def download_af2_weights():
 # Smoke/mini_pilot — Layer 2 preflight + result serialization
 # ===========================================================================
 
-def _write_smoke_failure(bucket: str, check: str, detail: str) -> None:
+def _write_smoke_failure(
+    bucket: str,
+    check: str,
+    detail: str,
+    runtime_seconds: int | None = None,
+) -> None:
     """Write a structured preflight failure to SMOKE_RESULTS_PATH.
 
     See docs/SMOKE-TEST-SPEC.md Layer 2 — the orchestrator reads this file
     after the subprocess exits to classify the failure.
     """
-    payload = {
+    payload: dict = {
         "status": "FAILED",
         "error": {"bucket": bucket, "check": check, "detail": detail[:2000]},
+        "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = int(runtime_seconds)
+        payload["gpu_seconds"] = int(runtime_seconds)
     try:
         with open(SMOKE_RESULTS_PATH, "w") as fh:
             json.dump(payload, fh)
@@ -385,9 +457,8 @@ def run_smoke_tier(
     # A caller-supplied URL wins; otherwise the baked single-chain fixture.
     target_pdb = os.path.join(work_dir, "target.pdb")
     if input_url:
-        raw_target = os.path.join(work_dir, "target_raw.pdb")
-        download_input(input_url, raw_target)
-        logger.info("Smoke target from payload URL: %s", input_url)
+        raw_target = _download_target_with_ext(input_url, work_dir)
+        logger.info("Smoke target from payload URL: %s", _redact_url(input_url))
         # The webhook path sanitizes before RFdiffusion sees the structure;
         # a caller-supplied smoke target needs the same treatment, and it is
         # also what filters the structure down to the requested chains.
@@ -572,13 +643,18 @@ def run_smoke_tier(
                       "detail": f"got {len(candidates)}, expected {num_designs}"},
             "tier": tier,
             "gpu_seconds": int(time.time() - start),
+            "runtime_seconds": int(time.time() - start),
+            "provider_job_id": job_id,
         }
 
+    elapsed = int(time.time() - start)
     return {
         "status": "COMPLETED",
         "output": {"candidates": candidates},
         "tier": tier,
-        "gpu_seconds": int(time.time() - start),
+        "gpu_seconds": elapsed,
+        "runtime_seconds": elapsed,
+        "provider_job_id": job_id,
     }
 
 
@@ -862,6 +938,10 @@ def run_command(
     """Run a subprocess command with timeout and logging."""
     logger.info("Running: %s", " ".join(cmd[:6]) + ("..." if len(cmd) > 6 else ""))
     start = time.time()
+    base_env = os.environ if env is None else env
+    clean_env = {
+        k: v for k, v in base_env.items() if k not in _REDACTED_SUBPROC_ENV_KEYS
+    }
     try:
         result = subprocess.run(
             cmd,
@@ -869,7 +949,7 @@ def run_command(
             text=True,
             timeout=timeout,
             cwd=cwd,
-            env=env,
+            env=clean_env,
         )
     except subprocess.TimeoutExpired as exc:
         # subprocess.TimeoutExpired is a SubprocessError, NOT a
@@ -937,6 +1017,8 @@ def ship_raw_archive(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
     """
     import tarfile
 
+    abs_dest = os.path.abspath(dest)
+    tmp_dest = f"{abs_dest}.tmp.{os.getpid()}"
     try:
         if not work_dir or not os.path.isdir(work_dir):
             logger.warning(
@@ -948,7 +1030,6 @@ def ship_raw_archive(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
         # itself. RAW_ARCHIVE_PATH is outside every mkdtemp work dir we make,
         # but assert it rather than trust it: a future caller passing a
         # work_dir of "/tmp" would otherwise produce a self-referencing tar.
-        abs_dest = os.path.abspath(dest)
         abs_work = os.path.abspath(work_dir)
         if os.path.commonpath([abs_dest, abs_work]) == abs_work:
             logger.error(
@@ -957,11 +1038,10 @@ def ship_raw_archive(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
             )
             return
 
-        # Stream straight to a file. Never io.BytesIO: an in-memory tar costs
-        # ~3-4x the archive size in peak RSS, and an AF2 output tree runs to
-        # hundreds of MB.
-        with tarfile.open(abs_dest, "w:gz") as tf:
+        # Stream straight to a temp file then atomically rename into place.
+        with tarfile.open(tmp_dest, "w:gz") as tf:
             tf.add(abs_work, arcname=os.path.basename(abs_work.rstrip("/")) or "work")
+        os.replace(tmp_dest, abs_dest)
         logger.info(
             "Raw capture: archived %s -> %s (%.1f MB)",
             abs_work, abs_dest, os.path.getsize(abs_dest) / 1e6,
@@ -973,14 +1053,12 @@ def ship_raw_archive(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
         logger.error(
             "Raw capture failed (non-fatal): %s: %s", type(exc).__name__, exc,
         )
-        # A crash mid-write (e.g. ENOSPC) can leave a truncated but still-openable .tgz at
-        # the destination; the wrapper parks whatever exists. Remove the partial so a failed
-        # capture parks NOTHING rather than a tar that reports success but cannot be read.
-        try:
-            if os.path.exists(abs_dest):
-                os.remove(abs_dest)
-        except OSError:
-            pass
+        for partial in (tmp_dest, abs_dest):
+            try:
+                if os.path.exists(partial):
+                    os.remove(partial)
+            except OSError:
+                pass
 
 
 _WEBHOOK_OUTCOME_PATH = "/tmp/webhook_outcome.json"
@@ -1056,15 +1134,16 @@ def post_webhook(webhook_url: str, job_id: str, pod_id: str, payload: dict) -> N
             "Modal Secret 'ranomics-webhook' must be attached to the app."
         )
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, data=body_bytes, headers=headers, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
         resp.raise_for_status()
         _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
-        _record_webhook_outcome(False, f"{type(exc).__name__}: {exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 # ===========================================================================
@@ -1462,15 +1541,30 @@ def build_hydra_args(job_spec: dict, target_pdb_path: str) -> list[str]:
     binder_length = params.get("binder_length", {"min": 50, "max": 100})
     binder_min, binder_max = _resolve_binder_range(binder_length)
 
-    num_designs = params.get("num_designs", 10)
+    raw_num_designs = params.get("num_designs", 10)
+    if isinstance(raw_num_designs, bool):
+        raise ValueError(f"invalid num_designs: {raw_num_designs!r}")
+    try:
+        num_designs = int(raw_num_designs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid num_designs: {raw_num_designs!r}") from exc
+    if num_designs < 1 or num_designs > 1000:
+        raise ValueError(f"num_designs out of range [1, 1000]: {num_designs}")
 
     # Read actual residue range from PDB instead of hardcoding
     contig_str = build_contig_string(
         target_pdb_path, target_chains, binder_min, binder_max,
     )
 
-    # Same null hazard as noise_scale below: os.path.join rejects None.
-    checkpoint = params.get("checkpoint") or "Complex_base_ckpt.pt"
+    # Strict checkpoint allowlist (blocks path traversal, arbitrary torch.load
+    # pickle deserialization, and Hydra CLI override injection).
+    raw_checkpoint = params.get("checkpoint")
+    checkpoint = "Complex_base_ckpt.pt" if not raw_checkpoint else str(raw_checkpoint).strip()
+    if checkpoint not in _ALLOWED_CHECKPOINTS:
+        raise ValueError(
+            f"unsupported RFdiffusion checkpoint {checkpoint!r}; allowed: "
+            f"{sorted(_ALLOWED_CHECKPOINTS)}"
+        )
     ckpt_path = os.path.join(MODELS_DIR, checkpoint)
 
     # RFdiffusion injects noise at every denoising step. The default of
@@ -1495,7 +1589,11 @@ def build_hydra_args(job_spec: dict, target_pdb_path: str) -> list[str]:
     # rejects -- killing the run inside an already-billed GPU
     # container. A null means "unspecified", so treat it as absent.
     _raw_noise = params.get("noise_scale")
+    if isinstance(_raw_noise, bool):
+        raise ValueError(f"invalid noise_scale: {_raw_noise!r}")
     noise_scale = 0.0 if _raw_noise is None else float(_raw_noise)
+    if not math.isfinite(noise_scale):
+        raise ValueError(f"noise_scale must be finite; got {_raw_noise!r}")
 
     hydra_args = [
         f"inference.input_pdb={target_pdb_path}",
@@ -1801,7 +1899,9 @@ def _af2_env_with_jax_cache() -> dict:
     """
     cache_dir = "/root/.cache/jax"
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
+    env = {
+        k: v for k, v in os.environ.items() if k not in _REDACTED_SUBPROC_ENV_KEYS
+    }
     env["JAX_COMPILATION_CACHE_DIR"] = cache_dir
     env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
     env["JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"] = "0"
@@ -2259,8 +2359,6 @@ def main():
             shutil.rmtree(work_dir, ignore_errors=True)
 
     # ---- Legacy webhook path ----
-    download_af2_weights()
-
     webhook_url = os.environ.get("WEBHOOK_URL", "")
     job_id = os.environ.get("JOB_ID", "unknown")
     pod_id = os.environ.get("RUNPOD_POD_ID", os.environ.get("POD_ID", "unknown"))
@@ -2277,9 +2375,10 @@ def main():
     target_pdb = os.path.join(work_dir, "target.pdb")
 
     try:
-        # ----- Download input PDB -----
-        raw_target_pdb = os.path.join(work_dir, "target_raw.pdb")
-        download_input(input_url, raw_target_pdb)
+        download_af2_weights()
+
+        # ----- Download input structure (.pdb or .cif/.mmcif) -----
+        raw_target_pdb = _download_target_with_ext(input_url, work_dir)
 
         # ----- Sanitize input PDB (Bug 9 fix) -----
         # Strip waters/HETATM/altlocs/multi-model + drop residues with bad
@@ -2304,8 +2403,11 @@ def main():
             )
         except Exception as exc:
             logger.error("PDB sanitize failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"PDB sanitize failed: {exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -2318,9 +2420,14 @@ def main():
                 target_pdb, job_spec, rfdiff_output,
                 webhook_url=webhook_url, job_id=job_id,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             logger.error("RFdiffusion failed: %s", exc)
-            post_webhook(webhook_url, job_id, pod_id, {"error": f"RFdiffusion failed: {exc}"})
+            elapsed_s = int(time.time() - pipeline_start)
+            post_webhook(webhook_url, job_id, pod_id, {
+                "error": f"RFdiffusion failed: {exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
+            })
             return
 
         # ----- Stage 2: ProteinMPNN -----
@@ -2333,10 +2440,13 @@ def main():
             )
         except RuntimeError as exc:
             logger.error("ProteinMPNN failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"ProteinMPNN failed: {exc}",
                 "partial": True,
                 "backbone_count": len(backbone_pdbs),
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -2351,11 +2461,14 @@ def main():
             )
         except RuntimeError as exc:
             logger.error("AF2 validation failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"AF2 validation failed: {exc}",
                 "partial": True,
                 "backbone_count": len(backbone_pdbs),
                 "designed_count": len(designed_fastas),
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -2492,9 +2605,12 @@ def main():
         post_webhook(webhook_url, job_id, pod_id, result_payload)
 
     except Exception as exc:
-        logger.error("Pipeline failed: %s", exc)
+        logger.error("Pipeline failed: %s", _redact_text(str(exc)))
+        elapsed_s = int(time.time() - pipeline_start)
         post_webhook(webhook_url, job_id, pod_id, {
-            "error": f"Pipeline failed: {exc}",
+            "error": f"Pipeline failed: {_redact_text(str(exc))}",
+            "runtime_seconds": elapsed_s,
+            "runtime_minutes": round(elapsed_s / 60.0, 2),
         })
 
     finally:

@@ -49,9 +49,9 @@ about: dict = {
         ),
     ],
     "prerequisites": [
-        "Sequences for each polymer chain (protein / DNA / RNA).",
-        "For ligands: a CCD code (e.g. <code>CCD_ATP</code>), a bare SMILES "
-        "string, or a bundled <code>FILE_*.sdf</code> reference.",
+        "Sequences for each polymer chain (protein, DNA, or RNA).",
+        "For ligands: a CCD code (for example <code>CCD_ATP</code> or "
+        "<code>CCD_NAG_BMA_BGC</code>) or a bare SMILES string.",
     ],
     "inputs": [
         {

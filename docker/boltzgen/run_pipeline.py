@@ -32,6 +32,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -485,11 +486,13 @@ def run_smoke_tier(
 
     # ---- Stage 1: resolve target + re-index to CIF ----
     # A caller-supplied URL wins; otherwise the baked single-chain fixture.
-    target_input = os.path.join(work_dir, "target_input.pdb")
     if input_url:
+        _ext = ".cif" if urlparse(input_url).path.lower().endswith((".cif", ".mmcif")) else ".pdb"
+        target_input = os.path.join(work_dir, f"target_input{_ext}")
         download_input(input_url, target_input)
-        logger.info("Smoke target from payload URL: %s", input_url)
+        logger.info("Smoke target from payload URL: %s", _redact_url(input_url))
     else:
+        target_input = os.path.join(work_dir, "target_input.pdb")
         shutil.copy(SMOKE_TARGET_PDB, target_input)
         logger.info("Smoke target from baked fixture: %s", SMOKE_TARGET_PDB)
 
@@ -785,6 +788,26 @@ def _record_webhook_outcome(delivered: bool, detail: str) -> None:
         logger.error("Failed to write webhook outcome file: %s", exc)
 
 
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlparse(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunparse((parts.scheme, parts.netloc, path, "", "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _redact_text(text: str) -> str:
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
 def post_webhook(
     webhook_url: str, job_id: str, pod_id: str, payload: dict,
 ) -> None:
@@ -810,15 +833,16 @@ def post_webhook(
             "message": payload["error"],
         }
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, json=body, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
         resp.raise_for_status()
         _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
-        _record_webhook_outcome(False, f"{type(exc).__name__}: {exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 # ===========================================================================
@@ -1915,6 +1939,8 @@ def main():
                 job_spec_override=job_payload.get("job_spec") or {},
                 input_url=(job_payload.get("input_pdb_url") or ""),
             )
+            if isinstance(result, dict):
+                result.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
             with open(SMOKE_RESULTS_PATH, "w") as fh:
                 json.dump(result, fh)
             logger.info(
@@ -1978,8 +2004,8 @@ def main():
 
     # Determine input file extension from URL or default to .pdb
     input_ext = ".pdb"
-    input_url_path = urlparse(input_url).path
-    if input_url_path.endswith(".cif"):
+    input_url_path = urlparse(input_url).path.lower()
+    if input_url_path.endswith((".cif", ".mmcif")):
         input_ext = ".cif"
     target_input = os.path.join(work_dir, f"target_input{input_ext}")
 

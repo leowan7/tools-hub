@@ -36,6 +36,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -417,6 +418,77 @@ def archive_raw_outputs(work_dir: str, dest: str | None = None) -> None:
 # ===========================================================================
 
 
+_SENSITIVE_SUBPROC_ENV_KEYS = frozenset(
+    {"JOB_TOKEN", "WEBHOOK_URL", "JOB_PAYLOAD", "WEBHOOK_HMAC_SECRET"}
+)
+_OPENDDE_JOB_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+_OPENDDE_CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9]{1,4}$")
+_OPENDDE_CCD_LIGAND_RE = re.compile(r"^CCD_[A-Za-z0-9]{1,5}(?:_[A-Za-z0-9]{1,5}){0,31}$")
+
+
+def _clean_subproc_env() -> dict[str, str]:
+    """Return a copy of os.environ without hub secrets/tokens."""
+    return {
+        k: v for k, v in os.environ.items() if k not in _SENSITIVE_SUBPROC_ENV_KEYS
+    }
+
+
+def _validate_runtime_spec(spec: Any) -> str | None:
+    """Defense-in-depth validation of OpenDDE spec before writing input.json.
+
+    Blocks FILE_* ligand path reads, malformed CCD_ tokens, traversal job names,
+    and invalid chain IDs even on direct Modal invocations. Allows empty
+    ``sequences`` lists so minimal smoke-harness unit tests stay valid.
+    """
+    if not isinstance(spec, list) or not spec:
+        return "job_spec['spec'] is missing or not a non-empty list"
+    for ji, job in enumerate(spec):
+        if not isinstance(job, dict):
+            return f"spec[{ji}] must be an object"
+        name = job.get("name")
+        if name is not None:
+            if (
+                not isinstance(name, str)
+                or ".." in name
+                or not _OPENDDE_JOB_NAME_RE.fullmatch(name)
+            ):
+                return f"spec[{ji}]['name'] is invalid: {name!r}"
+        seqs = job.get("sequences")
+        if seqs is None:
+            continue
+        if not isinstance(seqs, list):
+            return f"spec[{ji}]['sequences'] must be a list"
+        for ei, entity in enumerate(seqs):
+            if not isinstance(entity, dict) or len(entity) != 1:
+                return f"spec[{ji}].sequences[{ei}] must be a single-key object"
+            (key, val), = entity.items()
+            if not isinstance(val, dict):
+                return f"spec[{ji}].sequences[{ei}].{key} must be an object"
+            ids = val.get("id")
+            if ids is not None:
+                if not isinstance(ids, list) or not all(
+                    isinstance(x, str) and _OPENDDE_CHAIN_ID_RE.fullmatch(x)
+                    for x in ids
+                ):
+                    return f"spec[{ji}].sequences[{ei}].{key} has invalid chain id(s)"
+            if key == "ligand":
+                raw = val.get("ligand")
+                if not isinstance(raw, str) or not raw.strip():
+                    return f"spec[{ji}].sequences[{ei}].ligand must be a non-empty string"
+                token = raw.strip()
+                if len(token) > 512:
+                    return f"spec[{ji}].sequences[{ei}].ligand exceeds 512 chars"
+                upper = token.upper()
+                if upper.startswith("FILE_"):
+                    return f"spec[{ji}].sequences[{ei}].ligand uses disallowed FILE_ prefix"
+                if upper.startswith("CCD_"):
+                    if not _OPENDDE_CCD_LIGAND_RE.fullmatch(token):
+                        return f"spec[{ji}].sequences[{ei}].ligand has invalid CCD code"
+                elif any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token):
+                    return f"spec[{ji}].sequences[{ei}].ligand contains invalid characters"
+    return None
+
+
 def run_opendde(
     input_json: Path, out_dir: Path, preset: str, sample: int, step: int, cycle: int
 ) -> int:
@@ -451,7 +523,13 @@ def run_opendde(
         cmd += ["--load_checkpoint_path", os.path.join(OPENDDE_ROOT, "checkpoint", CHECKPOINTS["abag"])]
     logger.info("opendde cmd: %s", " ".join(cmd))
     # Live-stream — never capture_output for long-running GPU subprocesses.
-    result = subprocess.run(cmd, stdout=sys.stdout, stderr=sys.stderr, check=False)
+    result = subprocess.run(
+        cmd,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        check=False,
+        env=_clean_subproc_env(),
+    )
     return result.returncode
 
 
@@ -470,8 +548,9 @@ def main() -> None:
         preset = "general"
 
     spec = job_spec.get("spec")
-    if not isinstance(spec, list) or not spec:
-        _fail("input", "spec", "job_spec['spec'] is missing or not a non-empty list")
+    spec_err = _validate_runtime_spec(spec)
+    if spec_err:
+        _fail("input", "spec", spec_err, runtime_seconds=int(time.time() - start))
 
     sample = int(job_spec.get("sample") or 1)
     step = int(job_spec.get("step") or 200)
@@ -516,7 +595,12 @@ def main() -> None:
                 # (runner/inference.py run_jobs at tag v2.0.0), so a non-zero
                 # exit can sit beside finished seeds. Deliver those.
                 if not structures:
-                    _fail("run", "opendde", f"opendde pred exited with code {rc}")
+                    _fail(
+                        "run",
+                        "opendde",
+                        f"opendde pred exited with code {rc}",
+                        runtime_seconds=int(time.time() - start),
+                    )
                 failed_seeds = seeds_without_output(spec, out_dir, structures)
                 n_failures += len(failed_seeds) * sample
                 logger.warning(

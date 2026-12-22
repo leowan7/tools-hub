@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 from flask import Blueprint, Response, g, jsonify, make_response, request
@@ -709,6 +711,68 @@ def get_experiment_quote(experiment_id: str):
 # ---------------------------------------------------------------------------
 
 
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_quote_expired(
+    valid_until: Any,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True if ``valid_until`` is set and has passed (fail-closed).
+
+    ``None`` means no expiration was posted and remains confirmable. Date-only
+    ``YYYY-MM-DD`` strings expire at ``23:59:59+00:00`` (matching
+    ``blueprints/admin.py``). Naive non-date timestamps, blank strings, and
+    unparseable values fail closed as expired.
+    """
+    if valid_until is None:
+        return False
+    now_utc = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    if isinstance(valid_until, datetime):
+        if valid_until.tzinfo is None:
+            return True
+        return valid_until.astimezone(timezone.utc) < now_utc
+    if isinstance(valid_until, date):
+        expiry = datetime(
+            valid_until.year,
+            valid_until.month,
+            valid_until.day,
+            23,
+            59,
+            59,
+            tzinfo=timezone.utc,
+        )
+        return expiry < now_utc
+    if isinstance(valid_until, str):
+        raw = valid_until.strip()
+        if not raw:
+            return True
+        if _DATE_ONLY_RE.match(raw):
+            try:
+                parsed_date = date.fromisoformat(raw)
+            except ValueError:
+                return True
+            expiry = datetime(
+                parsed_date.year,
+                parsed_date.month,
+                parsed_date.day,
+                23,
+                59,
+                59,
+                tzinfo=timezone.utc,
+            )
+            return expiry < now_utc
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        if dt.tzinfo is None:
+            return True
+        return dt.astimezone(timezone.utc) < now_utc
+    return True
+
+
 @platform_api_bp.post("/quotes/<quote_id>/confirm")
 @api_auth_required()
 def confirm_quote(quote_id: str):
@@ -735,6 +799,15 @@ def confirm_quote(quote_id: str):
             "The quote has no posted price yet. total_usd will populate once "
             "the scoping team finalises it; retry the confirm after that.",
             current_status=campaign.status,
+        )
+
+    if _is_quote_expired(campaign.quote_valid_until):
+        return _error(
+            409,
+            "quote_expired",
+            "This quote has expired. Contact the scoping team to issue an updated quote.",
+            current_status=campaign.status,
+            valid_until=campaign.quote_valid_until,
         )
 
     result = transition_api_status(

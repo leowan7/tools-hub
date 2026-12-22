@@ -740,8 +740,67 @@ def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
     smoke = raw_result.get("smoke_result")
 
     if isinstance(smoke, dict):
+        expected_job_id = str(raw_result.get("provider_job_id") or "").strip()
+        smoke_job_id = str(
+            smoke.get("provider_job_id") or smoke.get("job_id") or ""
+        ).strip()
+        if expected_job_id and smoke_job_id and smoke_job_id != expected_job_id:
+            return {
+                "status": "failed",
+                "result": None,
+                "gpu_seconds_used": None,
+                "exit_code": exit_code,
+                "error_bucket": "pipeline",
+                "error": (
+                    "stale smoke_result provider_job_id mismatch "
+                    f"(expected {expected_job_id}, got {smoke_job_id})"
+                ),
+            }
+
+    smoke_err = smoke.get("error") if isinstance(smoke, dict) else None
+    smoke_err_bucket = (
+        smoke_err.get("bucket") if isinstance(smoke_err, dict) else None
+    )
+    if raw_result.get("timed_out") is True or (
+        exit_code == 124 and smoke_err_bucket == "modal_timeout"
+    ):
+        gpu_s = None
+        if isinstance(smoke, dict):
+            gpu_s = (
+                smoke.get("runtime_seconds")
+                if smoke.get("runtime_seconds") is not None
+                else smoke.get("gpu_seconds")
+            )
+        if gpu_s is None:
+            gpu_s = raw_result.get("runtime_seconds")
+        return {
+            "status": "timeout",
+            "result": None,
+            "gpu_seconds_used": gpu_s,
+            "exit_code": exit_code or 124,
+            "error_bucket": smoke_err_bucket or "modal_timeout",
+            "error": _stringify_error(smoke_err) or "subprocess timed out",
+        }
+
+    if isinstance(smoke, dict):
         status_raw = str(smoke.get("status") or "").upper()
         if status_raw == "COMPLETED":
+            if exit_code != 0:
+                return {
+                    "status": "failed",
+                    "result": None,
+                    "gpu_seconds_used": (
+                        smoke.get("runtime_seconds")
+                        if smoke.get("runtime_seconds") is not None
+                        else smoke.get("gpu_seconds")
+                    ),
+                    "exit_code": exit_code,
+                    "error_bucket": "pipeline",
+                    "error": (
+                        "pipeline returned COMPLETED with non-zero "
+                        f"exit_code={exit_code}"
+                    ),
+                }
             # Two shapes land here:
             #   - Composite tools (mini_pilot legacy) nest results under
             #     ``smoke["output"]`` so the webhook path and the inline

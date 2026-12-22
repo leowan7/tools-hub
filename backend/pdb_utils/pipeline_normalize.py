@@ -165,21 +165,49 @@ class _PipelineSelect(Select):
 
     def accept_residue(self, residue):
         chain_id = residue.get_parent().get_id()
-        _, resnum, _ = residue.get_id()
-        return (chain_id, resnum) in self.keep_residues
+        return (chain_id, residue.get_id()) in self.keep_residues
 
     def accept_atom(self, atom):
         if not self.keep_hydrogens and atom.element == "H":
             return False
         residue = atom.get_parent()
         chain_id = residue.get_parent().get_id()
-        _, resnum, icode = residue.get_id()
         atom_name = atom.get_name().strip()
-        chosen = self.keep_atoms.get((chain_id, resnum, icode, atom_name))
+        chosen = self.keep_atoms.get((chain_id, residue.get_id(), atom_name))
         if chosen is None:
             return True
         atom_altloc = atom.get_altloc() or " "
         return atom_altloc == chosen
+
+
+def _rename_modres_atom(residue, atom, new_aname: str, new_elem: str) -> None:
+    """Rename a modified-residue atom (and any DisorderedAtom altlocs) safely."""
+    old_id = atom.get_id()
+    fullname = (
+        f" {new_aname:<3s}"
+        if len(new_aname) < 4 and len(new_elem) == 1
+        else f"{new_aname:<4s}"[:4]
+    )
+    if atom.is_disordered():
+        for child in atom.disordered_get_list():
+            child.id = new_aname
+            child.name = new_aname
+            child.fullname = fullname
+            child.element = new_elem
+            child.full_id = None
+        atom.id = new_aname
+    else:
+        atom.id = new_aname
+        atom.name = new_aname
+        atom.fullname = fullname
+        atom.element = new_elem
+        atom.full_id = None
+    if (
+        old_id != new_aname
+        and old_id in residue.child_dict
+        and new_aname not in residue.child_dict
+    ):
+        residue.child_dict[new_aname] = residue.child_dict.pop(old_id)
 
 
 def _pick_altloc_per_residue(residue) -> tuple[dict, int]:
@@ -441,24 +469,30 @@ def normalize_for_pipeline(
     # Renames the residue and (where the modres dict specifies) repairs atom
     # names + elements. Also resets the residue id's hetflag from e.g. "H_MSE"
     # to " " (standard) so the downstream HETATM filter does not strip the
-    # newly-standardized residue.
+    # newly-standardized residue. If a standard ATOM residue already occupies
+    # (" ", resnum, icode) in the same chain, skip the colliding HETATM so the
+    # HETATM filter drops it cleanly instead of creating duplicate residue IDs.
     modres_renames = 0
     if convert_modres:
-        for residue in target_model.get_residues():
-            name = residue.get_resname().strip()
-            if name in MODRES_MAP:
-                new_name, atom_fixes = MODRES_MAP[name]
-                residue.resname = new_name
-                # Clear hetflag (standard ATOM going forward)
-                rid = residue.get_id()
-                residue.id = (" ", rid[1], rid[2])
-                for atom in list(residue):
-                    aname = atom.get_name().strip()
-                    if aname in atom_fixes:
-                        new_aname, new_elem = atom_fixes[aname]
-                        atom.name = f" {new_aname} " if len(new_aname) <= 2 else new_aname
-                        atom.element = new_elem
-                modres_renames += 1
+        for chain in target_model:
+            for residue in list(chain):
+                name = residue.get_resname().strip()
+                if name in MODRES_MAP:
+                    rid = residue.get_id()
+                    new_id = (" ", rid[1], rid[2])
+                    if new_id != rid and chain.has_id(new_id):
+                        continue
+                    new_name, atom_fixes = MODRES_MAP[name]
+                    residue.resname = new_name
+                    if new_id != rid:
+                        residue.id = new_id
+                        residue.full_id = None
+                    for atom in list(residue):
+                        aname = atom.get_name().strip()
+                        if aname in atom_fixes:
+                            new_aname, new_elem = atom_fixes[aname]
+                            _rename_modres_atom(residue, atom, new_aname, new_elem)
+                    modres_renames += 1
     if modres_renames:
         report.changes.append(
             f"Converted {modres_renames} modified residue(s) to standard"
@@ -467,8 +501,8 @@ def normalize_for_pipeline(
     # --- Decide which chains/residues survive --------------------------------
     keep_chains: set = set()
     drop_chain_reasons: dict = {}
-    keep_residues: dict = {}  # (chain_id, resnum) -> True
-    keep_atoms: dict = {}     # (chain_id, resnum, icode, atom_name) -> chosen_altloc
+    keep_residues: dict = {}  # (chain_id, residue_id) -> True
+    keep_atoms: dict = {}     # (chain_id, residue_id, atom_name) -> chosen_altloc
     dropped_per_chain: dict = {}
     kept_per_chain: dict = {}
     renumber_map: dict = {}
@@ -540,9 +574,10 @@ def normalize_for_pipeline(
                     dropped_count += 1
                     continue
 
-            keep_residues[(chain_id, resnum)] = True
+            rid = residue.get_id()
+            keep_residues[(chain_id, rid)] = True
             for aname, alt in per_atom_altloc.items():
-                keep_atoms[(chain_id, resnum, icode, aname)] = alt
+                keep_atoms[(chain_id, rid, aname)] = alt
             total_altloc_collapsed += collapsed_here
             kept_count += 1
 
@@ -609,8 +644,7 @@ def normalize_for_pipeline(
     # records collapsed, MSE remapped, etc.) — skip the file write and
     # any renumber pass, which both produce side effects only useful to
     # callers that will actually hand the cleaned PDB to a downstream
-    # tool. The renumber map is still computed below for symmetry; it's
-    # cheap and the report's contract is to expose it.
+    # tool.
     if output_path is None:
         report.renumber_map = renumber_map
         return report
@@ -659,14 +693,12 @@ def normalize_for_pipeline(
             f"(across {len(report.chains_kept)} chain(s))"
         )
 
-    # Blank altloc column on the output. _PipelineSelect already filtered
-    # multi-altloc records down to one per atom name, so each surviving
-    # atom is unambiguous and the altloc letter is superfluous. Some
-    # downstream parsers (rfantibody's RFdiffusion fork in particular) can
-    # build degenerate rotation frames from any leftover altloc disagreement,
-    # so we strip the letter entirely.
-    if total_altloc_collapsed:
-        _blank_altloc_column(output_path)
+    # Blank altloc column on the output unconditionally. _PipelineSelect
+    # already filtered multi-altloc records down to one per atom name, and a
+    # single-conformation residue tagged with e.g. altloc 'A' (collapsed == 0)
+    # must also have column 17 blanked so downstream parsers (notably
+    # rfantibody's RFdiffusion fork) never see stray altloc letters.
+    _blank_altloc_column(output_path)
 
     report.renumber_map = renumber_map
     return report

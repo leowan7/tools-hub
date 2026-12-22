@@ -45,6 +45,7 @@ from __future__ import annotations
 import glob
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -1152,17 +1153,48 @@ def build_hotspot_selections(
     return selections
 
 
+_SAFE_LABEL_ASYM_RE = re.compile(r"^[A-Za-z0-9_]{1,8}$")
+_OVERRIDE_TOKEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*=[^\s]+$")
+_OVERRIDE_VALUE = re.compile(r"^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
+_OVERRIDE_ALLOWED = frozenset(
+    f"generation.model.{modality}.simulation_step_params.{knob}"
+    for modality in ("bb_ca", "local_latents")
+    for knob in ("tsr_k", "tsr_sigma", "sc_scale_noise")
+)
+_YAML_FORBIDDEN_CHARS = frozenset('"\x7f\u0085\u2028\u2029\\')
+
+
+def _validate_hydra_overrides(raw: Any) -> list[str]:
+    """Validate whitespace-separated Hydra overrides against the 6-key allowlist."""
+    tokens = str(raw or "").split()
+    for token in tokens:
+        if not _OVERRIDE_TOKEN.match(token):
+            raise ValueError(f"invalid Hydra override token: {token!r}")
+        key, _, value = token.partition("=")
+        if key not in _OVERRIDE_ALLOWED:
+            raise ValueError(f"disallowed Hydra override key: {key!r}")
+        if not _OVERRIDE_VALUE.match(value):
+            raise ValueError(f"Hydra override value must be a finite number: {token!r}")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Hydra override value must be a finite number: {token!r}") from exc
+        if not math.isfinite(num):
+            raise ValueError(f"Hydra override value must be finite: {token!r}")
+    return tokens
+
+
 def _yaml_dq(value: str) -> str:
     """One double-quoted YAML scalar, or a refusal.
 
     The spec is written by hand rather than through a YAML library, because
     nothing in the image is guaranteed to hold one and the document is four
-    keys deep. That makes quoting this file's job: a value carrying ``"`` or
-    ``\\`` would change the document's shape, and every value here is either a
-    path we built or an id read from a customer upload, so it is refused rather
-    than escaped.
+    keys deep. That makes quoting this file's job: a value carrying ``"``,
+    ``\\``, control chars, DEL, or Unicode line breaks would change the
+    document's shape, and every value here is either a path we built or an id
+    read from a customer upload, so it is refused rather than escaped.
     """
-    if any(c in value for c in '"\\') or any(ord(c) < 32 for c in value):
+    if any(c in _YAML_FORBIDDEN_CHARS or ord(c) < 32 for c in value):
         raise ValueError(f"value cannot be written to the condition spec: {value!r}")
     return f'"{value}"'
 
@@ -1184,6 +1216,8 @@ def build_contig(
     """
     lo, hi = numbering.label_range_for_chain(mapping, chain)
     asym = mapping.polymer_entries(chain)[0].label_asym_id
+    if not isinstance(asym, str) or not _SAFE_LABEL_ASYM_RE.fullmatch(asym):
+        raise ValueError(f"invalid label_asym_id {asym!r} for RFD4 contig")
     return f"{binder_length[0]}-{binder_length[1]}, /0, {asym}{lo}-{hi}"
 
 
@@ -1204,6 +1238,8 @@ def write_condition_spec(
     under one condition key are unioned is UNVERIFIED, and a run will be the
     first test of it.
     """
+    if not isinstance(asym, str) or not _SAFE_LABEL_ASYM_RE.fullmatch(asym):
+        raise ValueError(f"invalid label_asym_id {asym!r} for RFD4 condition spec")
     crdgrp = f"sel('{asym}/*/*/[N,CA,C,O]') and not has_nan_coord()"
     seq = f"sel('{asym}')"
     lines = [
@@ -1522,13 +1558,10 @@ def rfd4_command(
         overrides.append(
             f"generation.args.guidance_w={float(controls['guidance_w'])}"
         )
-    # A whitespace-separated string, already vetted token by token against
-    # the deny-list at the hub boundary
-    # (tools/rfd4/__init__.py::_parse_hydra_overrides) -- so no token here
-    # carries a space, and splitting recovers exactly the tokens that were
-    # vetted. It travels as a string because it is stored in ``job.inputs``
-    # and refilled into a form field when a run is cloned.
-    overrides.extend(str(controls.get("hydra_overrides") or "").split())
+    # Defense-in-depth: re-vet hydra_overrides against the exact 6-key leaf
+    # allowlist (mirroring tools/rfd4/__init__.py::_parse_hydra_overrides) so
+    # direct Modal calls cannot inject arbitrary Hydra overrides.
+    overrides.extend(_validate_hydra_overrides(controls.get("hydra_overrides")))
     return [
         "rfd4-generate",
         *RFD4_OVERRIDES,
@@ -1631,12 +1664,12 @@ def main() -> None:
             )
             chain = resolve_target_chain(mapping, requested_chain)
             n_res = validate_sizes(mapping, chain, binder_length)
-            contig = build_contig(mapping, chain, binder_length)
-            asym = mapping.polymer_entries(chain)[0].label_asym_id
-            selections = build_hotspot_selections(
-                mapping, atoms, hotspot_tokens(job_spec), chain
-            )
             try:
+                contig = build_contig(mapping, chain, binder_length)
+                asym = mapping.polymer_entries(chain)[0].label_asym_id
+                selections = build_hotspot_selections(
+                    mapping, atoms, hotspot_tokens(job_spec), chain
+                )
                 spec_path = write_condition_spec(
                     workdir / "condition_spec.yaml",
                     cif_path=cif_path,
@@ -1645,7 +1678,12 @@ def main() -> None:
                     hotspot_selections=selections,
                 )
             except ValueError as exc:
-                _fail("input", "spec", str(exc))
+                _fail(
+                    "input",
+                    "spec",
+                    str(exc),
+                    runtime_seconds=int(time.time() - start),
+                )
                 raise
             logger.info(
                 "target chain %s (%d aa, asym %s), contig %r, %d hotspot selections",
@@ -1682,19 +1720,38 @@ def main() -> None:
                     planned_total=num_designs,
                 )
 
+            controls = _design_controls(job_spec)
+            try:
+                _validate_hydra_overrides(controls.get("hydra_overrides"))
+            except ValueError as exc:
+                _fail(
+                    "input",
+                    "hydra_overrides",
+                    str(exc),
+                    runtime_seconds=int(time.time() - start),
+                )
+
             rc = run_rfd4(
                 spec_path, out_dir, num_designs,
                 on_poll=lambda: _sweep(True),
-                controls=_design_controls(job_spec),
+                controls=controls,
             )
             if rc != 0:
-                # Designs the sweeps already uploaded stay in Storage and stay
-                # listed, while bucket "run" is unmapped in
-                # shared/jobs.py::_ERROR_BUCKET_TO_FAILURE_CLASS and so refunds
-                # in full -- the delivered-and-refunded shape recorded for iggm
-                # (tools/iggm/run_pipeline.py:903-928) and open with Leo there.
-                # Not re-decided here.
-                _fail("run", "rfd4-generate", f"rfd4-generate exited with code {rc}")
+                # Sweep with mid_run=True so finished designs written in the
+                # final poll window are still uploaded, while keeping
+                # designs_total=planned_total so _completion_signal stays
+                # "incomplete" and recovery never settles a crashed run as
+                # succeeded.
+                try:
+                    _sweep(True)
+                except Exception as exc:
+                    logger.warning("final crash sweep raised (%s)", exc)
+                _fail(
+                    "run",
+                    "rfd4-generate",
+                    f"rfd4-generate exited with code {rc}",
+                    runtime_seconds=int(time.time() - start),
+                )
 
             design_cifs = collect_design_cifs(out_dir)
             if not design_cifs:

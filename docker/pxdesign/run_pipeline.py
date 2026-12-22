@@ -28,6 +28,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -111,6 +112,31 @@ def mini_pilot_preset() -> dict:
 # Smoke-result serialization
 # ===========================================================================
 
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlparse(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunparse((parts.scheme, parts.netloc, path, "", "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _redact_text(text: str) -> str:
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
+def _target_input_ext(input_url: str) -> str:
+    path = urlparse(str(input_url or "")).path.lower()
+    return ".cif" if path.endswith((".cif", ".mmcif")) else ".pdb"
+
+
 def write_smoke_result(payload: dict) -> None:
     """Write a smoke/mini_pilot result JSON to /tmp/smoke_results.json.
 
@@ -118,14 +144,16 @@ def write_smoke_result(payload: dict) -> None:
     this file after the subprocess exits and merges it into the return dict
     under key ``smoke_result``. Failures here are non-fatal.
     """
+    out = dict(payload)
+    out.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
     try:
         Path(SMOKE_RESULTS_PATH).parent.mkdir(parents=True, exist_ok=True)
         with open(SMOKE_RESULTS_PATH, "w") as fh:
-            json.dump(payload, fh, indent=2, default=str)
+            json.dump(out, fh, indent=2, default=str)
         logger.info(
             "Wrote smoke_results.json (%d bytes, status=%s)",
             os.path.getsize(SMOKE_RESULTS_PATH),
-            payload.get("status"),
+            out.get("status"),
         )
     except Exception as exc:  # pragma: no cover - best-effort
         logger.error("Failed to write smoke_results.json: %s", exc)
@@ -133,28 +161,39 @@ def write_smoke_result(payload: dict) -> None:
 
 def fail_preflight(check: str, detail: str) -> None:
     """Emit a structured preflight failure to smoke_results.json and exit 1."""
+    safe_detail = _redact_text(detail)[-2000:] if detail else ""
     write_smoke_result({
         "status": "FAILED",
         "error": {
             "bucket": "preflight",
             "check": check,
-            "detail": detail[-2000:] if detail else "",
+            "detail": safe_detail,
         },
     })
-    logger.error("Preflight failed (%s): %s", check, detail[:500])
+    logger.error("Preflight failed (%s): %s", check, safe_detail[:500])
     sys.exit(1)
 
 
-def fail_compute(check: str, detail: str) -> None:
+def fail_compute(
+    check: str,
+    detail: str,
+    runtime_seconds: int | None = None,
+) -> None:
     """Emit a structured compute-stage failure and exit 1."""
-    write_smoke_result({
+    safe_detail = _redact_text(detail)[-2000:] if detail else ""
+    payload: dict = {
         "status": "FAILED",
         "error": {
             "bucket": check,
-            "detail": detail[-2000:] if detail else "",
+            "detail": safe_detail,
         },
-    })
-    logger.error("Pipeline failed (%s): %s", check, detail[:500])
+    }
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = int(runtime_seconds)
+        payload["gpu_seconds"] = int(runtime_seconds)
+    write_smoke_result(payload)
+    logger.error("Pipeline failed (%s): %s", check, safe_detail[:500])
+    sys.exit(1)
 
 
 # ===========================================================================
@@ -209,10 +248,10 @@ def preflight(payload: dict) -> None:
             if head.status_code != 200:
                 fail_preflight(
                     "target_url",
-                    f"HEAD {input_url} -> HTTP {head.status_code}",
+                    f"HEAD {_redact_url(input_url)} -> HTTP {head.status_code}",
                 )
         except Exception as exc:
-            fail_preflight("target_url", f"HEAD failed: {exc}")
+            fail_preflight("target_url", f"HEAD failed: {_redact_text(str(exc))}")
 
     # ---- 3. CUDA / torch ----
     try:
@@ -590,15 +629,16 @@ def post_webhook(
             "message": payload["error"],
         }
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, json=body, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
         resp.raise_for_status()
         _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
-        _record_webhook_outcome(False, f"{type(exc).__name__}: {exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 # ===========================================================================
@@ -1773,6 +1813,8 @@ def ship_raw(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
     """
     import tarfile  # noqa: PLC0415 - local so a bad import cannot break the run
 
+    dest_abs = os.path.abspath(dest)
+    tmp_dest = f"{dest_abs}.tmp.{os.getpid()}"
     try:
         if not os.path.isdir(work_dir):
             logger.warning(
@@ -1786,7 +1828,6 @@ def ship_raw(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
         # construction; this guard is here so that if either path is ever
         # changed, the result is a logged skip rather than a corrupt archive.
         work_abs = os.path.abspath(work_dir)
-        dest_abs = os.path.abspath(dest)
         if dest_abs == work_abs or dest_abs.startswith(work_abs + os.sep):
             logger.error(
                 "Raw capture: archive path %s is inside work dir %s; skipping "
@@ -1795,10 +1836,10 @@ def ship_raw(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
             )
             return
 
-        # Stream to a file, never io.BytesIO: peak RSS stays at ~1x the tar
-        # instead of ~3-4x, which matters on a multi-hundred-MB output tree.
-        with tarfile.open(dest_abs, "w:gz") as tar:
+        # Stream to a temp file then atomically rename into place.
+        with tarfile.open(tmp_dest, "w:gz") as tar:
             tar.add(work_abs, arcname=os.path.basename(work_abs) or "work")
+        os.replace(tmp_dest, dest_abs)
         logger.info(
             "Raw capture: archived %s -> %s (%d bytes)",
             work_abs, dest_abs, os.path.getsize(dest_abs),
@@ -1807,14 +1848,12 @@ def ship_raw(work_dir: str, dest: str = RAW_ARCHIVE_PATH) -> None:
         logger.error(
             "Raw capture failed (non-fatal): %s: %s", type(exc).__name__, exc,
         )
-        # A crash mid-write (e.g. ENOSPC) can leave a truncated but still-openable .tgz at
-        # the destination; the wrapper parks whatever exists. Remove the partial so a failed
-        # capture parks NOTHING rather than a tar that reports success but cannot be read.
-        try:
-            if os.path.exists(dest_abs):
-                os.remove(dest_abs)
-        except OSError:
-            pass
+        for partial in (tmp_dest, dest_abs):
+            try:
+                if os.path.exists(partial):
+                    os.remove(partial)
+            except OSError:
+                pass
 
 
 # ===========================================================================
@@ -1856,7 +1895,7 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
     """Run PXDesign in smoke or mini_pilot tier and serialize results.
 
     Writes /tmp/smoke_results.json per docs/SMOKE-TEST-SPEC.md layer-3 shape.
-    Always exits 0 on completion (success OR handled failure serialized).
+    Exits 0 on completion and exits 1 on handled compute failures via fail_compute.
     """
     logger.info("=== TIER=%s START ===", tier)
     pipeline_start = time.time()
@@ -1875,9 +1914,11 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
     os.makedirs(output_dir, exist_ok=True)
 
     try:
-        # ----- Resolve target PDB (fixture or URL) -----
+        # ----- Resolve target PDB/CIF (fixture or URL) -----
         if input_url:
-            target_input = os.path.join(work_dir, "target_input.pdb")
+            target_input = os.path.join(
+                work_dir, f"target_input{_target_input_ext(input_url)}"
+            )
             download_input(input_url, target_input)
         else:
             target_input = os.path.join(work_dir, "target_input.pdb")
@@ -1891,7 +1932,11 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
                 target_input, work_dir, target_chain=target_chain,
             )
         except Exception as exc:
-            fail_compute("cif_conversion", f"{exc}\n{traceback.format_exc()}")
+            fail_compute(
+                "cif_conversion",
+                f"{exc}\n{traceback.format_exc()}",
+                runtime_seconds=int(time.time() - pipeline_start),
+            )
             return
 
         # ----- YAML spec -----
@@ -1904,7 +1949,11 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
                 renumber_map=renumber_map,
             )
         except Exception as exc:
-            fail_compute("yaml_build", f"{exc}\n{traceback.format_exc()}")
+            fail_compute(
+                "yaml_build",
+                f"{exc}\n{traceback.format_exc()}",
+                runtime_seconds=int(time.time() - pipeline_start),
+            )
             return
 
         spec_path = os.path.join(work_dir, "spec.yaml")
@@ -1918,7 +1967,11 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
         try:
             validate_input(spec_path)
         except Exception as exc:
-            fail_compute("check_input", f"{exc}\n{traceback.format_exc()}")
+            fail_compute(
+                "check_input",
+                f"{exc}\n{traceback.format_exc()}",
+                runtime_seconds=int(time.time() - pipeline_start),
+            )
             return
 
         # ----- Run PXDesign -----
@@ -1952,7 +2005,11 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
                         )
             except Exception:
                 pass
-            fail_compute("pxdesign_run", f"{exc}\n{traceback.format_exc()}")
+            fail_compute(
+                "pxdesign_run",
+                f"{exc}\n{traceback.format_exc()}",
+                runtime_seconds=int(time.time() - pipeline_start),
+            )
             return
 
         # ----- Log output tree for debugging -----
@@ -1968,6 +2025,7 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
             fail_compute(
                 "missing_summary_csv",
                 f"no summary.csv under {output_dir}; files={all_files}",
+                runtime_seconds=int(time.time() - pipeline_start),
             )
             return
 
@@ -1978,6 +2036,7 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
             fail_compute(
                 "empty_summary",
                 f"summary.csv at {summary_csv} had zero rows",
+                runtime_seconds=int(time.time() - pipeline_start),
             )
             return
 
@@ -2061,7 +2120,7 @@ def run_smoke_or_mini_pilot(tier: str, job_payload: dict) -> None:
             # we still base64 whatever structural output exists — orchestrator's
             # Bio.PDB.PDBParser may need a PDB; convert CIF -> PDB via gemmi.
             final_path = local_path
-            if local_path and local_path.endswith(".cif"):
+            if local_path and local_path.lower().endswith((".cif", ".mmcif")):
                 try:
                     import gemmi
                     pdb_out = os.path.join(work_dir, f"design_{rank:03d}.pdb")
@@ -2154,10 +2213,9 @@ def run_webhook_tier(job_payload: dict) -> None:
     output_dir = os.path.join(work_dir, "pxdesign_output")
     os.makedirs(output_dir, exist_ok=True)
 
-    input_ext = ".pdb"
-    if urlparse(input_url).path.endswith(".cif"):
-        input_ext = ".cif"
-    target_input = os.path.join(work_dir, f"target_input{input_ext}")
+    target_input = os.path.join(
+        work_dir, f"target_input{_target_input_ext(input_url)}"
+    )
 
     try:
         download_input(input_url, target_input)
@@ -2248,9 +2306,13 @@ def run_webhook_tier(job_payload: dict) -> None:
 
         summary_csv = locate_summary_csv(output_dir)
         if summary_csv is None:
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            err_payload = dict(early_failure or {
                 "error": "PXDesign produced no summary.csv",
             })
+            err_payload.setdefault("runtime_seconds", elapsed_s)
+            err_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, err_payload)
             return
 
         parsed_results = parse_summary_csv(summary_csv)
@@ -2417,7 +2479,7 @@ def run_webhook_tier(job_payload: dict) -> None:
             if local_file and os.path.exists(local_file):
                 try:
                     final_path = local_file
-                    if local_file.endswith(".cif"):
+                    if local_file.lower().endswith((".cif", ".mmcif")):
                         import gemmi
                         pdb_out = os.path.join(
                             work_dir, f"webhook_design_{c['rank']:03d}.pdb",
@@ -2459,6 +2521,8 @@ def run_webhook_tier(job_payload: dict) -> None:
             # Pinned by
             # test_a_pxdesign_timeout_still_fails_but_uploads_its_designs.
             result_payload = dict(early_failure)
+            result_payload["runtime_seconds"] = int(time.time() - pipeline_start)
+            result_payload["runtime_minutes"] = round(elapsed_minutes, 1)
             if candidates:
                 result_payload["partial"] = True
                 result_payload["candidate_count"] = len(candidates)
@@ -2468,10 +2532,14 @@ def run_webhook_tier(job_payload: dict) -> None:
         post_webhook(webhook_url, job_id, pod_id, result_payload)
 
     except Exception as exc:
-        logger.exception("Webhook-tier pipeline failed: %s", exc)
+        safe_exc = _redact_text(str(exc))
+        logger.exception("Webhook-tier pipeline failed: %s", safe_exc)
         try:
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
-                "error": f"Pipeline crashed: {exc}",
+                "error": f"Pipeline crashed: {safe_exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
         except Exception:
             pass

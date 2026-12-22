@@ -62,6 +62,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from typing import Any
@@ -201,17 +202,17 @@ def _build_run_env(payload: dict) -> dict[str, str]:
     env: dict[str, str] = {
         "JOB_PAYLOAD": json.dumps(
             {
-                "job_spec": payload.get("job_spec", {}),
-                "input_presigned_url": payload.get("input_presigned_url", ""),
-                "upload_urls_endpoint": payload.get("upload_urls_endpoint", ""),
-                "job_token": payload.get("job_token", ""),
-                "tier": payload.get("tier", ""),
+                "job_spec": payload.get("job_spec") or {},
+                "input_presigned_url": payload.get("input_presigned_url") or "",
+                "upload_urls_endpoint": payload.get("upload_urls_endpoint") or "",
+                "job_token": payload.get("job_token") or "",
+                "tier": payload.get("tier") or "",
             }
         ),
-        "WEBHOOK_URL": str(payload.get("webhook_url", "")),
-        "JOB_ID": str(payload.get("job_id", "")),
-        "JOB_TOKEN": str(payload.get("job_token", "")),
-        "JOB_TIER": str(payload.get("job_tier", "minibinder")),
+        "WEBHOOK_URL": "" if payload.get("webhook_url") is None else str(payload.get("webhook_url")),
+        "JOB_ID": "" if payload.get("job_id") is None else str(payload.get("job_id")),
+        "JOB_TOKEN": "" if payload.get("job_token") is None else str(payload.get("job_token")),
+        "JOB_TIER": str(payload.get("job_tier") or "minibinder"),
         # "seed3" for run_tool's ``seed3_`` child, "" for a single-seed run.
         "SEED_NAME": str(
             (payload.get("job_spec") or {}).get("pdb_prefix") or ""
@@ -246,13 +247,145 @@ def _start_beat(env: dict) -> None:
         body.update(seed=env["SEED_NAME"], job_token=env.get("JOB_TOKEN", ""))
     try:
         beat_url = urllib.parse.urlunparse(
-            urllib.parse.urlparse(url)._replace(path="/webhooks/heartbeat"))
+            urllib.parse.urlparse(url)._replace(
+                path="/webhooks/heartbeat", params="", query="", fragment=""
+            )
+        )
         req = urllib.request.Request(
             beat_url, data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=10).close()
     except Exception as exc:  # noqa: BLE001
-        print(f"[start_beat] heartbeat failed: {exc}", flush=True)
+        print(f"[start_beat] heartbeat failed: {type(exc).__name__}", flush=True)
+
+
+def _redact_webhook_url(url: str) -> str:
+    import urllib.parse
+
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw_url)
+        segs = [s for s in (parts.path or "").split("/") if s]
+        if len(segs) >= 2:
+            segs[-1] = "***"
+            path = "/" + "/".join(segs)
+        else:
+            path = parts.path
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    except Exception:  # noqa: BLE001
+        return "<redacted>"
+
+
+def _clear_stale_tmp() -> None:
+    for path in (
+        "/tmp/smoke_results.json",
+        _RAW_ARCHIVE_PATH,
+        "/tmp/webhook_outcome.json",
+        "/tmp/preflight_failure.json",
+    ):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[_run_one_seed] could not remove stale {path}: {exc}", flush=True)
+
+
+def _kill_process_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, sig)
+        elif sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_pipeline_with_timeout(
+    cmd: list[str], env: dict[str, str], timeout: int, grace_s: int = 15,
+) -> tuple[int, bool]:
+    import sys
+
+    if hasattr(os, "setsid"):
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=sys.stdout, stderr=sys.stderr, start_new_session=True,
+        )
+    else:
+        proc = subprocess.Popen(cmd, env=env, stdout=sys.stdout, stderr=sys.stderr)
+    try:
+        return proc.wait(timeout=timeout), False
+    except subprocess.TimeoutExpired:
+        print(f"[_run_one_seed] subprocess timed out after {timeout}s; terminating pg", flush=True)
+        _kill_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        return 124, True
+    except BaseException:
+        _kill_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+
+
+def _load_and_verify_smoke_result(expected_job_id: str) -> dict | None:
+    try:
+        with open("/tmp/smoke_results.json") as fh:
+            smoke_result = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"[_run_one_seed] failed to read smoke_results.json: {exc}", flush=True)
+        return None
+    if not isinstance(smoke_result, dict):
+        return None
+    exp_id = str(expected_job_id or "").strip()
+    got_id = str(
+        smoke_result.get("provider_job_id") or smoke_result.get("job_id") or ""
+    ).strip()
+    if exp_id and got_id and got_id != exp_id:
+        print(
+            f"[_run_one_seed] discarding stale smoke_results.json "
+            f"(expected job_id={exp_id}, got {got_id})",
+            flush=True,
+        )
+        return {
+            "status": "FAILED",
+            "provider_job_id": exp_id,
+            "error": {
+                "bucket": "pipeline",
+                "check": "stale_smoke_result",
+                "detail": f"stale smoke_results.json from job {got_id}",
+            },
+        }
+    print(
+        f"[_run_one_seed] loaded smoke_results.json: "
+        f"status={smoke_result.get('status')} "
+        f"completed={smoke_result.get('designs_completed')}/"
+        f"{smoke_result.get('designs_total')}",
+        flush=True,
+    )
+    return smoke_result
 
 
 # ESMFold2 + ESMC weights download is ~30-40 GB on first run. The Volume
@@ -278,7 +411,7 @@ def _raw_stem(prefix: Any, job_id: Any) -> str:
     and seed, which is what lets the archive be found even when the return dict
     never made it home. No time-based fallback for that reason.
     """
-    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{prefix or ''}{job_id or ''}").strip("_")
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{prefix or ''}{job_id or ''}").strip("_-")[:96]
     return stem or "unknown"
 
 
@@ -302,6 +435,9 @@ def _park_raw_archive(payload: Any) -> dict[str, str]:
         stem = _raw_stem(spec.get("pdb_prefix", ""), (payload or {}).get("job_id", ""))
         os.makedirs(_RAW_MOUNT, exist_ok=True)
         dest = os.path.join(_RAW_MOUNT, f"{stem}.tgz")
+        mount_real = os.path.realpath(_RAW_MOUNT)
+        if os.path.commonpath([mount_real, os.path.realpath(dest)]) != mount_real:
+            raise ValueError(f"raw archive path escapes {_RAW_MOUNT}: {stem!r}")
         size = os.path.getsize(_RAW_ARCHIVE_PATH)
         shutil.move(_RAW_ARCHIVE_PATH, dest)
         try:
@@ -444,8 +580,6 @@ def _run_one_seed(payload: Any) -> dict:
     failures are visible via ``modal app logs ranomics-esmfold2-design-prod``
     without fetching the FunctionCall return.
     """
-    import sys
-
     env = _merged_environment(payload)
     _start_beat(env)
     cmd = [_PYTHON, "-u", _RUN_PIPELINE_REMOTE]
@@ -455,85 +589,52 @@ def _run_one_seed(payload: Any) -> dict:
     print(
         f"[_run_one_seed] JOB_ID={env.get('JOB_ID')} TIER={env.get('JOB_TIER')} "
         f"seed={job_spec.get('seed')} pdb_prefix={job_spec.get('pdb_prefix', '')!r} "
-        f"WEBHOOK={env.get('WEBHOOK_URL')}",
+        f"WEBHOOK={_redact_webhook_url(env.get('WEBHOOK_URL', ''))}",
         flush=True,
     )
 
-    # Clear any stale smoke_results.json from a prior invocation on a warm Modal
-    # container. Without this, if this seed's run_pipeline.py dies before writing its
-    # own file (early import error, OOM kill, SIGKILL, uncaught exception), the read
-    # below picks up the PREVIOUS invocation's result and reports it as this seed's.
-    # Sharper here than elsewhere: ``run_tool`` fans out N children per job, so the
-    # container this seed inherits is most often one a SIBLING seed just ran on — a
-    # dead seed would be aggregated as a real one, and for n_seeds == 1 the worker
-    # dict is returned to the hub verbatim, where
-    # ``gpu.modal_client._interpret_pipeline_return()`` marks the job succeeded off
-    # smoke["status"] alone with no exit_code gate. Codex P1 (colabfold).
-    try:
-        os.remove("/tmp/smoke_results.json")
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        print(
-            f"[_run_one_seed] could not remove stale smoke_results.json: {exc}",
-            flush=True,
-        )
+    _clear_stale_tmp()
 
-    # Warm containers are reused: a leftover raw archive from a prior job would be parked
-    # under THIS job's id. Clear it so we only ever park a tar this run actually wrote.
+    t0 = time.time()
+    rc = 1
+    timed_out = False
+    raw_keys: dict[str, str] = {}
+    job_id = str((payload or {}).get("job_id") or "")
     try:
-        os.remove(_RAW_ARCHIVE_PATH)
-    except OSError:
-        pass
-
-    try:
-        result = subprocess.run(
-            cmd,
-            env=env,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            timeout=max(60, _MAX_SESSION_S - 30),
+        rc, timed_out = _run_pipeline_with_timeout(
+            cmd, env, timeout=max(60, _MAX_SESSION_S - 30),
         )
     finally:
-        # Unconditional, and in a finally: not gated on exit_code, on
-        # smoke_result, or on what got uploaded. subprocess.run raises
-        # TimeoutExpired on a full-session H100 run — the path where this function
-        # never returns a dict at all, so the raw pointer never reaches the hub
-        # and the deterministic name is the only way back to the tree. Parking
-        # it there anyway is the difference between a recoverable timeout and a
-        # re-paid H100 hour.
         raw_keys = _park_raw_archive(payload)
+        try:
+            weights.commit()
+        except Exception as exc:
+            print(f"[_run_one_seed] weights.commit() raised: {exc}", flush=True)
 
-    print(f"[_run_one_seed] subprocess exited: {result.returncode}", flush=True)
+    elapsed_s = int(time.time() - t0)
+    print(f"[_run_one_seed] subprocess exited: {rc} (timed_out={timed_out})", flush=True)
 
-    smoke_result: dict | None = None
-    try:
-        with open("/tmp/smoke_results.json") as fh:
-            smoke_result = json.load(fh)
-        print(
-            f"[_run_one_seed] loaded smoke_results.json: "
-            f"status={smoke_result.get('status')} "
-            f"completed={smoke_result.get('designs_completed')}/"
-            f"{smoke_result.get('designs_total')}",
-            flush=True,
-        )
-    except FileNotFoundError:
-        pass
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"[_run_one_seed] failed to read smoke_results.json: {exc}", flush=True)
-
-    # Persist the weights Volume so any newly-downloaded model files survive
-    # the container teardown. Idempotent if nothing was written.
-    try:
-        weights.commit()
-    except Exception as exc:
-        print(f"[_run_one_seed] weights.commit() raised: {exc}", flush=True)
+    if timed_out:
+        smoke_result: dict | None = {
+            "status": "FAILED",
+            "runtime_seconds": elapsed_s,
+            "provider_job_id": job_id,
+            "error": {
+                "bucket": "modal_timeout",
+                "check": "subprocess_timeout",
+                "detail": f"run_pipeline timed out after {max(60, _MAX_SESSION_S - 30)}s",
+            },
+        }
+    else:
+        smoke_result = _load_and_verify_smoke_result(job_id)
 
     return {
-        "exit_code": result.returncode,
+        "exit_code": rc,
+        "timed_out": timed_out,
+        "runtime_seconds": elapsed_s,
         "stdout_tail": "",
         "stderr_tail": "",
-        "provider_job_id": payload.get("job_id", ""),
+        "provider_job_id": job_id,
         "smoke_result": smoke_result,
         **raw_keys,
     }
@@ -863,44 +964,110 @@ def _aggregate(
     if isinstance(orig_payload, dict):
         umbrella_provider_id = str(orig_payload.get("job_id") or "")
 
-    if not successes:
-        err = "; ".join(f"seed {s}: {e}" for s, e in failures[:5])
+    good_successes: list[tuple[int, dict]] = []
+    returned_failures: list[tuple[int, dict]] = []
+    returned_child_errors: list[Any] = []
+    returned_failure_notes: list[tuple[int, str]] = []
+    failed_raw_paths: list[str] = []
+    failed_runtime_s = 0
+    failed_wall_s = 0
+    all_returned_timed_out = True
+
+    for seed, child_ret in successes:
+        ret = child_ret if isinstance(child_ret, dict) else {}
+        smoke = ret.get("smoke_result") if isinstance(ret.get("smoke_result"), dict) else {}
+        ec_raw = ret.get("exit_code")
+        bad_exit = False
+        if ec_raw is not None:
+            if isinstance(ec_raw, bool):
+                bad_exit = True
+            else:
+                try:
+                    bad_exit = int(ec_raw) != 0
+                except (TypeError, ValueError):
+                    bad_exit = True
+        child_timed_out = bool(ret.get("timed_out"))
+        child_err = smoke.get("error")
+        if not child_timed_out and isinstance(child_err, dict) and child_err.get("bucket") == "modal_timeout":
+            child_timed_out = True
+        smoke_failed = str(smoke.get("status") or "").upper() == "FAILED"
+        if bad_exit or child_timed_out or smoke_failed:
+            returned_failures.append((seed, ret))
+            if not child_timed_out:
+                all_returned_timed_out = False
+            raw_path = ret.get("raw_tgz_volume_path")
+            if raw_path:
+                failed_raw_paths.append(str(raw_path))
+            else:
+                failed_raw_paths.append(
+                    f"{_RAW_MOUNT}/{_raw_stem(f'seed{seed}_', umbrella_provider_id)}.tgz"
+                )
+            rt = int(smoke.get("runtime_seconds") or ret.get("runtime_seconds") or 0)
+            failed_runtime_s += rt
+            failed_wall_s = max(failed_wall_s, rt)
+            if child_err:
+                returned_child_errors.append(child_err)
+                if isinstance(child_err, dict):
+                    note = f"{child_err.get('bucket', '')}:{child_err.get('check', '')} - {child_err.get('detail', '')}".strip(" :-")
+                else:
+                    note = str(child_err)
+            elif child_timed_out:
+                note = "timed out"
+            else:
+                note = f"exit_code={ec_raw}"
+            returned_failure_notes.append((seed, note))
+        else:
+            good_successes.append((seed, ret))
+
+    all_failures = list(failures) + returned_failure_notes
+
+    if not good_successes:
+        err = "; ".join(f"seed {s}: {e}" for s, e in all_failures[:5])
+        bucketed = [e for e in returned_child_errors if isinstance(e, dict)]
+        umbrella_error: Any = (
+            bucketed[0]
+            if bucketed
+            else (
+                returned_child_errors[0]
+                if returned_child_errors
+                else f"All {len(all_failures)} seeds failed. {err}"
+            )
+        )
+        all_timed_out = bool(returned_failures) and not failures and all_returned_timed_out
+        all_raw_paths = list(failed_raw_paths) + [
+            f"{_RAW_MOUNT}/{_raw_stem(f'seed{s}_', umbrella_provider_id)}.tgz"
+            for s, _ in failures
+        ]
         return {
-            "exit_code": 1,
+            "exit_code": 124 if all_timed_out else 1,
+            "timed_out": all_timed_out,
+            "runtime_seconds": failed_runtime_s,
             "stdout_tail": "",
             "stderr_tail": "",
             "provider_job_id": umbrella_provider_id,
             "smoke_result": {
                 "status": "FAILED",
                 "tier": tier,
-                "error": f"All {len(failures)} seeds failed. {err}",
+                "error": umbrella_error,
                 "designs_total": 0,
                 "designs_completed": 0,
-                "n_failures": len(failures),
+                "n_failures": len(all_failures),
                 "designs": [],
                 "candidates": [],
-                "runtime_seconds": 0,
-                "n_seeds": len(failures),
+                "runtime_seconds": failed_runtime_s,
+                "wall_clock_seconds": failed_wall_s,
+                "n_seeds": len(all_failures),
                 "seeds_succeeded": 0,
-                "seeds_failed": len(failures),
-                "failure_notes": [f"seed {s}: {e}" for s, e in failures],
+                "seeds_failed": len(all_failures),
+                "failure_notes": [f"seed {s}: {e}" for s, e in all_failures],
                 "provider_job_id": umbrella_provider_id,
             },
             "raw_tgz_volume": _RAW_VOLUME,
-            # Every child raised, so none of their return dicts survived and no
-            # pointer was confirmed. The names are deterministic, so hand over
-            # the ones to look for: a child that parked its tree before dying is
-            # recoverable, and one killed outright (OOM, preemption) simply will
-            # not be there. Best-effort names beat nothing on the exact path
-            # where the trees are worth the most.
-            "raw_tgz_volume_paths": [
-                f"{_RAW_MOUNT}/{_raw_stem(f'seed{s}_', umbrella_provider_id)}.tgz"
-                for s, _ in failures
-            ],
+            "raw_tgz_volume_paths": all_raw_paths,
         }
 
-    template = (successes[0][1].get("smoke_result") or {}) if isinstance(
-        successes[0][1], dict
+    template = (good_successes[0][1].get("smoke_result") or {}) if isinstance(
+        good_successes[0][1], dict
     ) else {}
     preset = template.get("preset", "")
     target_name = template.get("target_name")
@@ -911,21 +1078,21 @@ def _aggregate(
 
     all_candidates: list[dict] = []
     all_designs: list[dict] = []
-    raw_paths: list[str] = []
+    raw_paths: list[str] = list(failed_raw_paths)
     # Each seed runs in its OWN container (see spawn loop in run_tool), so the
     # GPU time the account is billed for is the SUM of the children, not the
     # max. ``runtime_seconds`` feeds ``gpu_seconds_used`` at the billing seam
     # (gpu/modal_client.py), so it MUST be the sum or a multi-seed run is
     # under-charged by up to Nx. ``wall_clock_seconds`` keeps the parallel
     # elapsed time (~max) for honest UI display.
-    total_gpu_seconds = 0
-    wall_clock_seconds = 0
+    total_gpu_seconds = failed_runtime_s
+    wall_clock_seconds = failed_wall_s
     designs_total = 0
     designs_completed = 0
     inner_failures = 0
     upload_failures = 0
 
-    for seed, child_ret in successes:
+    for seed, child_ret in good_successes:
         smoke = (child_ret or {}).get("smoke_result") or {}
         raw_path = (child_ret or {}).get("raw_tgz_volume_path")
         if raw_path:
@@ -945,7 +1112,7 @@ def _aggregate(
         designs_completed += int(smoke.get("designs_completed") or 0)
         inner_failures += int(smoke.get("n_failures") or 0)
         upload_failures += int(smoke.get("n_upload_failures") or 0)
-        child_runtime = int(smoke.get("runtime_seconds") or 0)
+        child_runtime = int(smoke.get("runtime_seconds") or (child_ret or {}).get("runtime_seconds") or 0)
         total_gpu_seconds += child_runtime
         wall_clock_seconds = max(wall_clock_seconds, child_runtime)
 
@@ -1026,7 +1193,7 @@ def _aggregate(
     for rank, d in enumerate(all_designs):
         d["rank"] = rank
 
-    n_failures_total = inner_failures + len(failures)
+    n_failures_total = inner_failures + len(all_failures)
 
     smoke_result = {
         "status": "COMPLETED" if designs_completed > 0 else "FAILED",
@@ -1049,34 +1216,18 @@ def _aggregate(
         "candidates": all_candidates,
         "runtime_seconds": total_gpu_seconds,
         "wall_clock_seconds": wall_clock_seconds,
-        "n_seeds": len(successes) + len(failures),
-        "seeds_succeeded": len(successes),
-        "seeds_failed": len(failures),
-        "failure_notes": [f"seed {s}: {e}" for s, e in failures],
+        "n_seeds": len(good_successes) + len(all_failures),
+        "seeds_succeeded": len(good_successes),
+        "seeds_failed": len(all_failures),
+        "failure_notes": [f"seed {s}: {e}" for s, e in all_failures],
         "provider_job_id": umbrella_provider_id,
     }
     if designs_completed == 0:
-        # Forward a child's own error rather than replacing it. The bare
-        # string used to be unconditional, and it threw away the only part
-        # of the failure that routes copy: a child that refuses in preflight
-        # returns ``{"bucket": ..., "check": ..., "detail": ...}``, which
-        # gpu/modal_client.py::_stringify_error flattens to
-        # ``"preflight:weights - ..."`` and shared/jobs.py's first
-        # _FAILURE_RULES row then matches as ``our_side``. Overwritten, it
-        # matched NO rule, so a multi-seed run that refused for free told the
-        # customer "The run stopped for a reason we could not identify. Try
-        # again with the same settings." and classify_terminal_state wrote
-        # ``unclassified`` instead of ``preflight_miss``.
-        #
-        # Dicts first, then strings: a bucketed error is strictly more
-        # useful than a bare one, and children need not agree. The generic
-        # string survives as the fallback for the case it was written for --
-        # every child ran and simply produced nothing.
         child_errors = [
             err
-            for _seed, child_ret in successes
+            for _seed, child_ret in good_successes
             if (err := ((child_ret or {}).get("smoke_result") or {}).get("error"))
-        ]
+        ] + list(returned_child_errors)
         bucketed = [e for e in child_errors if isinstance(e, dict)]
         smoke_result["error"] = (
             bucketed[0]

@@ -233,6 +233,11 @@ def validate(
     for chain in normalized_chains.split():
         if len(chain) > 4:
             return None, f"chain ID {chain!r} is too long (max 4 characters)."
+        if not re.fullmatch(r"[A-Za-z0-9]{1,4}", chain):
+            return (
+                None,
+                f"chain ID {chain!r} must contain only letters and digits.",
+            )
 
     num_seq_per_target = _parse_int(form.get("num_seq_per_target"), 50)
     if num_seq_per_target < NUM_SEQ_MIN or num_seq_per_target > NUM_SEQ_MAX:

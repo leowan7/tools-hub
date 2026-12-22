@@ -99,12 +99,11 @@ _ICODE = _pdb({"A": (
     list(range(100, 141)) + [(140, "A")] + list(range(141, 250))
 )})
 
-# The case that decides whether the preview may be quoted to a user at all.
-# Residue 141 has no O, so the filter loop drops it -- but the writer's
-# selector keys on (chain, resnum) with the insertion code stripped, and 141A
-# survives, so 141 is written anyway and the renumber pass counts it. A
-# preview built from the filter loop's own decisions is one short, and every
-# residue after 141 is then quoted one lower than the run will use.
+# Residue 141 has no O, so the filter loop drops it while 141A survives.
+# Because ``_PipelineSelect`` keys ``keep_residues`` on full
+# ``(chain_id, residue.get_id())`` (including hetflag and insertion code),
+# dropped 141 is NOT resurrected by its 141A sibling; both preview and written
+# map 141A -> 42 and 142 -> 43.
 _ICODE_RESURRECT = _pdb({"A": (
     list(range(100, 141))
     + [(141, " ", ("N", "CA", "C"))]
@@ -216,17 +215,19 @@ def test_the_insertion_code_pair_is_the_reason_the_two_could_differ():
     assert preview[("A", 140)] == 42  # 100..139 is 40, then 140, then 140A
 
 
-def test_a_dropped_residue_its_icode_sibling_revives_still_takes_a_number():
-    """Guards the resurrect row from becoming vacuous the same way.
+def test_a_dropped_residue_is_not_revived_by_its_icode_sibling():
+    """Dropped residue 141 (no O) stays dropped even when 141A survives.
 
-    The fixture drops 141 (no O) and keeps 141A. If the preview counted only
-    the residues the filter loop chose, 142 would be quoted as 43 while the
-    run makes it 44, and every residue after it would be off by one too.
+    Both preview and written maps must agree and never resurrect a dropped
+    residue across insertion-code siblings.
     """
     preview, written = _preview_and_written(_ICODE_RESURRECT, "A")
-    # 100..140 is 41 residues, then the revived 141 at 42 and 141A at 43.
-    assert preview[("A", 142)] == 44
-    assert written[("A", 142)] == 44
+    # 100..140 is 41 residues, then 141A at 42 (dropped 141 stays absent),
+    # and 142 at 43.
+    assert preview[("A", 141)] == 42
+    assert written[("A", 141)] == 42
+    assert preview[("A", 142)] == 43
+    assert written[("A", 142)] == 43
 
 
 def test_a_resurrected_residue_with_no_surviving_atom_takes_no_number():
