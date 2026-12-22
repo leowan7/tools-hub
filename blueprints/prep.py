@@ -184,7 +184,7 @@ def prep_handoff():
         request.form.get("hotspot_residues") or ""
     ).replace(",", " ").split()
     if len(raw_hotspot_tokens) > 500:
-        return jsonify({"error": "Too many hotspots (maximum 500)."}), 400
+        return jsonify({"error": "Enter at most 500 hotspot residues."}), 400
     hotspots: list[int] = []
     seen_hotspots: set[int] = set()
     for tok in raw_hotspot_tokens:

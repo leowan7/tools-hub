@@ -117,7 +117,7 @@
       {% set HANDOFF_ERRORS = {
            "not_numeric": "Hotspot residues must be numbers.",
            "no_hotspots": "No epitope residues to carry over. Pick an epitope and run the feasibility analysis first.",
-           "too_many_hotspots": "Too many hotspot residues (maximum 500).",
+           "too_many_hotspots": "You can carry over at most 500 hotspot residues.",
            "stage_failed": "Could not stage the target for that tool. Try again, or upload the structure on the tool form.",
          } %}
       {% set handoff_error = HANDOFF_ERRORS.get(request.args.get("handoff_error")) %}

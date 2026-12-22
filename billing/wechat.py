@@ -136,7 +136,7 @@ def create_cny_payment_intent(
     """
     label = _LABELS.get(channel)
     if label is None:
-        return None, "Unsupported payment method."
+        return None, "This payment method is not supported."
     if not user_id or not isinstance(user_id, str):
         return None, "Missing user_id."
     if not isinstance(quote, dict):

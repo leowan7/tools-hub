@@ -328,7 +328,7 @@ def run_pipeline(
     models = list(structure.get_models())
     if not models:
         raise ScoutInputError(
-            "No models found in structure. Verify this is a valid PDB or mmCIF file."
+            "No models were found in the structure. Verify that this is a valid PDB or mmCIF file."
         )
     model = models[0]
 
@@ -661,7 +661,7 @@ def run_feasibility_pipeline(
     models = list(structure.get_models())
     if not models:
         raise ScoutInputError(
-            "No models found in structure. Verify this is a valid PDB or mmCIF file."
+            "No models were found in the structure. Verify that this is a valid PDB or mmCIF file."
         )
     model = models[0]
 
