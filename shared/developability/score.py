@@ -44,6 +44,7 @@ than scoring residues on a hydropathy scale.
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List
 
 from shared.developability.dimensions.aggregation import score_aggregation
@@ -156,9 +157,21 @@ def score_developability(
         unknown = set(weights) - set(DEFAULT_WEIGHTS)
         if unknown:
             raise ValueError(f"unknown weight keys: {sorted(unknown)}")
-        used_weights.update(weights)
+        validated: Dict[str, float] = {}
+        for key, raw_w in weights.items():
+            if (
+                isinstance(raw_w, bool)
+                or not isinstance(raw_w, (int, float))
+                or not math.isfinite(raw_w)
+                or raw_w < 0.0
+            ):
+                raise ValueError(
+                    f"weight for {key!r} must be a finite non-negative number (got {raw_w!r})"
+                )
+            validated[key] = float(raw_w)
+        used_weights.update(validated)
         total = sum(used_weights.values())
-        if abs(total - 1.0) > 1e-6:
+        if not math.isfinite(total) or abs(total - 1.0) > 1e-6:
             raise ValueError(f"weights must sum to 1.0 (got {total:.4f})")
 
     dimensions = {

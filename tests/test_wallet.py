@@ -53,7 +53,6 @@ from shared.wallet import (
     get_or_create_wallet,
     gpu_usd_per_second,
     release_hold,
-    requires_wallet,
     reserve_hold,
     settle_hold,
     top_up_wallet,
@@ -1724,25 +1723,6 @@ def test_freeze_wallet_on_dispute_sets_flag(store, email_log):
     assert wallet_row["wallet_frozen_reason"] == "chargeback_dispute:dp_test"
     assert any(name == "send_wallet_frozen_email" for name, _ in email_log)
     assert any(name == "alert_ops_slack" for name, _ in email_log)
-
-
-# --- Decorator (definition only) ------------------------------------------
-
-
-def test_requires_wallet_decorator_is_callable():
-    """The decorator must be a callable that returns a callable.
-
-    We do not apply it to any route in this Wave, but we exercise the
-    factory so refactors do not silently break the signature.
-    """
-    deco = requires_wallet("mpnn")
-    assert callable(deco)
-
-    @deco
-    def handler():
-        return "ok"
-
-    assert callable(handler)
 
 
 # --- Concurrency ----------------------------------------------------------

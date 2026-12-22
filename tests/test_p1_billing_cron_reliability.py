@@ -1088,9 +1088,11 @@ class TestStorageAndCronHardening:
         from cron.sweep_stuck_jobs import sweep_stuck_jobs
 
         bad_client = MagicMock()
-        bad_client.table.return_value.select.return_value.eq.return_value.lt.return_value.execute.side_effect = RuntimeError(
+        lt_chain = bad_client.table.return_value.select.return_value.eq.return_value.lt.return_value
+        lt_chain.order.return_value.range.return_value.execute.side_effect = RuntimeError(
             "postgrest 502"
         )
+        lt_chain.execute.side_effect = RuntimeError("postgrest 502")
         with patch("shared.credits.get_service_client", return_value=bad_client), patch(
             "cron.sweep_stuck_jobs._sweep_stranded_holds"
         ):

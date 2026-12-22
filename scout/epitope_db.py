@@ -436,7 +436,7 @@ def _extract_uniprot_from_dbref(pdb_path, chain_id: str) -> str:
 
     pdb_str = str(pdb_path)
 
-    if pdb_str.endswith(".cif"):
+    if pdb_str.lower().endswith((".cif", ".mmcif")):
         return _valid_accession(_extract_uniprot_from_cif(pdb_str, chain_id))
 
     # PDB format: parse DBREF lines
@@ -2207,7 +2207,7 @@ def _extract_chain_sequence(pdb_path, chain_id: str) -> tuple:
 
     try:
         pdb_str = str(pdb_path)
-        if pdb_str.endswith(".cif"):
+        if pdb_str.lower().endswith((".cif", ".mmcif")):
             parser = MMCIFParser(QUIET=True)
         else:
             parser = PDBParser(PERMISSIVE=True, QUIET=True)

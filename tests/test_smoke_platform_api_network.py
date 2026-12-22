@@ -45,9 +45,9 @@ _FAKE_BASE_URL = "https://smoke-test.invalid/api/v1"
 def _load_smoke_module():
     """Import the smoke script by path.
 
-    scripts/ is not a package, and the module resolves RK_LIVE_KEY (through
-    _env_or_die, which sys.exit(2)s when unset) and BASE_URL at import time, so
-    both env vars have to be set before exec_module. BASE_URL is pointed at an
+    scripts/ is not a package, and the module reads RK_LIVE_KEY (defaulting to
+    "" at import and validated inside main()) and BASE_URL at import time, so
+    both env vars are set before exec_module. BASE_URL is pointed at an
     unroutable .invalid host so this file cannot reach the live API -- which
     would create a real lab_campaigns row -- even if some future test forgets
     to stub urlopen.

@@ -180,8 +180,14 @@ def prep_handoff():
     if refusal:
         return jsonify({"error": refusal}), 400
 
+    raw_hotspot_tokens = (
+        request.form.get("hotspot_residues") or ""
+    ).replace(",", " ").split()
+    if len(raw_hotspot_tokens) > 500:
+        return jsonify({"error": "Enter at most 500 hotspot residues."}), 400
     hotspots: list[int] = []
-    for tok in (request.form.get("hotspot_residues") or "").replace(",", " ").split():
+    seen_hotspots: set[int] = set()
+    for tok in raw_hotspot_tokens:
         cid, resnum = split_hotspot(tok, chains)
         if resnum is None:
             return jsonify({"error": f"Hotspot {tok!r} is not a residue number."}), 400
@@ -199,7 +205,9 @@ def prep_handoff():
             return jsonify({"error": (
                 f"Hotspot {tok} is outside the trimmed selection."
             )}), 400
-        hotspots.append(resnum)
+        if resnum not in seen_hotspots:
+            seen_hotspots.add(resnum)
+            hotspots.append(resnum)
 
     try:
         path = upload_input(

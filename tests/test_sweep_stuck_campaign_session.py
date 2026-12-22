@@ -27,6 +27,7 @@ class _Query:
     def __init__(self, rows):
         self._rows = rows
         self._status = None
+        self._rng = None
 
     def select(self, *_a):
         return self
@@ -39,8 +40,20 @@ class _Query:
     def lt(self, *_a):
         return self
 
+    def gte(self, *_a):
+        return self
+
+    def order(self, *_a, **_k):
+        return self
+
+    def range(self, a, b):
+        self._rng = (a, b)
+        return self
+
     def execute(self):
         rows = [r for r in self._rows if r["status"] == self._status]
+        if self._rng is not None:
+            rows = rows[self._rng[0] : self._rng[1] + 1]
         return type("R", (), {"data": rows})()
 
 

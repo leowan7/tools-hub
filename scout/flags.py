@@ -158,13 +158,14 @@ def compute_quality_flags(
             flags.append("electrostatic asymmetry")
 
     # Glycan proximity: patch contains Asn that could be part of N-x-S/T sequon
-    # This is approximate — we check if ASN is present and SER/THR is nearby
+    # (where x != P). Exclude canonical N-P-S/T when PRO is observed at +1.
     if len(parsed) >= 2:
         asn_nums = {num for name, num in parsed if name in _GLYCAN_SEQUON_RESIDUES}
         st_nums = {num for name, num in parsed if name in _GLYCAN_FOLLOW_RESIDUES}
+        pro_nums = {num for name, num in parsed if name == "PRO"}
         for asn_num in asn_nums:
-            # Check if SER/THR is at position +2 (N-x-S/T sequon)
-            if (asn_num + 2) in st_nums:
+            # Check if SER/THR is at position +2 and position +1 is not PRO
+            if (asn_num + 2) in st_nums and (asn_num + 1) not in pro_nums:
                 flags.append("glycan proximity")
                 break
 
