@@ -157,27 +157,27 @@ def create_cny_payment_intent(
         if isinstance(raw_quoted_at, float) and not math.isfinite(raw_quoted_at):
             raise ValueError("non-finite quoted_at")
         quoted_at = int(raw_quoted_at)
+        if err:
+            return None, err
+        if (
+            not amount_cny.is_finite()
+            or amount_cny <= 0
+            or amount_cny != amount_cny.quantize(Decimal("0.01"))
+            or not rate.is_finite()
+            or not (_RATE_MIN <= rate <= _RATE_MAX)
+        ):
+            return None, "Quote is invalid. Pick an amount again."
+        expected_cny = (amount_usd * rate).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        if amount_cny != expected_cny:
+            return None, "Quote is invalid. Pick an amount again."
+        now_ts = int(time.time())
+        if now_ts - quoted_at > QUOTE_TTL_SECONDS:
+            return None, "That price has expired. Pick an amount again for a fresh price."
+        if quoted_at - now_ts > 60:
+            return None, "Quote is invalid. Pick an amount again."
+        amount_fen = int((expected_cny * 100).to_integral_exact())
     except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
         return None, "Quote is invalid. Pick an amount again."
-    if err:
-        return None, err
-    if (
-        not amount_cny.is_finite()
-        or amount_cny <= 0
-        or amount_cny != amount_cny.quantize(Decimal("0.01"))
-        or not rate.is_finite()
-        or not (_RATE_MIN <= rate <= _RATE_MAX)
-    ):
-        return None, "Quote is invalid. Pick an amount again."
-    expected_cny = (amount_usd * rate).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
-    if amount_cny != expected_cny:
-        return None, "Quote is invalid. Pick an amount again."
-    now = time.time()
-    if now - quoted_at > QUOTE_TTL_SECONDS:
-        return None, "That price has expired. Pick an amount again for a fresh price."
-    if quoted_at - now > 60:
-        return None, "Quote is invalid. Pick an amount again."
-    amount_fen = int((amount_cny * 100).to_integral_exact())
     if amount_fen <= 0:
         return None, "Quote is invalid. Pick an amount again."
     stripe = _stripe_client()
@@ -196,7 +196,7 @@ def create_cny_payment_intent(
                 "kind": "topup",
                 "channel": channel,
                 "amount_usd": str(amount_usd),
-                "amount_cny": str(amount_cny),
+                "amount_cny": str(expected_cny),
                 "usd_cny_rate": str(rate),
                 "rate_date": str(quote.get("rate_date") or ""),
             },

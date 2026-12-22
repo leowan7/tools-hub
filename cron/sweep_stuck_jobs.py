@@ -86,7 +86,7 @@ _STRANDED_HOLD_AGE_HOURS = 2
 _STRANDED_HOLD_WINDOW_DAYS = 30
 _HOLD_PAGE = 500
 _SWEEP_PAGE = 500
-_MAX_PAGES = 10_000
+_MAX_PAGES = 200
 _HOLD_CHUNK = 100
 
 
@@ -126,18 +126,29 @@ def _resolve_positive_int(
 
 
 def _paged_sweep_rows(query_factory, *, label: str) -> list[dict]:
-    """Collect all matching rows before mutating so OFFSET cannot drift."""
+    """Collect all matching rows before mutating so this sweeper's own updates
+    cannot shift OFFSET pages (external concurrent transitions are retried on
+    the next cron tick)."""
     rows: list[dict] = []
+    seen_ids: set = set()
+    offset = 0
     for _ in range(_MAX_PAGES):
         page = (
             query_factory()
             .order("id")
-            .range(len(rows), len(rows) + _SWEEP_PAGE - 1)
+            .range(offset, offset + _SWEEP_PAGE - 1)
             .execute()
             .data
             or []
         )
-        rows.extend(page)
+        for row in page:
+            rid = row.get("id") if isinstance(row, dict) else None
+            if rid is not None:
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+            rows.append(row)
+        offset += len(page)
         if len(page) < _SWEEP_PAGE:
             return rows
     raise RuntimeError(f"sweep: {label} pagination exceeded {_MAX_PAGES} pages")

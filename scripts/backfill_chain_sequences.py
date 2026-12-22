@@ -35,11 +35,10 @@ rest.
 
 Storage downloads run one at a time with ``--pause`` seconds after each, and
 the same pause between jobs. A 429, 5xx, network error or statement timeout
-(57014) is retried ``--retries`` times with doubling backoff. A job whose
-write, or a Storage read that failed transiently, still fails is listed for a
-``--ids`` rerun; a read that misses for good (404, empty) is only printed. A
-page, row or piece read that still fails ends the run with exit status 2, the
-resume point and that list.
+(57014) is retried ``--retries`` times with doubling backoff. A job whose write, or a Storage read that failed transiently, still fails is
+listed for a ``--ids`` rerun and exits with status 1; a read that misses for
+good (404, empty) is only printed. A page, row or piece read that still fails
+ends the run with exit status 2, the resume point and that list.
 """
 
 from __future__ import annotations

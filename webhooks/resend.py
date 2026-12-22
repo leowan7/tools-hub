@@ -90,7 +90,11 @@ def event_row(msg_id: str, event: dict) -> Optional[dict]:
         return None
     tags = data.get("tags")
     if isinstance(tags, list):  # send-side shape, in case Resend echoes it
-        tags = {t.get("name"): t.get("value") for t in tags if isinstance(t, dict)}
+        tags = {
+            t["name"]: t.get("value")
+            for t in tags
+            if isinstance(t, dict) and isinstance(t.get("name"), str)
+        }
     tags = tags if isinstance(tags, dict) else {}
     to = data.get("to")
     recipient: Optional[str] = None
@@ -101,7 +105,7 @@ def event_row(msg_id: str, event: dict) -> Optional[dict]:
     raw_kind = tags.get("kind")
     email_kind = raw_kind if isinstance(raw_kind, str) else None
     raw_created = event.get("created_at")
-    event_at = raw_created if isinstance(raw_created, str) else None
+    event_at = raw_created.strip() or None if isinstance(raw_created, str) else None
     return {
         "svix_id": msg_id,
         "resend_email_id": email_id.strip(),

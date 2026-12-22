@@ -16,6 +16,7 @@ import base64
 import importlib
 import io
 import json
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -57,12 +58,32 @@ class TestCIWorkflowsAndRailwayIgnore:
             assert "RK_LIVE_KEY" not in job_env
             assert "METRICS_TOKEN" not in job_env
 
+        # Verify exact step-level wiring in synthetic-smoke.yml
+        drift_steps = (smoke["jobs"]["deploy-drift"].get("steps") or [])
+        for step in drift_steps:
+            step_env = step.get("env") or {}
+            assert "RK_LIVE_KEY" not in step_env
+            assert "METRICS_TOKEN" not in step_env
+
+        smoke_steps = {s["name"]: s for s in (smoke["jobs"]["smoke"].get("steps") or [])}
+        assert "RK_LIVE_KEY" in (smoke_steps["Guard - RK_LIVE_KEY is set"].get("env") or {})
+        assert "RK_LIVE_KEY" in (smoke_steps["Run Platform API smoke"].get("env") or {})
+        assert "METRICS_TOKEN" in (smoke_steps["Check Epitope Scout refusal rate"].get("env") or {})
+        for non_secret_step in ("Checkout", "Set up Python 3.13"):
+            env = smoke_steps[non_secret_step].get("env") or {}
+            assert "RK_LIVE_KEY" not in env
+            assert "METRICS_TOKEN" not in env
+        assert "METRICS_TOKEN" not in (smoke_steps["Run Platform API smoke"].get("env") or {})
+        assert "RK_LIVE_KEY" not in (smoke_steps["Check Epitope Scout refusal rate"].get("env") or {})
+
         probe = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/client-ip-probe.yml").read_text(encoding="utf-8")
         )
         for job in (probe.get("jobs") or {}).values():
             job_env = job.get("env") or {}
             assert "METRICS_TOKEN" not in job_env
+        probe_steps = probe["jobs"]["probe"].get("steps") or []
+        assert any("METRICS_TOKEN" in (s.get("env") or {}) for s in probe_steps)
 
     @pytest.mark.parametrize(
         "rel",
@@ -73,9 +94,17 @@ class TestCIWorkflowsAndRailwayIgnore:
         ],
     )
     def test_workflows_pinned_to_python_313(self, rel):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert '"3.13"' in text or "'3.13'" in text
-        assert '"3.11"' not in text and "'3.11'" not in text
+        data = yaml.safe_load((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        setup_steps = [
+            step
+            for job in (data.get("jobs") or {}).values()
+            for step in (job.get("steps") or [])
+            if str(step.get("uses") or "").startswith("actions/setup-python@")
+        ]
+        assert setup_steps, f"{rel} has no actions/setup-python step"
+        for step in setup_steps:
+            py_ver = str((step.get("with") or {}).get("python-version") or "")
+            assert py_ver == "3.13", f"{rel} step {step.get('name')!r} has python-version={py_ver!r}"
 
     def test_railwayignore_excludes_dev_junk_but_keeps_tmp_calibration(self):
         lines = [
@@ -106,7 +135,7 @@ class TestCronAndOpsScripts:
         with pytest.raises(ValueError):
             daily_digest.send_digest(window_hours=None)
 
-    def test_daily_digest_paged_rows_caps_runaway_pages(self, monkeypatch):
+    def test_daily_digest_paged_rows_caps_runaway_pages_and_deduplicates_drift(self, monkeypatch):
         from cron import daily_digest
 
         monkeypatch.setattr(daily_digest, "_LEDGER_PAGE", 2)
@@ -121,6 +150,87 @@ class TestCronAndOpsScripts:
 
         with pytest.raises(RuntimeError, match="exceeded"):
             daily_digest._paged_rows(lambda: _InfiniteQuery(), label="test_infinite")
+
+        # Concurrent insert shifting OFFSET forward duplicates row id=2 across pages:
+        # _paged_rows must deduplicate without stalling or looping forever.
+        pages = [
+            [{"id": "r1"}, {"id": "r2"}],
+            [{"id": "r2"}, {"id": "r3"}],
+            [{"id": "r4"}],
+        ]
+        calls: list[tuple[int, int]] = []
+
+        class _ShiftingQuery:
+            def __init__(self):
+                self._rng = (0, 1)
+
+            def range(self, a, b):
+                self._rng = (a, b)
+                calls.append((a, b))
+                return self
+
+            def execute(self):
+                idx = self._rng[0] // 2
+                return SimpleNamespace(data=pages[idx] if idx < len(pages) else [])
+
+        monkeypatch.setattr(daily_digest, "_MAX_PAGES", 10)
+        got = daily_digest._paged_rows(lambda: _ShiftingQuery(), label="shifting", id_key="id")
+        assert [r["id"] for r in got] == ["r1", "r2", "r3", "r4"]
+        assert calls == [(0, 1), (2, 3), (4, 5)]
+
+    def test_daily_digest_freezes_window_end_and_orders_append_only_ascending(self, monkeypatch):
+        from cron import daily_digest
+
+        recorded: list[tuple[str, list[tuple[str, object]], list[tuple[str, bool]]]] = []
+
+        class _RecorderQ:
+            def __init__(self, table_name):
+                self._table = table_name
+                self._lt: list[tuple[str, object]] = []
+                self._orders: list[tuple[str, bool]] = []
+
+            def select(self, *_a, **_k):
+                return self
+
+            def gte(self, *_a, **_k):
+                return self
+
+            def lt(self, col, val):
+                self._lt.append((col, val))
+                return self
+
+            def eq(self, *_a, **_k):
+                return self
+
+            def in_(self, *_a, **_k):
+                return self
+
+            def order(self, col, desc=False):
+                self._orders.append((col, desc))
+                return self
+
+            def range(self, *_a, **_k):
+                return self
+
+            def execute(self):
+                recorded.append((self._table, list(self._lt), list(self._orders)))
+                return SimpleNamespace(data=[])
+
+        fake_client = SimpleNamespace(table=lambda name: _RecorderQ(name))
+        monkeypatch.setattr("shared.credits.get_service_client", lambda: fake_client)
+        monkeypatch.setattr("shared.credits.list_all_auth_users", lambda _c: [])
+        payload = daily_digest.build_payload(window_hours=24)
+
+        by_table: dict[str, list[tuple[list[tuple[str, object]], list[tuple[str, bool]]]]] = {}
+        for tbl, lts, orders in recorded:
+            by_table.setdefault(tbl, []).append((lts, orders))
+
+        for tbl in ("signup_rejections", "tool_jobs", "user_events", "wallet_transactions"):
+            assert any(
+                ("created_at", payload.window_end) in lts
+                and orders == [("created_at", False), ("id", False)]
+                for lts, orders in by_table.get(tbl, [])
+            ), f"{tbl} missing frozen window_end upper bound or ascending (created_at, id) order"
 
     def test_reengagement_skips_frozen_wallet_and_internal_emails(self, monkeypatch):
         from cron import reengagement
@@ -218,7 +328,12 @@ class TestCronAndOpsScripts:
         import scripts.finalize_stuck_job as mod
 
         fake_job = SimpleNamespace(
-            id="job-1", user_id="u-1", status="running", tool="boltzgen", inputs={}
+            id="job-1",
+            user_id="u-1",
+            status="running",
+            tool="boltzgen",
+            inputs={},
+            gpu_seconds_used=6000,
         )
         calls = []
 
@@ -239,7 +354,21 @@ class TestCronAndOpsScripts:
         assert len(calls) == 1
         assert calls[0][1]["gpu_seconds_used"] == 750
 
-        for bad in ("0", "-5", "nan", "inf"):
+        # Tiny positive runtime rounds up to 1s (never 0s).
+        calls.clear()
+        monkeypatch.setattr(
+            sys, "argv", ["finalize_stuck_job.py", "--job-id", "job-1", "--runtime-minutes", "0.001", "--commit"]
+        )
+        assert mod.main() == 0
+        assert calls[0][1]["gpu_seconds_used"] == 1
+
+        # Omitted --runtime-minutes preserves heartbeat-persisted job.gpu_seconds_used.
+        calls.clear()
+        monkeypatch.setattr(sys, "argv", ["finalize_stuck_job.py", "--job-id", "job-1", "--commit"])
+        assert mod.main() == 0
+        assert calls[0][1]["gpu_seconds_used"] == 6000
+
+        for bad in ("0", "-5", "nan", "inf", "1e307", "1e8", "1440.1"):
             monkeypatch.setattr(
                 sys, "argv", ["finalize_stuck_job.py", "--job-id", "job-1", "--runtime-minutes", bad]
             )
@@ -268,15 +397,48 @@ class TestCronAndOpsScripts:
     def test_backfill_chain_sequences_validates_args_and_returns_nonzero_on_failure(self, monkeypatch):
         import scripts.backfill_chain_sequences as mod
 
-        monkeypatch.setattr(sys, "argv", ["backfill_chain_sequences.py", "--batch", "0"])
-        with pytest.raises(SystemExit) as exc1:
-            mod.main()
-        assert exc1.value.code == 2
+        for bad_args in (
+            ["--batch", "0"],
+            ["--limit", "-1"],
+            ["--min-age-minutes", "-1"],
+            ["--pause", "-0.1"],
+            ["--pause", "nan"],
+            ["--pause", "inf"],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                mod.main(bad_args)
+            assert exc.value.code == 2
 
-        monkeypatch.setattr(sys, "argv", ["backfill_chain_sequences.py", "--pause", "nan"])
-        with pytest.raises(SystemExit) as exc2:
-            mod.main()
-        assert exc2.value.code == 2
+        class _RowQ:
+            def select(self, *_a, **_k):
+                return self
+
+            def in_(self, *_a, **_k):
+                return self
+
+            def lt(self, *_a, **_k):
+                return self
+
+            def eq(self, *_a, **_k):
+                return self
+
+            def execute(self):
+                return SimpleNamespace(
+                    data=[{"id": "j-1", "user_id": "u-1", "tool": "boltzgen", "status": "succeeded"}]
+                )
+
+        fake_client = SimpleNamespace(table=lambda _name: _RowQ())
+        monkeypatch.setattr(mod, "get_service_client", lambda: fake_client)
+
+        def _failing_backfill(row, *, failed, **_kwargs):
+            failed.add(row["id"])
+            return 0
+
+        monkeypatch.setattr(mod, "backfill_job", _failing_backfill)
+        assert mod.main(["--ids", "j-1", "--pause", "0", "--retries", "0"]) == 1
+
+        monkeypatch.setattr(mod, "backfill_job", lambda _row, **_kwargs: 1)
+        assert mod.main(["--ids", "j-1", "--pause", "0", "--retries", "0"]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -338,15 +500,32 @@ class TestAuthScalingAndStaffCheck:
         found = find_auth_user_by_id(client, "u-9")
         assert found["email"] == "nine@ex.com"
 
-        # Transient 500 error MUST propagate (not silently become None).
+        # Transient 500/502 error MUST propagate even if message says "not found".
         class _ErrAdmin:
             def get_user_by_id(self, _uid):
-                err = RuntimeError("upstream 503")
-                err.status = 503
+                err = RuntimeError("upstream target not found")
+                err.status = 502
                 raise err
 
-        with pytest.raises(RuntimeError, match="upstream 503"):
+        with pytest.raises(RuntimeError, match="upstream target not found"):
             find_auth_user_by_id(SimpleNamespace(auth=SimpleNamespace(admin=_ErrAdmin())), "u-1")
+
+        # Bare DNS/transport "Host not found" (no 404 status) MUST propagate.
+        class _DnsAdmin:
+            def get_user_by_id(self, _uid):
+                raise RuntimeError("Host not found")
+
+        with pytest.raises(RuntimeError, match="Host not found"):
+            find_auth_user_by_id(SimpleNamespace(auth=SimpleNamespace(admin=_DnsAdmin())), "u-1")
+
+        # Non-user dict responses ({}, {"error": "..."}) must normalize to None.
+        class _BadDictAdmin:
+            def get_user_by_id(self, uid):
+                return {} if uid == "empty" else {"error": "unexpected"}
+
+        bad_client = SimpleNamespace(auth=SimpleNamespace(admin=_BadDictAdmin()))
+        assert find_auth_user_by_id(bad_client, "empty") is None
+        assert find_auth_user_by_id(bad_client, "err") is None
 
         # NonCallableMock without get_user_by_id does not accidentally trigger MagicMock auto-attr
         mock_admin = NonCallableMock(spec=["list_users"])
@@ -459,6 +638,25 @@ class TestPillar4Hardening:
         assert row["email_kind"] is None
         assert row["event_at"] is None
 
+        # Unhashable tag name and whitespace-only created_at must not crash or emit blank timestamps.
+        row_unhashable = event_row(
+            "msg_3",
+            {
+                "type": "email.bounced",
+                "created_at": "   ",
+                "data": {
+                    "email_id": "em_2",
+                    "tags": [
+                        {"name": ["kind"], "value": "x"},
+                        {"name": "kind", "value": "welcome"},
+                    ],
+                },
+            },
+        )
+        assert row_unhashable is not None
+        assert row_unhashable["email_kind"] == "welcome"
+        assert row_unhashable["event_at"] is None
+
     def test_email_domain_eu_uni_pattern(self):
         from shared.email_domain import EmailClass, classify_email
 
@@ -508,7 +706,25 @@ class TestPillar4Hardening:
         pi, err = wechat.create_wechat_payment_intent("u-1", sub_fen)
         assert pi is None and "invalid" in err.lower()
 
+        # Huge Decimal precision (>28 digits on quantize) returns invalid instead of InvalidOperation
+        huge_cny = dict(valid_quote, amount_cny="1e27")
+        pi, err = wechat.create_wechat_payment_intent("u-1", huge_cny)
+        assert pi is None and "invalid" in err.lower()
+
+        # Huge quoted_at (>10**308) returns invalid instead of OverflowError
+        huge_ts = dict(valid_quote, quoted_at="9" * 400)
+        pi, err = wechat.create_wechat_payment_intent("u-1", huge_ts)
+        assert pi is None and "invalid" in err.lower()
+
         fake_stripe.PaymentIntent.create.assert_not_called()
+
+        # Trailing zero in amount_cny ("33.380") is accepted and normalized to "33.38" in metadata
+        fake_stripe.PaymentIntent.create.return_value = {"id": "pi_norm", "status": "requires_action"}
+        trailing_zero = dict(valid_quote, amount_cny="33.380")
+        pi, err = wechat.create_wechat_payment_intent("u-1", trailing_zero)
+        assert err is None and pi is not None
+        call_kwargs = fake_stripe.PaymentIntent.create.call_args.kwargs
+        assert call_kwargs["metadata"]["amount_cny"] == "33.38"
 
     def test_wallet_skip_mail_sent_is_bounded_and_requires_wallet_removed(self, monkeypatch):
         from shared import wallet
@@ -668,15 +884,65 @@ class TestPillar4Hardening:
         assert captured["hotspot_residues"] == [10, 20, 30]
 
     def test_rls_inventory_covers_all_tables_and_views(self):
+        from postgrest.exceptions import APIError
         from tests import test_rls
 
-        assert len(test_rls.USER_SCOPED_TABLES) == 12
-        assert len(test_rls.DENY_ALL_TABLES) == 8
-        assert len(test_rls.USER_SCOPED_VIEWS) == 8
-        assert "tool_jobs" in test_rls.USER_SCOPED_TABLES
-        assert "user_profiles" in test_rls.USER_SCOPED_TABLES
-        assert "api_keys" in test_rls.USER_SCOPED_TABLES
-        assert "email_events" in test_rls.DENY_ALL_TABLES
-        assert "scout_handoffs" in test_rls.DENY_ALL_TABLES
-        assert "wallet_30d_spend" in test_rls.USER_SCOPED_VIEWS
-        assert "tool_jobs_p90" in test_rls.USER_SCOPED_VIEWS
+        # Parse every migration in chronological order to compute the live public schema.
+        stmt_re = re.compile(
+            r"(?i)\b(?P<op>create|drop)\s+"
+            r"(?:(?:or\s+replace\s+)?(?:materialized\s+)?(?P<view>view)|(?P<table>table))\s+"
+            r"(?:if\s+(?:not\s+)?exists\s+)?"
+            r"(?:public\.)?\"?(?P<name>[a-z_][a-z0-9_]*)\"?"
+        )
+        schema_tables: set[str] = set()
+        schema_views: set[str] = set()
+        migrations = sorted((REPO_ROOT / "supabase" / "migrations").glob("*.sql"))
+        assert migrations, "supabase/migrations/*.sql must exist"
+        for mig in migrations:
+            sql = re.sub(r"--[^\n]*", "", mig.read_text(encoding="utf-8"))
+            sql = re.sub(r"/\*.*?\*/", "", sql, flags=re.S)
+            for match in stmt_re.finditer(sql):
+                op = match.group("op").lower()
+                name = match.group("name").lower()
+                target = schema_views if match.group("view") else schema_tables
+                if op == "create":
+                    target.add(name)
+                else:
+                    target.discard(name)
+
+        user_tables = set(test_rls.USER_SCOPED_TABLES)
+        deny_tables = set(test_rls.DENY_ALL_TABLES)
+        views = set(test_rls.USER_SCOPED_VIEWS)
+        assert user_tables.isdisjoint(deny_tables)
+        assert (user_tables | deny_tables) == schema_tables
+        assert views == schema_views
+
+        # Exercise all 4 branches of _assert_anon_blocked offline with mock anon_clients.
+        def _client_returning(data):
+            q = MagicMock()
+            q.select.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=data)
+            return SimpleNamespace(table=lambda _rel: q)
+
+        def _client_raising(exc):
+            q = MagicMock()
+            q.select.return_value.limit.return_value.execute.side_effect = exc
+            return SimpleNamespace(table=lambda _rel: q)
+
+        # 1. Empty rows -> pass
+        test_rls._assert_anon_blocked(_client_returning([]), "tool_jobs", kind="table")
+        # 2. Postgres 42501 insufficient_privilege -> pass
+        test_rls._assert_anon_blocked(
+            _client_raising(APIError({"code": "42501", "message": "permission denied"})),
+            "email_events",
+            kind="deny-all table",
+        )
+        # 3. Non-empty rows -> fail
+        with pytest.raises(AssertionError, match="anon read 1 row"):
+            test_rls._assert_anon_blocked(_client_returning([{"id": "1"}]), "tool_jobs", kind="table")
+        # 4. Non-42501 APIError (e.g. missing relation / schema cache error) -> fail
+        with pytest.raises(AssertionError, match="PGRST205"):
+            test_rls._assert_anon_blocked(
+                _client_raising(APIError({"code": "PGRST205", "message": "not found"})),
+                "nonexistent_table",
+                kind="table",
+            )

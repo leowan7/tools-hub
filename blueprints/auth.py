@@ -543,16 +543,21 @@ def google_callback():
     ):
         return _google_refused(_GOOGLE_FAILED, next_url)
     exp = claims.get("exp")
-    if (
-        isinstance(exp, bool)
-        or not isinstance(exp, (int, float))
-        or not _math.isfinite(exp)
-        or exp <= _time.time() - 60
-    ):
+    try:
+        exp_valid = (
+            not isinstance(exp, bool)
+            and isinstance(exp, (int, float))
+            and _math.isfinite(exp)
+            and exp > _time.time() - 60
+        )
+    except OverflowError:
+        exp_valid = False
+    if not exp_valid:
         return _google_refused(_GOOGLE_FAILED, next_url)
     raw_email = claims.get("email")
     email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
-    if not email or claims.get("email_verified") not in (True, "true"):
+    email_verified = claims.get("email_verified")
+    if not email or (email_verified is not True and email_verified != "true"):
         return _google_refused(
             "Google has not verified the email on that account, so it can't "
             "be used to sign in.",

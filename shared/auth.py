@@ -645,6 +645,8 @@ def _auth_user_to_dict(user) -> Optional[dict]:  # noqa: ANN001
     if user is None:
         return None
     if isinstance(user, dict):
+        if user.get("id") is None and user.get("email") is None:
+            return None
         return user
     uid = getattr(user, "id", None)
     email = getattr(user, "email", None)
@@ -663,12 +665,24 @@ def _auth_user_to_dict(user) -> Optional[dict]:  # noqa: ANN001
 
 
 def _is_auth_not_found(exc: Exception) -> bool:
-    for attr in ("status", "status_code", "code"):
+    saw_status = False
+    for attr in ("status", "status_code"):
         val = getattr(exc, attr, None)
-        if val == 404 or str(val) in {"404", "user_not_found"}:
-            return True
+        if val is not None and not isinstance(val, bool):
+            try:
+                status_int = int(val)
+            except (TypeError, ValueError):
+                continue
+            saw_status = True
+            if status_int == 404:
+                return True
+    code = getattr(exc, "code", None)
+    if code is not None and str(code).strip().lower() in {"404", "user_not_found"}:
+        return True
+    if saw_status:
+        return False
     msg = str(exc).lower()
-    return "user not found" in msg or "user_not_found" in msg or "not found" in msg
+    return "user not found" in msg or "user_not_found" in msg
 
 
 def find_auth_user_by_id(client, user_id: str) -> Optional[dict]:  # noqa: ANN001

@@ -45,7 +45,7 @@ from flask import render_template
 logger = logging.getLogger(__name__)
 
 _LEDGER_PAGE = 500
-_MAX_PAGES = 10_000
+_MAX_PAGES = 200
 _IN_CHUNK = 100
 _PAYMENT_KINDS = ("topup", "auto_reload")
 _SPEND_KINDS = ("hold", "hold_release", "charge", "run_debit")
@@ -149,34 +149,60 @@ def _commercial_signals(email: Optional[str], purpose: str) -> List[str]:
     return signals
 
 
-def _paged_rows(query_factory, *, label: str) -> List[dict]:
-    """Fetch all rows from a PostgREST query factory using bounded pagination."""
+def _paged_rows(
+    query_factory,
+    *,
+    label: str,
+    id_key: Optional[str] = "id",
+) -> List[dict]:
+    """Fetch all rows from a PostgREST query factory using bounded pagination.
+
+    Deduplicates by ``id_key`` when rows carry a non-null primary key so a
+    concurrent insert shifting OFFSET pages can never double-count a row.
+    """
     rows: List[dict] = []
+    seen_ids: set = set()
+    offset = 0
     for _ in range(_MAX_PAGES):
         page = (
             query_factory()
-            .range(len(rows), len(rows) + _LEDGER_PAGE - 1)
+            .range(offset, offset + _LEDGER_PAGE - 1)
             .execute()
             .data
             or []
         )
-        rows.extend(page)
+        for row in page:
+            if id_key is not None and isinstance(row, dict):
+                row_id = row.get(id_key)
+                if row_id is not None:
+                    if row_id in seen_ids:
+                        continue
+                    seen_ids.add(row_id)
+            rows.append(row)
+        offset += len(page)
         if len(page) < _LEDGER_PAGE:
             return rows
     raise RuntimeError(f"digest: {label} pagination exceeded {_MAX_PAGES} pages")
 
 
-def _ledger_rows(client, kinds, since_iso: str) -> List[dict]:
-    return _paged_rows(
-        lambda: (
+def _ledger_rows(
+    client,
+    kinds,
+    since_iso: str,
+    until_iso: Optional[str] = None,
+) -> List[dict]:
+    def _build():
+        q = (
             client.table("wallet_transactions")
             .select("id,user_id,kind,amount_usd,created_at")
             .in_("kind", list(kinds))
             .gte("created_at", since_iso)
-            .order("id")
-        ),
-        label="wallet_transactions",
-    )
+        )
+        if until_iso is not None:
+            q = q.lt("created_at", until_iso)
+        return q.order("created_at").order("id")
+
+    return _paged_rows(_build, label="wallet_transactions", id_key="id")
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +320,7 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         return payload
 
     window_start_iso = start.isoformat()
+    window_end_iso = end.isoformat()
 
     # --- 1. New profiles (signups in window) -------------------------------
     profile_rows: List[dict] = []
@@ -303,10 +330,12 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
                 client.table("user_profiles")
                 .select("*")
                 .gte("created_at", window_start_iso)
-                .order("created_at", desc=True)
+                .lt("created_at", window_end_iso)
+                .order("created_at")
                 .order("user_id")
             ),
             label="user_profiles",
+            id_key="user_id",
         )
     except Exception:
         logger.warning("digest: user_profiles query failed", exc_info=True)
@@ -387,17 +416,20 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         rejection_rows = _paged_rows(
             lambda: (
                 client.table("signup_rejections")
-                .select("email,reason,created_at")
+                .select("id,email,reason,created_at")
                 .gte("created_at", window_start_iso)
-                .order("created_at", desc=True)
+                .lt("created_at", window_end_iso)
+                .order("created_at")
                 .order("id")
             ),
             label="signup_rejections",
+            id_key="id",
         )
     except Exception:
         logger.warning("digest: signup_rejections query failed", exc_info=True)
 
     rejection_rows = [r for r in rejection_rows if not _is_internal(r.get("email"))]
+    rejection_rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     reason_groups: dict = defaultdict(list)
     for r in rejection_rows:
         reason_groups[r.get("reason") or "unknown"].append(r)
@@ -425,12 +457,15 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         failed_events = _paged_rows(
             lambda: (
                 client.table("user_events")
-                .select("created_at,props,ip,user_agent")
+                .select("id,created_at,props,ip,user_agent")
                 .gte("created_at", window_start_iso)
+                .lt("created_at", window_end_iso)
                 .eq("event_type", "signup_failed")
+                .order("created_at")
                 .order("id")
             ),
             label="signup_failed_events",
+            id_key="id",
         )
         per_email: dict = defaultdict(list)
         for e in failed_events:
@@ -465,11 +500,14 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         run_rows = _paged_rows(
             lambda: (
                 client.table("tool_jobs")
-                .select("user_id,tool,status,gpu_seconds_used,created_at")
+                .select("id,user_id,tool,status,gpu_seconds_used,created_at")
                 .gte("created_at", window_start_iso)
+                .lt("created_at", window_end_iso)
+                .order("created_at")
                 .order("id")
             ),
             label="tool_jobs",
+            id_key="id",
         )
     except Exception:
         runs_ok = False
@@ -514,11 +552,14 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         event_rows = _paged_rows(
             lambda: (
                 client.table("user_events")
-                .select("user_id,session_id,event_type,path,created_at")
+                .select("id,user_id,session_id,event_type,path,created_at")
                 .gte("created_at", window_start_iso)
+                .lt("created_at", window_end_iso)
+                .order("created_at")
                 .order("id")
             ),
             label="user_events",
+            id_key="id",
         )
     except Exception:
         logger.warning("digest: user_events query failed", exc_info=True)
@@ -630,12 +671,14 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         lapsed_run_rows = _paged_rows(
             lambda: (
                 client.table("tool_jobs")
-                .select("user_id,created_at")
+                .select("id,user_id,created_at")
                 .gte("created_at", lapsed_start.isoformat())
                 .lt("created_at", lapsed_end.isoformat())
+                .order("created_at")
                 .order("id")
             ),
             label="lapsed_tool_jobs",
+            id_key="id",
         )
     except Exception:
         logger.warning("digest: lapsed tool_jobs query failed", exc_info=True)
@@ -643,12 +686,14 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
         lapsed_event_rows = _paged_rows(
             lambda: (
                 client.table("user_events")
-                .select("user_id,created_at")
+                .select("id,user_id,created_at")
                 .gte("created_at", lapsed_start.isoformat())
                 .lt("created_at", lapsed_end.isoformat())
+                .order("created_at")
                 .order("id")
             ),
             label="lapsed_user_events",
+            id_key="id",
         )
     except Exception:
         logger.warning("digest: lapsed user_events query failed", exc_info=True)
@@ -680,8 +725,8 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
     payment_rows: List[dict] = []
     spend_rows: List[dict] = []
     try:
-        payment_rows = _ledger_rows(client, _PAYMENT_KINDS, window_start_iso)
-        spend_rows = _ledger_rows(client, _SPEND_KINDS, window_start_iso)
+        payment_rows = _ledger_rows(client, _PAYMENT_KINDS, window_start_iso, window_end_iso)
+        spend_rows = _ledger_rows(client, _SPEND_KINDS, window_start_iso, window_end_iso)
     except Exception:
         payload.money_ok = False
         logger.warning("digest: wallet_transactions query failed", exc_info=True)
@@ -729,21 +774,28 @@ def build_payload(window_hours: int = 24) -> DigestPayload:
     # --- 8. Email delivery (public.email_events) ---------------------------
     _fold_email_events(payload, client, window_start_iso, internal_ids,
                       payment_rows if payload.money_ok else None,
-                      run_rows if runs_ok else None)
+                      run_rows if runs_ok else None,
+                      until_iso=window_end_iso)
 
     return payload
 
 
-def _email_event_rows(client, since_iso: str) -> List[dict]:
-    return _paged_rows(
-        lambda: (
+def _email_event_rows(
+    client,
+    since_iso: str,
+    until_iso: Optional[str] = None,
+) -> List[dict]:
+    def _build():
+        q = (
             client.table("email_events")
             .select("svix_id,resend_email_id,event_type,recipient,email_kind,user_id,event_at")
             .gte("received_at", since_iso)
-            .order("svix_id")
-        ),
-        label="email_events",
-    )
+        )
+        if until_iso is not None:
+            q = q.lt("received_at", until_iso)
+        return q.order("received_at").order("svix_id")
+
+    return _paged_rows(_build, label="email_events", id_key="svix_id")
 
 
 def _sent_cohort(rows, keep) -> dict:
@@ -761,12 +813,12 @@ def _distinct_by_type(rows, cohort) -> Dict[str, int]:
 
 
 def _fold_email_events(payload, client, since_iso, internal_ids,
-                       payment_rows, run_rows) -> None:
-    """Reads events stored (``received_at``) since ``since_iso``, so a
+                       payment_rows, run_rows, *, until_iso=None) -> None:
+    """Reads events stored (``received_at``) in ``[since_iso, until_iso)``, so a
     webhook Resend retried late still lands in a digest. Cart cohort = emails
     whose ``sent`` event is among them; their events count up to now."""
     try:
-        rows = _email_event_rows(client, since_iso)
+        rows = _email_event_rows(client, since_iso, until_iso=until_iso)
     except Exception:
         payload.cart_events_ok = False
         logger.warning("digest: email_events query failed", exc_info=True)

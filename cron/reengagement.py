@@ -6,7 +6,10 @@ Find users that match all of these conditions:
 
   * Most recent ``tool_jobs`` row is older than 14 days, or they have never
     run a job and signed up more than 14 days ago.
-  * ``user_wallets.balance_usd`` is greater than zero.
+  * ``user_wallets.balance_usd`` is greater than zero and ``wallet_frozen`` is
+    not True.
+  * Not an internal Ranomics/staff account (filtered via
+    ``cron.daily_digest._is_internal``).
   * No re-engagement email has been sent in the last 30 days
     (stamped in ``auth.users.user_metadata.reengagement_email_sent_at``).
   * Not unsubscribed (``user_metadata.email_preferences.marketing_email``
@@ -57,6 +60,8 @@ UTM_CAMPAIGN: str = "14d"
 
 # Chunk size for PostgREST `.in_("user_id", ...)` filters (~3.7 KB per query).
 _IN_CHUNK: int = 100
+_WALLET_PAGE: int = 500
+_MAX_PAGES: int = 200
 
 
 def _parse_ts(val) -> Optional[datetime]:  # noqa: ANN001
@@ -128,25 +133,23 @@ def find_candidates(
     #    excluded (users under dispute review should not be nudged to spend).
     rows: list[dict] = []
     funded_user_ids: list[str] = []
-    _max_pages = 10_000
     try:
         offset = 0
-        page_size = 500
-        for _ in range(_max_pages):
+        for _ in range(_MAX_PAGES):
             page = (
                 client.table("user_wallets")
                 .select("user_id,balance_usd,wallet_frozen")
                 .gt("balance_usd", 0)
                 .order("user_id")
-                .range(offset, offset + page_size - 1)
+                .range(offset, offset + _WALLET_PAGE - 1)
                 .execute()
                 .data
                 or []
             )
             rows.extend(page)
-            if len(page) < page_size:
+            if len(page) < _WALLET_PAGE:
                 break
-            offset += page_size
+            offset += _WALLET_PAGE
         else:
             raise RuntimeError("reengagement: user_wallets pagination exceeded safety cap")
         active_rows = [r for r in rows if r.get("wallet_frozen") is not True]
@@ -176,18 +179,17 @@ def find_candidates(
     try:
         # Supabase JS/PY clients cap returned rows per request.
         # Page each chunk until we have everything for the funded cohort.
-        page_size = 500
         for i in range(0, len(funded_user_ids), _IN_CHUNK):
             chunk = funded_user_ids[i:i + _IN_CHUNK]
             offset = 0
-            for _ in range(_max_pages):
+            for _ in range(_MAX_PAGES):
                 batch = (
                     client.table("tool_jobs")
                     .select("user_id,tool,created_at")
                     .in_("user_id", chunk)
                     .order("created_at", desc=True)
                     .order("id", desc=True)
-                    .range(offset, offset + page_size - 1)
+                    .range(offset, offset + _WALLET_PAGE - 1)
                     .execute()
                     .data
                     or []
@@ -211,9 +213,9 @@ def find_candidates(
                     tool = j.get("tool") or ""
                     if tool:
                         tools_tried.setdefault(uid, set()).add(tool)
-                if len(batch) < page_size:
+                if len(batch) < _WALLET_PAGE:
                     break
-                offset += page_size
+                offset += _WALLET_PAGE
             else:
                 raise RuntimeError("reengagement: tool_jobs pagination exceeded safety cap")
     except Exception:
