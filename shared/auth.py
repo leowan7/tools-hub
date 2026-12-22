@@ -45,6 +45,18 @@ from shared.supabase_client import get_supabase_client
 # Emails that bypass the public-user gate on /admin/* routes.
 STAFF_EMAILS: frozenset[str] = frozenset({"leo@ranomics.com"})
 
+
+def is_staff_email(email: Optional[str]) -> bool:
+    """True when ``email`` matches ``STAFF_EMAILS`` (case-insensitive, trimmed)."""
+    if not isinstance(email, str):
+        return False
+    normalized = email.strip().lower()
+    if not normalized:
+        return False
+    return normalized in {
+        e.strip().lower() for e in STAFF_EMAILS if isinstance(e, str) and e.strip()
+    }
+
 # Form-submit guards on /signup.
 #   MIN_FILL_SECONDS  Floor on time-to-submit. Effectively disabled
 #                     (0) because the floor was false-positiving real
@@ -613,6 +625,106 @@ def _created_user_id(response) -> Optional[str]:  # noqa: ANN001
 
 
 _FILTER_PAGE = 1000
+_MAX_AUTH_USER_PAGES = 1000
+
+
+def _has_real_attr(obj, name: str) -> bool:  # noqa: ANN001
+    """True when ``obj`` exposes ``name`` without triggering MagicMock auto-creation."""
+    from unittest.mock import NonCallableMock  # noqa: PLC0415
+
+    if obj is None:
+        return False
+    if isinstance(obj, NonCallableMock):
+        children = getattr(obj, "_mock_children", None) or {}
+        return name in getattr(obj, "__dict__", {}) or name in children
+    return hasattr(obj, name)
+
+
+def _auth_user_to_dict(user) -> Optional[dict]:  # noqa: ANN001
+    """Normalize a GoTrue User object or dict to a plain dict."""
+    if user is None:
+        return None
+    if isinstance(user, dict):
+        if user.get("id") is None and user.get("email") is None:
+            return None
+        return user
+    uid = getattr(user, "id", None)
+    email = getattr(user, "email", None)
+    if uid is None and email is None:
+        return None
+    meta = getattr(user, "user_metadata", None)
+    app_meta = getattr(user, "app_metadata", None)
+    return {
+        "id": uid,
+        "email": email,
+        "user_metadata": meta if isinstance(meta, dict) else {},
+        "app_metadata": app_meta if isinstance(app_meta, dict) else {},
+        "banned_until": getattr(user, "banned_until", None),
+        "created_at": getattr(user, "created_at", None),
+    }
+
+
+def _is_auth_not_found(exc: Exception) -> bool:
+    saw_status = False
+    for attr in ("status", "status_code"):
+        val = getattr(exc, attr, None)
+        if val is not None and not isinstance(val, bool):
+            try:
+                status_int = int(val)
+            except (TypeError, ValueError):
+                continue
+            saw_status = True
+            if status_int == 404:
+                return True
+    code = getattr(exc, "code", None)
+    if code is not None and str(code).strip().lower() in {"404", "user_not_found"}:
+        return True
+    if saw_status:
+        return False
+    msg = str(exc).lower()
+    return "user not found" in msg or "user_not_found" in msg
+
+
+def find_auth_user_by_id(client, user_id: str) -> Optional[dict]:  # noqa: ANN001
+    """Return the auth user dict for ``user_id`` in O(1) via ``get_user_by_id``.
+
+    Maps 404 / user-not-found responses to ``None`` while letting transient
+    transport or server errors propagate. Falls back to ``list_all_auth_users``
+    only when a test double does not implement ``get_user_by_id``.
+    """
+    target_id = str(user_id or "").strip()
+    if not target_id or client is None:
+        return None
+
+    admin = getattr(getattr(client, "auth", None), "admin", None)
+    if _has_real_attr(admin, "get_user_by_id"):
+        get_fn = getattr(admin, "get_user_by_id", None)
+        if callable(get_fn):
+            try:
+                resp = get_fn(target_id)
+            except Exception as exc:
+                if _is_auth_not_found(exc):
+                    return None
+                raise
+            if resp is None:
+                return None
+            if isinstance(resp, dict):
+                user_obj = resp.get("user") if "user" in resp else resp
+            elif hasattr(resp, "user"):
+                user_obj = resp.user
+            else:
+                user_obj = resp
+            return _auth_user_to_dict(user_obj)
+
+    from shared.credits import list_all_auth_users  # noqa: PLC0415
+
+    for user in list_all_auth_users(client):
+        uid = getattr(user, "id", None) or (
+            user.get("id") if isinstance(user, dict) else None
+        )
+        if uid is not None and str(uid) == target_id:
+            return _auth_user_to_dict(user)
+    return None
 
 
 def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN001
@@ -635,10 +747,10 @@ def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN0
     target = (email or "").strip().lower()
     if not target:
         return None
-    req_fn = getattr(getattr(getattr(client, "auth", None), "admin", None), "_request", None)
+    admin = getattr(getattr(client, "auth", None), "admin", None)
+    req_fn = getattr(admin, "_request", None) if _has_real_attr(admin, "_request") else None
     if callable(req_fn):
-        page = 1
-        while True:
+        for page in range(1, _MAX_AUTH_USER_PAGES + 1):
             response = req_fn(
                 "GET",
                 "admin/users",
@@ -650,7 +762,9 @@ def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN0
                     return user
             if len(users) < _FILTER_PAGE:
                 return None
-            page += 1
+        raise RuntimeError(
+            f"find_auth_user_by_email pagination exceeded {_MAX_AUTH_USER_PAGES} pages"
+        )
 
     # Fallback when a client double (or future supabase-py release) exposes
     # only the public list_users() interface without private _request.
@@ -661,14 +775,7 @@ def find_auth_user_by_email(client, email: str) -> Optional[dict]:  # noqa: ANN0
             user.get("email") if isinstance(user, dict) else None
         )
         if candidate and candidate.lower() == target:
-            if isinstance(user, dict):
-                return user
-            return {
-                "id": getattr(user, "id", None),
-                "email": candidate,
-                "app_metadata": getattr(user, "app_metadata", None) or {},
-                "banned_until": getattr(user, "banned_until", None),
-            }
+            return _auth_user_to_dict(user)
     return None
 
 
@@ -927,15 +1034,16 @@ def login_required(f):
 def require_staff(f):
     """Flask route decorator that restricts a route to Ranomics staff.
 
-    Staff membership is determined by ``STAFF_EMAILS``. Returns 403 for
-    authenticated non-staff users; redirects to /login for unauthenticated.
+    Staff membership is determined by ``STAFF_EMAILS`` (case-insensitive via
+    :func:`is_staff_email`). Returns 404 for authenticated non-staff users;
+    redirects to /login for unauthenticated requests.
     """
     @wraps(f)
     def decorated_function(*args, **kwargs):
         email = session.get("user_email")
         if not email:
             return redirect(url_for("auth.login", next=_login_next()))
-        if email not in STAFF_EMAILS:
+        if not is_staff_email(email):
             # Staff-only routes return 404 rather than 403 so their
             # existence is not revealed to authenticated non-staff users.
             return render_template("404.html"), 404

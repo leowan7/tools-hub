@@ -53,7 +53,7 @@ def _env_or_die(name: str) -> str:
 
 
 BASE_URL = os.environ.get("PLATFORM_API_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
-RK_LIVE_KEY = _env_or_die("RK_LIVE_KEY")
+RK_LIVE_KEY = os.environ.get("RK_LIVE_KEY", "")
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +465,9 @@ def _service_cleanup(experiment_id: str) -> bool:
 
 
 def main() -> int:
+    global RK_LIVE_KEY
+    if not RK_LIVE_KEY:
+        RK_LIVE_KEY = _env_or_die("RK_LIVE_KEY")
     print(f"smoke_platform_api.py against {BASE_URL}")
     print(f"  started_at: {_now_iso_utc()}\n")
 
@@ -534,7 +537,9 @@ def _summarise(steps: list[Step], experiment_id: str | None, *, cleaned: bool, s
     if experiment_id and cleaned:
         print(f"experiment_id {experiment_id} created and withdrawn; no leftover row.")
     elif experiment_id:
-        # Withdraw did not run or did not pass — the row is still present.
+        # Withdraw or service cleanup did not run or did not pass — the row is
+        # still present, so never report PASS or exit 0.
+        all_passed = False
         print(f"experiment_id created but NOT cleaned up: {experiment_id}")
         print("  -> review at https://tools.ranomics.com/admin/lab-projects")
         print("  -> the withdraw step did not pass; drop the row by hand:")

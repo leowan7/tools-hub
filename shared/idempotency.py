@@ -261,14 +261,13 @@ def _claim_key(
     Failing closed here would instead take every guarded route down
     permanently in an environment that never had Supabase configured.
 
-    Do NOT restate that as "the wallet decorator refuses". It does not, twice
-    over: only one of the nine guarded routes carries ``requires_wallet`` at all
+    Do NOT restate that as "the wallet decorator refuses". Only one of the nine
+    guarded routes carries ``requires_wallet`` at all
     (``blueprints/tools.py::tool_submit``), and the decorator it carries is
-    ``shared/wallet_guard.py``'s, which on a null wallet row deliberately falls
-    THROUGH to the handler (its ``wallet_row is None`` arm) rather than
-    blocking. The ``requires_wallet`` that does gate on a preflight is
-    ``shared/wallet.py::requires_wallet`` and it is wired to no route at all.
-    An earlier version of this paragraph claimed that chain and was wrong.
+    ``shared/wallet_guard.py::requires_wallet``, which on a null wallet row
+    deliberately falls THROUGH to the handler (its ``wallet_row is None`` arm)
+    rather than blocking. An earlier version of this paragraph claimed the
+    decorator refused and was wrong.
 
     One configuration is deliberately NOT given the open answer, because it is
     the one where open is most dangerous. With ``SUPABASE_URL`` and an anon key

@@ -84,8 +84,74 @@ _STRANDED_HOLD_AGE_HOURS = 2
 # ponytail: holds older than this are never retried; page the scan instead if a
 # release can stay failing that long.
 _STRANDED_HOLD_WINDOW_DAYS = 30
-_HOLD_PAGE = 1000
+_HOLD_PAGE = 500
+_SWEEP_PAGE = 500
+_MAX_PAGES = 200
 _HOLD_CHUNK = 100
+
+
+def _resolve_positive_int(
+    value: Optional[int],
+    *,
+    env_name: str,
+    default: int,
+    arg_name: str,
+    max_value: int,
+) -> int:
+    if value is not None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 1
+            or value > max_value
+        ):
+            raise ValueError(
+                f"{arg_name} must be an integer in [1, {max_value}], got {value!r}"
+            )
+        return value
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{env_name} must be an integer in [1, {max_value}], got {raw!r}"
+        ) from exc
+    if parsed < 1 or parsed > max_value:
+        raise ValueError(
+            f"{env_name} must be an integer in [1, {max_value}], got {parsed!r}"
+        )
+    return parsed
+
+
+def _paged_sweep_rows(query_factory, *, label: str) -> list[dict]:
+    """Collect all matching rows before mutating so this sweeper's own updates
+    cannot shift OFFSET pages (external concurrent transitions are retried on
+    the next cron tick)."""
+    rows: list[dict] = []
+    seen_ids: set = set()
+    offset = 0
+    for _ in range(_MAX_PAGES):
+        page = (
+            query_factory()
+            .order("id")
+            .range(offset, offset + _SWEEP_PAGE - 1)
+            .execute()
+            .data
+            or []
+        )
+        for row in page:
+            rid = row.get("id") if isinstance(row, dict) else None
+            if rid is not None:
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+            rows.append(row)
+        offset += len(page)
+        if len(page) < _SWEEP_PAGE:
+            return rows
+    raise RuntimeError(f"sweep: {label} pagination exceeded {_MAX_PAGES} pages")
 
 
 def _sweep_stranded_holds(client, now: datetime, summary: dict) -> None:
@@ -106,7 +172,7 @@ def _sweep_stranded_holds(client, now: datetime, summary: dict) -> None:
     from shared.wallet import release_hold  # noqa: PLC0415
 
     hold_ids: list[str] = []
-    while True:
+    for _ in range(_MAX_PAGES):
         page = (
             client.table("wallet_transactions")
             .select("id")
@@ -122,6 +188,8 @@ def _sweep_stranded_holds(client, now: datetime, summary: dict) -> None:
         hold_ids.extend(str(r["id"]) for r in page)
         if len(page) < _HOLD_PAGE:
             break
+    else:
+        raise RuntimeError(f"sweep: stranded_holds pagination exceeded {_MAX_PAGES} pages")
 
     for start in range(0, len(hold_ids), _HOLD_CHUNK):
         chunk = hold_ids[start:start + _HOLD_CHUNK]
@@ -212,16 +280,20 @@ def sweep_stuck_jobs(
     from shared.credits import get_service_client  # noqa: PLC0415
     from shared.jobs import timeout_stuck_job  # noqa: PLC0415
 
-    pending_minutes = pending_age_minutes
-    if pending_minutes is None:
-        pending_minutes = int(
-            os.environ.get("STUCK_PENDING_AGE_MINUTES", "30") or 30
-        )
-    running_hours = running_age_hours
-    if running_hours is None:
-        running_hours = int(
-            os.environ.get("STUCK_RUNNING_AGE_HOURS", "6") or 6
-        )
+    pending_minutes = _resolve_positive_int(
+        pending_age_minutes,
+        env_name="STUCK_PENDING_AGE_MINUTES",
+        default=30,
+        arg_name="pending_age_minutes",
+        max_value=60 * 24 * 30,
+    )
+    running_hours = _resolve_positive_int(
+        running_age_hours,
+        env_name="STUCK_RUNNING_AGE_HOURS",
+        default=6,
+        arg_name="running_age_hours",
+        max_value=24 * 30,
+    )
 
     now = datetime.now(timezone.utc)
     pending_cutoff = (now - timedelta(minutes=pending_minutes)).isoformat()
@@ -244,14 +316,14 @@ def sweep_stuck_jobs(
     # first heartbeat fired. created_at is the right anchor because
     # started_at is null until mark_running.
     try:
-        stuck_pending = (
-            client.table("tool_jobs")
-            .select("id")
-            .eq("status", "pending")
-            .lt("created_at", pending_cutoff)
-            .execute()
-            .data
-            or []
+        stuck_pending = _paged_sweep_rows(
+            lambda: (
+                client.table("tool_jobs")
+                .select("id")
+                .eq("status", "pending")
+                .lt("created_at", pending_cutoff)
+            ),
+            label="stuck_pending",
         )
     except Exception as exc:
         logger.warning("sweep: stuck-pending query failed", exc_info=True)
@@ -279,14 +351,14 @@ def sweep_stuck_jobs(
     # first transitions to running, so a row that just moved out of
     # pending will not be timed out prematurely.
     try:
-        stuck_running = (
-            client.table("tool_jobs")
-            .select("id, tool, campaign_id, started_at")
-            .eq("status", "running")
-            .lt("started_at", running_cutoff)
-            .execute()
-            .data
-            or []
+        stuck_running = _paged_sweep_rows(
+            lambda: (
+                client.table("tool_jobs")
+                .select("id, tool, campaign_id, started_at")
+                .eq("status", "running")
+                .lt("started_at", running_cutoff)
+            ),
+            label="stuck_running",
         )
     except Exception as exc:
         logger.warning("sweep: stuck-running query failed", exc_info=True)

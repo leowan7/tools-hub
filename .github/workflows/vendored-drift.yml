@@ -18,9 +18,13 @@ on:
       - 'shared/uniprot_lookup.py'
       - 'shared/VENDORED_SHA256.lock'
 
+permissions:
+  contents: read
+
 jobs:
   verify-vendored-sha:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: Verify vendored SHA256

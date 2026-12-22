@@ -28,6 +28,7 @@ light-chain spans are all gone with it. Nothing here now varies by chain type.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import List, Optional, Sequence
 
@@ -47,6 +48,7 @@ DEAMIDATION_HIGH = {"NG", "NS", "NT"}
 DEAMIDATION_LOW = {"NH", "NA"}
 ISOMERIZATION = {"DG", "DS", "DT", "DH"}
 N_GLYCOSYLATION_REGEX = re.compile(r"N[^P][ST]")
+_N_GLYCOSYLATION_OVERLAP_REGEX = re.compile(r"(?=(N[^P][ST]))")
 FRAGMENTATION = {"DP"}
 INTEGRIN = {"RGD"}
 
@@ -103,9 +105,16 @@ def _motif_exposed(
     if any(not (0 <= i < len(residue_rsa)) for i in window):
         return None
     values = [residue_rsa[i] for i in window]
-    # Same rule for a residue of unknown type inside the motif: one None makes
-    # the motif's exposure unknown rather than deciding it from its neighbours.
-    if any(v is None for v in values):
+    # Same rule for a residue of unknown/non-finite RSA inside the motif: one
+    # None, bool, non-numeric, or NaN/inf value makes exposure unknown rather
+    # than letting max() compare or misclassify it.
+    if any(
+        v is None
+        or isinstance(v, bool)
+        or not isinstance(v, (int, float))
+        or not math.isfinite(v)
+        for v in values
+    ):
         return None
     return max(values) > EXPOSED_RESIDUE_RSA
 
@@ -209,12 +218,13 @@ def find_liabilities(
                 _record(position, dipeptide, "fragmentation", "medium", residue_rsa)
             )
 
-    # N-linked glycosylation (N-X-S/T, X != P) — 3-residue regex scan.
-    for match in N_GLYCOSYLATION_REGEX.finditer(cleaned):
+    # N-linked glycosylation (N-X-S/T, X != P) — overlapping 3-residue lookahead
+    # scan so adjacent sequons like NNST emit both NNS and NST.
+    for match in _N_GLYCOSYLATION_OVERLAP_REGEX.finditer(cleaned):
         findings.append(
             _record(
                 match.start() + 1,
-                match.group(),
+                match.group(1),
                 "n_glycosylation",
                 "high",
                 residue_rsa,

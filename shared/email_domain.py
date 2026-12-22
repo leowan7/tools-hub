@@ -150,13 +150,31 @@ ACADEMIC_SUFFIXES: tuple[str, ...] = (
     ".ac.ir",
     ".ac.id",
     ".ac.th",
-    ".uni-",
     ".university",
     ".college",
     ".institute.edu",
     ".harvard.edu",
     ".mit.edu",
 )
+
+# European ccTLDs where ``uni-<city>.<tld>`` (and subdomains such as
+# ``med.uni-tuebingen.de``) denotes a public university. Scoped away from
+# generic TLDs (.com/.io/.ai) so commercial domains like ``uni-biotech.com``
+# still classify as BUSINESS.
+_EU_UNI_PREFIX_TLDS: frozenset[str] = frozenset({
+    "de", "at", "ch", "it", "fr", "es", "nl", "be", "se", "no", "dk", "fi",
+    "pl", "cz", "hu", "ro", "gr", "pt", "eu",
+})
+
+
+def _is_eu_uni_domain(domain: str) -> bool:
+    labels = domain.split(".")
+    return (
+        len(labels) >= 2
+        and labels[-1] in _EU_UNI_PREFIX_TLDS
+        and labels[-2].startswith("uni-")
+        and len(labels[-2]) > 4
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +251,8 @@ def classify_email(email: str | None) -> EmailClass:
     for suffix in ACADEMIC_SUFFIXES:
         if domain.endswith(suffix):
             return EmailClass.ACADEMIC
+    if _is_eu_uni_domain(domain):
+        return EmailClass.ACADEMIC
 
     if domain in PERSONAL_DOMAINS:
         return EmailClass.PERSONAL

@@ -55,11 +55,11 @@ jobs:
     name: What does Railway's edge actually send us
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
-      URL: https://tools.ranomics.com/debug/client-ip
     steps:
       - name: Read /debug/client-ip under several forwarding headers
+        env:
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          URL: https://tools.ranomics.com/debug/client-ip
         run: |
           if [ -z "${METRICS_TOKEN}" ]; then
             echo "::warning title=Probe skipped::METRICS_TOKEN repo secret is not set."

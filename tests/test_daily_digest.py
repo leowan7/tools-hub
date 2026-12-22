@@ -22,6 +22,8 @@ class _Query:
     def __init__(self, rows, broken):
         self._rows = [dict(r) for r in rows]
         self._broken = broken
+        self._orders = []
+        self._range = None
 
     def select(self, *_a, **_k):
         return self
@@ -43,17 +45,26 @@ class _Query:
         return self
 
     def order(self, col, desc=False):
-        self._rows.sort(key=lambda r: r.get(col), reverse=desc)
+        self._orders.append((col, desc))
         return self
 
     def range(self, start, end):
-        self._rows = self._rows[start:end + 1]
+        self._range = (start, end)
         return self
 
     def execute(self):
         if self._broken:
             raise RuntimeError("table unreadable")
-        return SimpleNamespace(data=self._rows)
+        rows = list(self._rows)
+        for col, desc in reversed(self._orders):
+            rows.sort(
+                key=lambda r, c=col: (r.get(c) is None, r.get(c) if r.get(c) is not None else ""),
+                reverse=desc,
+            )
+        if self._range is not None:
+            start, end = self._range
+            rows = rows[start:end + 1]
+        return SimpleNamespace(data=rows)
 
 
 class _Client:

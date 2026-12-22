@@ -73,7 +73,7 @@ def detect_interfaces(pdb_path, target_chain_id: str) -> list:
 
     pdb_str = str(pdb_path)
     try:
-        if pdb_str.endswith(".cif"):
+        if pdb_str.lower().endswith((".cif", ".mmcif")):
             parser = MMCIFParser(QUIET=True)
         else:
             parser = PDBParser(PERMISSIVE=True, QUIET=True)

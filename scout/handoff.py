@@ -231,9 +231,11 @@ def create_handoff(
             return None
         path = job_dir / "input.pdb"
         if not path.is_file():
-            cif_path = job_dir / "input.cif"
-            if cif_path.is_file():
-                path = cif_path
+            for ext in (".cif", ".mmcif"):
+                candidate = job_dir / f"input{ext}"
+                if candidate.is_file():
+                    path = candidate
+                    break
     staged_filename = (
         f"{path.stem}.pdb"
         if path.suffix.lower() in (".cif", ".mmcif")
@@ -276,9 +278,16 @@ def create_handoff(
     return handoff_id
 
 
+def _tools_origin() -> str:
+    """Resolve TOOLS_ORIGIN dynamically so runtime env updates take effect."""
+    env_val = os.environ.get("TOOLS_ORIGIN")
+    origin = env_val if env_val is not None and env_val.strip() else TOOLS_ORIGIN
+    return (origin or "https://tools.ranomics.com").strip().rstrip("/")
+
+
 def handoff_redirect_url(tool_slug: str, handoff_id: str) -> str:
     """Build the tools-hub URL the browser is redirected to."""
-    return f"{TOOLS_ORIGIN}/tools/{tool_slug}?handoff={handoff_id}"
+    return f"{_tools_origin()}/tools/{tool_slug}?handoff={handoff_id}"
 
 
 def campaign_redirect_url(handoff_id: str) -> str:
@@ -289,4 +298,4 @@ def campaign_redirect_url(handoff_id: str) -> str:
     asks which SHAPE of binder the customer wants and then which designer,
     so the Scout POST names no tool (blueprints/chains.py::binder_campaign).
     """
-    return f"{TOOLS_ORIGIN}/binder-campaign?handoff={handoff_id}"
+    return f"{_tools_origin()}/binder-campaign?handoff={handoff_id}"

@@ -308,8 +308,8 @@ def parse_pdb(pdb_path: Union[str, Path]) -> ParseResult:
     # 1. Select parser based on file extension.
     # ------------------------------------------------------------------
     extension = structure_path.suffix.lower()
-    if extension == ".cif":
-        # MMCIFParser for .cif files; QUIET suppresses internal stderr noise.
+    if extension in (".cif", ".mmcif"):
+        # MMCIFParser for .cif / .mmcif files; QUIET suppresses internal stderr noise.
         biopython_parser = MMCIFParser(QUIET=True)
         structure_id = structure_path.stem
     else:
@@ -356,7 +356,7 @@ def parse_pdb(pdb_path: Union[str, Path]) -> ParseResult:
     selected_model = all_models[0]
 
     # Build chain_id → name lookup from file headers.
-    if extension == ".cif":
+    if extension in (".cif", ".mmcif"):
         chain_name_map = _chain_names_from_cif(structure_path)
     else:
         chain_name_map = _chain_names_from_pdb(structure)

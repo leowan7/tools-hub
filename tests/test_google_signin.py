@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -46,6 +47,7 @@ def _id_token(**overrides) -> str:
         "aud": CLIENT_ID,
         "email": "Ada@Example.org",
         "email_verified": True,
+        "exp": int(time.time()) + 300,
     }
     claims.update(overrides)
     body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
@@ -65,12 +67,18 @@ def _start(client, next_value=None) -> tuple[str, str]:
     assert params["redirect_uri"] == ["https://tools.example.test/auth/google/callback"]
     assert params["code_challenge_method"] == ["S256"]
     assert params["scope"] == ["openid email profile"]
+    assert params.get("nonce") and len(params["nonce"][0]) >= 20
     return params["state"][0], params["code_challenge"][0]
 
 
 def _callback(client, state, *, id_token=None, user=None, register=None):
+    token = id_token
+    if token is None:
+        with client.session_transaction() as sess:
+            pending_nonce = (sess.get("google_oauth") or {}).get("nonce")
+        token = _id_token(nonce=pending_nonce)
     token_resp = MagicMock()
-    token_resp.json.return_value = {"id_token": id_token or _id_token()}
+    token_resp.json.return_value = {"id_token": token}
     with patch("blueprints.auth.requests.post", return_value=token_resp) as post, \
             patch("shared.credits.get_service_client", return_value=object()), \
             patch("shared.auth.find_auth_user_by_email", return_value=user), \
@@ -164,7 +172,11 @@ def test_banned_user_is_refused(client):
 
 def test_unverified_email_is_refused(client):
     state, _ = _start(client)
-    resp, mocks = _callback(client, state, id_token=_id_token(email_verified=False))
+    with client.session_transaction() as sess:
+        nonce = sess["google_oauth"]["nonce"]
+    resp, mocks = _callback(
+        client, state, id_token=_id_token(nonce=nonce, email_verified=False)
+    )
 
     assert resp.status_code == 200 and b"has not verified" in resp.data
     mocks.register.assert_not_called()

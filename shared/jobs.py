@@ -3056,32 +3056,28 @@ def _resolve_email_for_user(user_id: str) -> Optional[str]:
 def resolve_user_email_and_meta(
     user_id: str,
 ) -> tuple[Optional[str], dict]:
-    """Return ``(email, user_metadata)`` for ``user_id`` in one round-trip.
+    """Return ``(email, user_metadata)`` for ``user_id`` in one O(1) round-trip.
 
-    Used by the completion-email path so the opt-out check does not cost
-    a second ``admin.list_users()`` call after the email lookup. Returns
-    ``(None, {})`` when the user cannot be found or the service client
-    is unavailable.
+    Uses :func:`shared.auth.find_auth_user_by_id` (``get_user_by_id``) rather
+    than paging every auth user. Returns ``(None, {})`` when the user cannot be
+    found or the service client is unavailable.
     """
     client = get_service_client()
     if client is None:
         return None, {}
     try:
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
+        from shared.auth import find_auth_user_by_id  # noqa: PLC0415
 
-        for u in list_all_auth_users(client):
-            uid = getattr(u, "id", None) or (
-                u.get("id") if isinstance(u, dict) else None
-            )
-            if uid != user_id:
-                continue
-            email = getattr(u, "email", None) or (
-                u.get("email") if isinstance(u, dict) else None
-            )
-            meta = getattr(u, "user_metadata", None)
-            if meta is None and isinstance(u, dict):
-                meta = u.get("user_metadata")
-            return email, meta if isinstance(meta, dict) else {}
+        user = find_auth_user_by_id(client, user_id)
+        if user is None:
+            return None, {}
+        email = getattr(user, "email", None) or (
+            user.get("email") if isinstance(user, dict) else None
+        )
+        meta = getattr(user, "user_metadata", None)
+        if meta is None and isinstance(user, dict):
+            meta = user.get("user_metadata")
+        return email, meta if isinstance(meta, dict) else {}
     except Exception:
         logger.warning("Could not resolve email for user %s", user_id, exc_info=True)
     return None, {}
