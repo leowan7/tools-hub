@@ -75,23 +75,41 @@ def _uuid_or_none(value: Any) -> Optional[str]:
 
 def event_row(msg_id: str, event: dict) -> Optional[dict]:
     """The ``email_events`` row for ``event``, or None when it is not stored."""
-    data = event.get("data") or {}
-    if event.get("type") not in STORED_EVENT_TYPES or not data.get("email_id"):
+    if not isinstance(event, dict):
+        return None
+    data = event.get("data")
+    event_type = event.get("type")
+    if (
+        not isinstance(data, dict)
+        or not isinstance(event_type, str)
+        or event_type not in STORED_EVENT_TYPES
+    ):
+        return None
+    email_id = data.get("email_id")
+    if not isinstance(email_id, str) or not email_id.strip():
         return None
     tags = data.get("tags")
     if isinstance(tags, list):  # send-side shape, in case Resend echoes it
         tags = {t.get("name"): t.get("value") for t in tags if isinstance(t, dict)}
     tags = tags if isinstance(tags, dict) else {}
     to = data.get("to")
-    recipient = to[0] if isinstance(to, list) and to else (to if isinstance(to, str) else None)
+    recipient: Optional[str] = None
+    if isinstance(to, list) and to and isinstance(to[0], str):
+        recipient = to[0]
+    elif isinstance(to, str):
+        recipient = to
+    raw_kind = tags.get("kind")
+    email_kind = raw_kind if isinstance(raw_kind, str) else None
+    raw_created = event.get("created_at")
+    event_at = raw_created if isinstance(raw_created, str) else None
     return {
         "svix_id": msg_id,
-        "resend_email_id": str(data["email_id"]),
-        "event_type": event["type"].removeprefix("email."),
+        "resend_email_id": email_id.strip(),
+        "event_type": event_type.removeprefix("email."),
         "recipient": recipient,
-        "email_kind": tags.get("kind"),
+        "email_kind": email_kind,
         "user_id": _uuid_or_none(tags.get("user_id")),
-        "event_at": event.get("created_at"),
+        "event_at": event_at,
     }
 
 

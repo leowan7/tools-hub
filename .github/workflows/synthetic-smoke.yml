@@ -203,19 +203,18 @@ jobs:
     name: Platform API end-to-end smoke
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      RK_LIVE_KEY: ${{ secrets.RK_LIVE_KEY }}
-      METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: '3.13'
 
       - name: Guard - RK_LIVE_KEY is set
+        env:
+          RK_LIVE_KEY: ${{ secrets.RK_LIVE_KEY }}
         run: |
           if [ -z "${RK_LIVE_KEY}" ]; then
             echo "::error::RK_LIVE_KEY repo secret is not set. Mint a member-role key at https://tools.ranomics.com/account/api-keys and add it under Settings > Secrets and variables > Actions."
@@ -230,6 +229,8 @@ jobs:
       # to stop it running: every step above it is either setup or a guard on
       # its OWN credential (RK_LIVE_KEY).
       - name: Run Platform API smoke
+        env:
+          RK_LIVE_KEY: ${{ secrets.RK_LIVE_KEY }}
         run: python scripts/smoke_platform_api.py
 
       # Same rules: stdlib only, non-zero exit fails the job. Deliberately the
@@ -259,6 +260,8 @@ jobs:
       # (default 50, the denominator below which the check reports and skips
       # because the counters reset on deploy).
       - name: Check Epitope Scout refusal rate
+        env:
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
         run: |
           if [ -z "${METRICS_TOKEN}" ]; then
             echo "::warning title=Refusal-rate check SKIPPED::METRICS_TOKEN repo secret is not set, so the Epitope Scout refusal-rate alarm did NOT run. Generate one (e.g. openssl rand -hex 32), add it under Settings > Secrets and variables > Actions, and set the SAME value as a METRICS_TOKEN service variable on the Railway deployment."

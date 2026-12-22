@@ -106,6 +106,7 @@ def find_candidates(
     Raises when the service client is missing or any read fails, so a
     Supabase outage is never mistaken for "nobody qualifies".
     """
+    from cron.daily_digest import _is_internal  # noqa: PLC0415
     from shared.credits import get_service_client, list_all_auth_users  # noqa: PLC0415
     from shared.jobs import _email_pref_enabled  # noqa: PLC0415
 
@@ -123,17 +124,18 @@ def find_candidates(
         raise RuntimeError("reengagement: no service client")
 
     # 1. Wallets with positive balance. Paginated so cohorts past PostgREST's
-    #    1,000-row default response cap are never silently truncated.
+    #    default response cap are never silently truncated. Frozen wallets are
+    #    excluded (users under dispute review should not be nudged to spend).
     rows: list[dict] = []
     funded_user_ids: list[str] = []
     _max_pages = 10_000
     try:
         offset = 0
-        page_size = 1000
+        page_size = 500
         for _ in range(_max_pages):
             page = (
                 client.table("user_wallets")
-                .select("user_id,balance_usd")
+                .select("user_id,balance_usd,wallet_frozen")
                 .gt("balance_usd", 0)
                 .order("user_id")
                 .range(offset, offset + page_size - 1)
@@ -147,8 +149,9 @@ def find_candidates(
             offset += page_size
         else:
             raise RuntimeError("reengagement: user_wallets pagination exceeded safety cap")
+        active_rows = [r for r in rows if r.get("wallet_frozen") is not True]
         funded_user_ids = list(
-            dict.fromkeys(r["user_id"] for r in rows if r.get("user_id"))
+            dict.fromkeys(r["user_id"] for r in active_rows if r.get("user_id"))
         )
     except Exception:
         logger.warning(
@@ -159,7 +162,7 @@ def find_candidates(
         return []
     balance_by_user = {
         r["user_id"]: float(r.get("balance_usd") or 0)
-        for r in rows
+        for r in active_rows
         if r.get("user_id")
     }
 
@@ -171,9 +174,9 @@ def find_candidates(
     last_job_dt: dict[str, Optional[datetime]] = {}
     tools_tried: dict[str, set[str]] = {}
     try:
-        # Supabase JS/PY clients cap returned rows at 1000 per request.
+        # Supabase JS/PY clients cap returned rows per request.
         # Page each chunk until we have everything for the funded cohort.
-        page_size = 1000
+        page_size = 500
         for i in range(0, len(funded_user_ids), _IN_CHUNK):
             chunk = funded_user_ids[i:i + _IN_CHUNK]
             offset = 0
@@ -276,6 +279,8 @@ def find_candidates(
     for uid in inactive_user_ids:
         user_row = users_by_id.get(uid)
         if not user_row or not user_row.get("email"):
+            continue
+        if _is_internal(user_row["email"]):
             continue
         meta = user_row["user_metadata"]
         last_sent = ""

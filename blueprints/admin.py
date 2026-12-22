@@ -58,12 +58,12 @@ def _audit_staff_action(action: str, *, target_id: str, props: dict | None = Non
 
 @admin_bp.route("/admin/lab-projects", methods=["GET"])
 def admin_campaigns_list():
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import list_all_campaigns, STATUSES  # noqa: PLC0415
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login", next=request.path))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
     status_filter = request.args.get("status") or None
     campaigns = list_all_campaigns(status=status_filter)
@@ -76,7 +76,7 @@ def admin_campaigns_list():
 
 @admin_bp.route("/admin/lab-projects/<campaign_id>", methods=["GET"])
 def admin_campaign_detail(campaign_id: str):
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import (  # noqa: PLC0415
         get_campaign,
         STATUSES,
@@ -86,7 +86,7 @@ def admin_campaign_detail(campaign_id: str):
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login", next=request.path))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
     campaign = get_campaign(campaign_id)
     if campaign is None:
@@ -368,10 +368,10 @@ def _staff_source_job(campaign_id: str, job_id: str):  # noqa: ANN202
     does not name (:func:`_shortlist_by_job`). Read unscoped, as the detail
     page reads it.
     """
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import get_campaign  # noqa: PLC0415
     from shared.jobs import get_job  # noqa: PLC0415
-    if session.get("user_email", "") not in STAFF_EMAILS:
+    if not is_staff_email(session.get("user_email", "")):
         return None
     campaign = get_campaign(campaign_id)
     if campaign is None or job_id not in _shortlist_by_job(campaign):
@@ -462,7 +462,7 @@ def admin_source_structure(campaign_id: str, job_id: str, index: int):
 
 @admin_bp.route("/admin/lab-projects/<campaign_id>/status", methods=["POST"])
 def admin_campaign_update_status(campaign_id: str):
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import (  # noqa: PLC0415
         PRICE_REQUIRED_STATUSES,
         get_campaign,
@@ -474,7 +474,7 @@ def admin_campaign_update_status(campaign_id: str):
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login"))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
 
     campaign = get_campaign(campaign_id)
@@ -656,7 +656,7 @@ def admin_campaign_save_quote(campaign_id: str):
     (no webhook/email; the customer's agent observes it on its next
     poll). Phase 3 adds opt-in customer notification.
     """
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import (  # noqa: PLC0415
         PRICE_REQUIRED_STATUSES,
         get_campaign,
@@ -666,7 +666,7 @@ def admin_campaign_save_quote(campaign_id: str):
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login"))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
 
     campaign = get_campaign(campaign_id)
@@ -852,7 +852,7 @@ def admin_campaign_save_results(campaign_id: str):
     """
     import json as _json  # noqa: PLC0415
     import posixpath as _posixpath  # noqa: PLC0415
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.campaigns import (  # noqa: PLC0415
         RESULTS_STATUSES,
         get_campaign,
@@ -864,7 +864,7 @@ def admin_campaign_save_results(campaign_id: str):
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login"))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
 
     campaign = get_campaign(campaign_id)
@@ -1016,6 +1016,7 @@ def admin_campaign_save_results(campaign_id: str):
 # PostgREST returns at most this many rows per response, so an unpaged
 # select silently stops at the first 1000.
 _PAGE = 1000
+_MAX_PAGES = 10_000
 
 
 def _all_rows(query) -> list[dict]:  # noqa: ANN001
@@ -1025,11 +1026,12 @@ def _all_rows(query) -> list[dict]:  # noqa: ANN001
     be on a unique column so pages do not overlap.
     """
     rows: list[dict] = []
-    while True:
+    for _ in range(_MAX_PAGES):
         page = query().range(len(rows), len(rows) + _PAGE - 1).execute().data or []
         rows.extend(page)
         if len(page) < _PAGE:
             return rows
+    raise RuntimeError(f"admin._all_rows pagination exceeded {_MAX_PAGES} pages")
 
 
 def _iso(value) -> str:  # noqa: ANN001
@@ -1115,13 +1117,13 @@ def admin_users_list():
     surface first. Also builds the funnel block and the reminder-email
     counts.
     """
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.credits import get_service_client, list_all_auth_users  # noqa: PLC0415
 
     email = session.get("user_email", "")
     if not email:
         return redirect(url_for("auth.login", next=request.path))
-    if email not in STAFF_EMAILS:
+    if not is_staff_email(email):
         return render_template("404.html"), 404
 
     client = get_service_client()
@@ -1258,13 +1260,13 @@ def admin_users_list():
 @admin_bp.route("/admin/users/<user_id>", methods=["GET"])
 def admin_user_detail(user_id: str):
     """Per-user activity timeline: events + tool runs + credits."""
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.credits import get_service_client  # noqa: PLC0415
 
     viewer = session.get("user_email", "")
     if not viewer:
         return redirect(url_for("auth.login", next=request.path))
-    if viewer not in STAFF_EMAILS:
+    if not is_staff_email(viewer):
         return render_template("404.html"), 404
 
     client = get_service_client()
@@ -1430,13 +1432,13 @@ def admin_user_detail(user_id: str):
 @admin_bp.route("/admin/signups/rejected", methods=["GET"])
 def admin_signups_rejected():
     """Last 30 days of /signup rejections, grouped by reason."""
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
     from shared.credits import get_service_client  # noqa: PLC0415
 
     viewer = session.get("user_email", "")
     if not viewer:
         return redirect(url_for("auth.login", next=request.path))
-    if viewer not in STAFF_EMAILS:
+    if not is_staff_email(viewer):
         return render_template("404.html"), 404
 
     from collections import defaultdict  # noqa: PLC0415

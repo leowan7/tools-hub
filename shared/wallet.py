@@ -845,6 +845,7 @@ def release_hold(hold_tx_id: str, reason: str = "cancelled_before_run") -> bool:
 # a conditional update would make it exact; the dict turns "one mail per job
 # settle" into that ceiling, which is the part that matters during a wave.
 _SKIP_MAIL_SENT: dict[tuple[str, str], datetime] = {}
+_SKIP_MAIL_MAX_ENTRIES = 10_000
 
 # How long each notice stays suppressed. The periods differ because the
 # conditions do. The rate_limited notice
@@ -907,6 +908,17 @@ def _mail_auto_reload_skipped(
     last = _SKIP_MAIL_SENT.get(key)
     if last is not None and now - last < _SKIP_MAIL_EVERY[notice]:
         return
+    if len(_SKIP_MAIL_SENT) >= _SKIP_MAIL_MAX_ENTRIES:
+        expired = [
+            k for k, ts in list(_SKIP_MAIL_SENT.items())
+            if now - ts >= _SKIP_MAIL_EVERY.get(k[1], timedelta(hours=24))
+        ]
+        for k in expired:
+            _SKIP_MAIL_SENT.pop(k, None)
+        if len(_SKIP_MAIL_SENT) >= _SKIP_MAIL_MAX_ENTRIES:
+            oldest = next(iter(_SKIP_MAIL_SENT), None)
+            if oldest is not None:
+                _SKIP_MAIL_SENT.pop(oldest, None)
     _SKIP_MAIL_SENT[key] = now
     _send_email_safe(sender, user_id=user_id, **kwargs)
 
@@ -1216,71 +1228,6 @@ def freeze_wallet_on_dispute(user_id: str, dispute_id: str) -> bool:
             user_id, dispute_id, exc_info=True,
         )
         return False
-
-
-# ---------------------------------------------------------------------------
-# Decorator (definition only; Agent F wires it to routes)
-# ---------------------------------------------------------------------------
-
-
-def requires_wallet(tool_slug: str, *, allow_zero: bool = False) -> Callable:
-    """Flask decorator: gate a submit route on a successful preflight.
-
-    The decorator looks up the current user via the same session
-    shape ``shared.credits`` uses, computes the estimate via
-    :func:`shared.wallet_estimates.estimated_cost_for_tool`, and either
-    invokes the wrapped handler or redirects.
-
-    NOTE: this decorator is defined here for completeness. It is NOT
-    applied to any existing route in this Wave. Agent F wires it onto
-    every GPU submit route in Wave 2 along with the rest of the route
-    layer changes.
-
-    ``allow_zero`` lets smoke-tier presets through even when the
-    wallet balance is zero (smoke runs are free).
-    """
-
-    def decorator(f: Callable) -> Callable:
-        @wraps(f)
-        def wrapped(*args: Any, **kwargs: Any):
-            # Defer the Flask + estimate imports to call time so that
-            # the decorator itself is importable from a non-Flask
-            # context (unit tests, Celery workers).
-            from flask import redirect, request, session, url_for  # noqa: PLC0415
-
-            from .wallet_estimates import estimated_cost_for_tool  # noqa: PLC0415
-
-            user_id = session.get("user_id")
-            if not user_id:
-                return redirect(url_for("auth.login"))
-
-            params: dict = {}
-            try:
-                params = request.form.to_dict() or {}
-            except Exception:
-                params = {}
-
-            estimate = estimated_cost_for_tool(user_id, tool_slug, params)
-            if allow_zero and estimate <= Decimal("0"):
-                return f(*args, **kwargs)
-
-            pre = wallet_preflight(user_id, tool_slug, estimate, params)
-            if not pre.allow:
-                _emit_preflight_email(user_id, tool_slug, pre)
-                if pre.reason == REASON_INSUFFICIENT:
-                    return redirect(
-                        url_for("auth.account") + "?insufficient_balance=1"
-                    )
-                if pre.reason == REASON_WALLET_FROZEN:
-                    return redirect(url_for("auth.account") + "?wallet_frozen=1")
-                return redirect(
-                    url_for("auth.account") + f"?wallet_blocked={pre.reason}"
-                )
-            return f(*args, **kwargs)
-
-        return wrapped
-
-    return decorator
 
 
 def job_spend_by_hold(user_id: str, hold_ids: list[str]) -> dict[str, Optional[dict]]:

@@ -45,6 +45,7 @@ resume point and that list.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import threading
@@ -212,6 +213,14 @@ def main(argv=None) -> int:
         ap.error("--retries must be 0 or more")
     if a.piece < 1:
         ap.error("--piece must be 1 or more")
+    if a.batch < 1:
+        ap.error("--batch must be 1 or more")
+    if a.limit < 0:
+        ap.error("--limit must be 0 or more")
+    if a.min_age_minutes < 0:
+        ap.error("--min-age-minutes must be 0 or more")
+    if not math.isfinite(a.pause) or a.pause < 0:
+        ap.error("--pause must be a finite number >= 0")
     if a.ids and a.after:
         ap.error("--ids and --after do not combine")
 
@@ -278,7 +287,7 @@ def main(argv=None) -> int:
     print(f"done: {jobs} job(s), {rows_filled} row(s) "
           f"{'filled' if a.apply else 'would be filled (dry run)'}")
     _print_failed(failed)
-    return 0
+    return 1 if failed else 0
 
 
 def _print_failed(failed: set) -> None:

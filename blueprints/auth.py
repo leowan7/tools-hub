@@ -453,9 +453,11 @@ def google_start():
     if creds is None:
         abort(404)
     state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     session["google_oauth"] = {
         "state": state,
+        "nonce": nonce,
         "verifier": verifier,
         "next": safe_next(request.args.get("next")),
     }
@@ -468,6 +470,7 @@ def google_start():
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,
+        "nonce": nonce,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "prompt": "select_account",
@@ -478,17 +481,31 @@ def google_start():
 @auth_bp.route("/auth/google/callback")
 def google_callback():
     """Finish Google sign-in: sign in the account with that email, or create one."""
+    import math as _math  # noqa: PLC0415
+    import time as _time  # noqa: PLC0415
+
     creds = _google_credentials()
     if creds is None:
         abort(404)
-    pending = session.pop("google_oauth", None) or {}
+    pending = session.pop("google_oauth", None)
+    if not isinstance(pending, dict):
+        pending = {}
     next_url = safe_next(pending.get("next"))
     code = request.args.get("code")
+    expected_state = pending.get("state")
+    expected_nonce = pending.get("nonce")
+    verifier = pending.get("verifier")
     if (
         not code
-        or not pending.get("state")
+        or not isinstance(expected_state, str)
+        or not expected_state
+        or not isinstance(expected_nonce, str)
+        or not expected_nonce
+        or not isinstance(verifier, str)
+        or not verifier
         or not hmac.compare_digest(
-            request.args.get("state", "").encode(), pending["state"].encode()
+            request.args.get("state", "").encode("utf-8"),
+            expected_state.encode("utf-8"),
         )
     ):
         return _google_refused(_GOOGLE_FAILED, next_url)
@@ -502,7 +519,7 @@ def google_callback():
                 "client_secret": creds[1],
                 "redirect_uri": _google_redirect_uri(),
                 "grant_type": "authorization_code",
-                "code_verifier": pending["verifier"],
+                "code_verifier": verifier,
             },
             timeout=10,
         )
@@ -516,9 +533,25 @@ def google_callback():
         logger.warning("Google token exchange failed", exc_info=True)
         return _google_refused(_GOOGLE_FAILED, next_url)
 
+    if not isinstance(claims, dict):
+        return _google_refused(_GOOGLE_FAILED, next_url)
     if claims.get("aud") != creds[0] or claims.get("iss") not in _GOOGLE_ISSUERS:
         return _google_refused(_GOOGLE_FAILED, next_url)
-    email = (claims.get("email") or "").strip().lower()
+    got_nonce = claims.get("nonce")
+    if not isinstance(got_nonce, str) or not hmac.compare_digest(
+        got_nonce.encode("utf-8"), expected_nonce.encode("utf-8")
+    ):
+        return _google_refused(_GOOGLE_FAILED, next_url)
+    exp = claims.get("exp")
+    if (
+        isinstance(exp, bool)
+        or not isinstance(exp, (int, float))
+        or not _math.isfinite(exp)
+        or exp <= _time.time() - 60
+    ):
+        return _google_refused(_GOOGLE_FAILED, next_url)
+    raw_email = claims.get("email")
+    email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
     if not email or claims.get("email_verified") not in (True, "true"):
         return _google_refused(
             "Google has not verified the email on that account, so it can't "

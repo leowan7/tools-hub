@@ -89,21 +89,23 @@ def get_service_client():
 
 
 _AUTH_USERS_PAGE = 1000
+_MAX_AUTH_USER_PAGES = 1000
 
 
 def list_all_auth_users(client) -> list:  # noqa: ANN001
     """Every auth.users row. ``admin.list_users()`` with no page argument
     returns only the first page (GoTrue's default page size is 50)."""
     users: list = []
-    page_no = 1
-    while True:
+    for page_no in range(1, _MAX_AUTH_USER_PAGES + 1):
         page = client.auth.admin.list_users(page=page_no, per_page=_AUTH_USERS_PAGE)
         rows = getattr(page, "users", None)
         batch = list((page or []) if rows is None else rows)
         if not batch:
             return users
         users.extend(batch)
-        page_no += 1
+    raise RuntimeError(
+        f"list_all_auth_users pagination exceeded {_MAX_AUTH_USER_PAGES} pages"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,19 +125,22 @@ class UserContext:
 def _resolve_user_id(email: str) -> Optional[str]:
     """Look up the Supabase auth user id for the given email.
 
-    Returns None if the user cannot be found or the client is unavailable.
+    Uses server-side filtered lookup via :func:`shared.auth.find_auth_user_by_email`
+    rather than paging all auth users. Returns None if not found or unavailable.
     """
     client = get_service_client()
     if client is None:
         return None
     try:
-        # Filter client-side; swap to a stored function once user counts grow.
-        for user in list_all_auth_users(client):
-            candidate = getattr(user, "email", None) or (
-                user.get("email") if isinstance(user, dict) else None
-            )
-            if candidate and candidate.lower() == email.lower():
-                return getattr(user, "id", None) or user.get("id")
+        from shared.auth import find_auth_user_by_email  # noqa: PLC0415
+
+        user = find_auth_user_by_email(client, email)
+        if user is None:
+            return None
+        uid = getattr(user, "id", None) or (
+            user.get("id") if isinstance(user, dict) else None
+        )
+        return str(uid) if uid else None
     except Exception:
         logger.warning("Could not resolve Supabase user id.", exc_info=True)
     return None

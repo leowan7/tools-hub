@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -57,6 +58,14 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.runtime_minutes is not None:
+        if not math.isfinite(args.runtime_minutes) or args.runtime_minutes <= 0:
+            print(
+                f"Invalid --runtime-minutes {args.runtime_minutes!r}: must be a finite positive number.",
+                file=sys.stderr,
+            )
+            return 1
+
     job = get_job(args.job_id)
     if job is None:
         print(f"Job {args.job_id} not found.", file=sys.stderr)
@@ -79,8 +88,10 @@ def main() -> int:
         "backfilled": True,
         **run_level_keys(job, candidates),
     }
+    gpu_seconds_used: int | None = None
     if args.runtime_minutes is not None:
         result["runtime_minutes"] = args.runtime_minutes
+        gpu_seconds_used = int(round(args.runtime_minutes * 60))
 
     print(json.dumps(result, indent=2))
     print(
@@ -97,7 +108,12 @@ def main() -> int:
         print("\nDry run — re-run with --commit to persist.")
         return 0
 
-    fresh = complete_job(job.id, terminal_status="succeeded", result=result)
+    fresh = complete_job(
+        job.id,
+        terminal_status="succeeded",
+        result=result,
+        gpu_seconds_used=gpu_seconds_used,
+    )
     if fresh is None or fresh.status != "succeeded":
         print(
             f"complete_job did not finalize (status={getattr(fresh, 'status', None)}).",
