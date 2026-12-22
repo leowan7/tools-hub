@@ -149,14 +149,11 @@ def _stored_inputs(adapter) -> dict:
             form.pop("sequences" if preset.slug != "batch" else "fasta", None)
             form.pop("sequences" if preset.slug != "batch" else "fasta_text", None)
         if adapter.slug == "colabfold":
-            # ColabFold REFUSES use_templates on every preset — its image
-            # ships no hhsearch, so the flag could only bill a run that
-            # returns nothing (tools/colabfold/__init__.py::_refuse_templates,
-            # pinned by tests/test_colabfold_templates_refused.py). The
-            # superset form carries the field for AF2, whose image does ship
-            # it; dropping it here keeps this file's subject the clone
-            # round-trip rather than that refusal.
             form.pop("use_templates", None)
+        if adapter.slug == "mosaic":
+            # Mosaic web caps num_designs at 16 (single_target) / 8 (contrastive),
+            # below the superset fixture's 37.
+            form["num_designs"] = "6"
         inputs, err = adapter.validate(form, {})
         if inputs:
             return inputs

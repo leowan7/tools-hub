@@ -71,6 +71,17 @@
   // would be a no-op (see appendBinderFields).
   const binderSeqInput =
     form.querySelector('textarea[name="binder_sequences"]');
+  const binderMaxInput =
+    form.querySelector('input[name="binder_length_max"]');
+  const counterFileInput =
+    form.querySelector('input[type="file"][name="counter_target_pdb"]');
+  const counterChainInput =
+    form.querySelector('input[name="counter_target_chain"]');
+  const counterHotspotInput =
+    form.querySelector('input[name="counter_hotspot_residues"]');
+  const counterReuseInput =
+    form.querySelector('input[name="reuse_counter_pdb_token"]');
+  const presetInputs = form.querySelectorAll('[name="preset"]');
   const submitBtn = document.getElementById("tool-submit-btn") ||
                     form.querySelector('button[type="submit"]');
 
@@ -427,6 +438,17 @@
     if (contigInput) fd.append("target_input", contigInput.value || "");
     if (designsInput && designsInput.value)
       fd.append(designsInput.name, designsInput.value);
+    const checkedPreset = form.querySelector('input[type="radio"][name="preset"]:checked');
+    if (checkedPreset && checkedPreset.value) {
+      fd.append("preset", checkedPreset.value);
+    }
+    if (counterFileInput && counterFileInput.files && counterFileInput.files.length) {
+      fd.append("counter_target_pdb", counterFileInput.files[0]);
+    } else if (counterReuseInput && counterReuseInput.value) {
+      fd.append("reuse_counter_pdb_token", counterReuseInput.value);
+    }
+    if (counterChainInput) fd.append("counter_target_chain", counterChainInput.value || "");
+    if (counterHotspotInput) fd.append("counter_hotspot_residues", counterHotspotInput.value || "");
   }
 
   function appendBinderFields(fd) {
@@ -434,7 +456,11 @@
     // _parse_preflight_size_params reads directly. The raw textarea string
     // is ignored server-side (the parser only handles the list shape).
     const bmax = maxBinderLen();
-    if (bmax) fd.append("binder_length_max", String(bmax));
+    if (bmax) {
+      fd.append("binder_length_max", String(bmax));
+    } else if (binderMaxInput && binderMaxInput.value) {
+      fd.append("binder_length_max", binderMaxInput.value);
+    }
   }
 
   // ONLY THE NEWEST RESPONSE MAY DECIDE THE BUTTON.
@@ -475,13 +501,19 @@
   }
 
   function runPreflightFromUpload() {
-    if (!fileInput || !fileInput.files || !fileInput.files.length) return;
+    const hasFile = !!(fileInput && fileInput.files && fileInput.files.length);
+    const hasJobReuse = !!(reuseTokenInput && reuseTokenInput.value && reuseTokenInput.value.startsWith("job:"));
+    if (!hasFile && !hasJobReuse) return;
     // Clear any AF reuse token — fresh file wins.
-    if (reuseTokenInput.value.startsWith("alphafold:")) {
+    if (hasFile && reuseTokenInput.value.startsWith("alphafold:")) {
       reuseTokenInput.value = "";
     }
     const fd = new FormData();
-    fd.append("target_pdb", fileInput.files[0]);
+    if (hasFile) {
+      fd.append("target_pdb", fileInput.files[0]);
+    } else {
+      fd.append("reuse_pdb_token", reuseTokenInput.value);
+    }
     appendTargetFields(fd);
     appendBinderFields(fd);
     postPreflight(fd);
@@ -524,22 +556,22 @@
   if (fileInput) {
     fileInput.addEventListener("change", runPreflightFromUpload);
   }
-  // Re-run when chain / hotspots / contig / binder sequences change AND a file
-  // is attached. The contig belongs here for a reason of its own: it is
-  // normally typed AFTER the file is picked, so the first verdict is always the
-  // whole-upload one. Without a re-run the user reads a refusal for a run they
-  // have since narrowed, and the Run button stays greyed out at the value it
-  // was disabled on.
-  //
-  // The design count is here for the same reason and a stronger one: it
-  // decides ADMISSION, and it sits in a separate collapsed section BELOW the
-  // upload on every form, so the first verdict is always the default count's.
-  // Without a re-run the panel stayed green at the default while the count the
-  // user then typed puts the estimate past the ceiling -- the panel
-  // contradicting the gate one click later, which is the defect this whole
-  // change set is about.
+  if (counterFileInput) {
+    counterFileInput.addEventListener("change", runPreflightFromUpload);
+  }
+  presetInputs.forEach((p) => {
+    p.addEventListener("change", () => {
+      if (reuseTokenInput.value.startsWith("alphafold:")) {
+        const accession = reuseTokenInput.value.split(":", 2)[1];
+        runPreflightFromAlphaFold(accession, reuseTokenInput.value);
+      } else {
+        runPreflightFromUpload();
+      }
+    });
+  });
   for (const inp of [
     chainInput, hotspotInput, contigInput, binderSeqInput, designsInput,
+    binderMaxInput, counterChainInput, counterHotspotInput,
   ]) {
     if (!inp) continue;
     let t = 0;
@@ -547,13 +579,11 @@
       clearTimeout(t);
       t = setTimeout(() => {
         if (reuseTokenInput.value.startsWith("alphafold:")) {
-          // Re-run on the AF model so the hotspot/chain change reflects
-          // immediately on the AF target the user already opted into.
           const accession = reuseTokenInput.value.split(":", 2)[1];
           runPreflightFromAlphaFold(
             accession, reuseTokenInput.value,
           );
-        } else if (fileInput && fileInput.files && fileInput.files.length) {
+        } else {
           runPreflightFromUpload();
         }
       }, 350);

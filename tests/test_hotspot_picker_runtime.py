@@ -96,7 +96,7 @@ CHAIN_PREFIXED_FORMS = ("rfdiffusion", "pxdesign", "boltzgen", "proteina", "prep
 # what the container is handed. germinal is also the first form to build its
 # picker from the shared templates/tools/_hotspot_picker.html macro rather
 # than an inline copy, so the scan below reaches it through the include.
-BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4", "germinal")
+BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4", "germinal", "mosaic")
 # Templates that construct a picker but whose slug no route renders, because
 # the adapter is not in the registry. EMPTY today -- rfd4 was its only ever
 # entry. Everything below drives a form through its real URL (``_form_page``),

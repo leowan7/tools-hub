@@ -714,6 +714,10 @@ def _verify_reuse_pdb_bytes(
     binder_max_aa: Optional[int] = None,
     num_designs: Optional[int] = None,
     target_segments: Optional[list] = None,
+    preset: Optional[str] = None,
+    counter_pdb_bytes: Optional[bytes] = None,
+    counter_target_chain: Optional[str] = None,
+    counter_hotspots=None,
 ) -> Optional[str]:
     """Re-run the upload gate on resolved reuse/handoff/resample bytes.
 
@@ -733,9 +737,10 @@ def _verify_reuse_pdb_bytes(
         chain_err = validate_target_chain(inspection, tc)
         if chain_err:
             return chain_err
-        # boltz2 hotspots are 1-indexed sequence positions, range-checked
-        # by position in its own preflight, not original PDB numbering.
-        if hotspots and adapter.slug != "boltz2":
+        # boltz2 hotspots are 1-indexed sequence positions, and mosaic hotspots
+        # support insertion codes (52A) and residue-identity syntax (A:L54,
+        # LEU54); both are validated inside their own dedicated preflights.
+        if hotspots and adapter.slug not in ("boltz2", "mosaic"):
             _, out_of_range = validate_hotspots(inspection, tc, hotspots)
             if out_of_range:
                 return hotspot_range_message(inspection, tc, out_of_range)
@@ -746,6 +751,10 @@ def _verify_reuse_pdb_bytes(
                 target_chain=tc, hotspots=hotspots or [],
                 binder_max_aa=binder_max_aa, num_designs=num_designs,
                 target_segments=target_segments,
+                preset=preset,
+                counter_pdb_bytes=counter_pdb_bytes,
+                counter_target_chain=counter_target_chain,
+                counter_hotspots=counter_hotspots,
             )
         except Exception:
             logger.exception(

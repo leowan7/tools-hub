@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 # HYPHEN, NOT UNDERSCORE: the registered slug is "esmfold2-design" while the
 # package directory is esmfold2_design (the same trap
 # shared/score_legends.py:770 records).
-_EXTRA_DESIGN_TOOLS = frozenset({"esmfold2-design"})
+_EXTRA_DESIGN_TOOLS = frozenset({"esmfold2-design", "mosaic"})
 
 
 def designs_its_own_chain(tool: Optional[str]) -> bool:

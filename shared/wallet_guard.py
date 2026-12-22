@@ -112,6 +112,7 @@ _LIVE_ALL_PRESETS = frozenset(
         "boltz2",
         "esmfold2-design",
         "iggm",
+        "mosaic",
         "proteina",
         "pxdesign",
         "rfantibody",
@@ -131,6 +132,9 @@ RFANTIBODY_START_USD = Decimal("2.00")
 # Leo confirmed this figure, flat, on 2026-11-04. See live_start_usd for the
 # derivation and for the scoring leg it does not pay for.
 RFD4_START_USD = Decimal("1.00")
+# Provisional flat start minimum for Mosaic until Rung 2 to 3 staging timing
+# is measured. Mirrors iggm ($3.00) so a $5.00 minimum top-up covers a run.
+MOSAIC_START_USD = Decimal("3.00")
 _LIVE_BATCH_ONLY = frozenset({"af2", "colabfold", "esmfold"})
 
 # What one spawned second-opinion fold must be funded for, per destination
@@ -309,6 +313,8 @@ def live_start_usd(tool_slug: str, params: dict) -> Decimal:
         return RFANTIBODY_START_USD
     if tool_slug == "rfd4":
         return RFD4_START_USD
+    if tool_slug == "mosaic":
+        return MOSAIC_START_USD
     if tool_slug != "rfdiffusion":
         return Decimal("0")
     seconds = runtime_estimate_min(TOOL_RULES[tool_slug], 120, 1) * 60

@@ -75,6 +75,7 @@ _TOOL_RESULT_COLUMNS: dict[str, list[str]] = {
     #     so a streaming row would show an em dash and then fill in at the end.
     #     Add them WITH the allowlist entry, not before it.
     "germinal": ["ipTM", "pLDDT", "i_pae"],
+    "mosaic": ["ipTM", "pLDDT", "i_pae"],
     # NO ``rfd4`` KEY, for the ``cluster_id`` reason above: a column header is a
     # claim the number exists. tools/rfd4/run_pipeline.py::_upload_design writes
     # ``{"rank", "name", "pdb_key"}`` plus, when the binder chain is
@@ -117,6 +118,13 @@ _TOOL_PRIMARY_METRIC: dict[str, tuple[str, str]] = {
     # ranks them against one another, so the hub picks the ordering and this is
     # the one its other binder pages already use.
     "germinal": ("ipTM", "desc"),
+    "mosaic": ("ipTM", "desc"),
+}
+
+# Preset-specific primary metric overrides for tools whose ranking metric
+# changes by design mode (e.g. Mosaic contrastive mode ranks on selectivity).
+_PRESET_PRIMARY_METRIC: dict[tuple[str, str], tuple[str, str]] = {
+    ("mosaic", "contrastive"): ("selectivity_iptm_delta", "desc"),
 }
 
 
@@ -163,12 +171,18 @@ def columns_for(tool: str) -> list[str]:
     return list(_TOOL_RESULT_COLUMNS.get(tool, []))
 
 
-def primary_metric_for(tool: str) -> tuple[Optional[str], str]:
+def primary_metric_for(
+    tool: str, preset: Optional[str] = None,
+) -> tuple[Optional[str], str]:
     """``(metric_key, direction)`` the tool's designs rank by.
 
-    Falls back to ``(None, "desc")`` for a tool with no registered primary —
-    the merge then keeps pipeline order within each sub-job.
+    Checks preset-specific overrides first when ``preset`` is supplied, then
+    falls back to the tool default or ``(None, "desc")``.
     """
+    if preset:
+        override = _PRESET_PRIMARY_METRIC.get((tool, str(preset).strip()))
+        if override is not None:
+            return override
     return _TOOL_PRIMARY_METRIC.get(tool, (None, "desc"))
 
 

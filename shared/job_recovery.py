@@ -76,7 +76,7 @@ _STREAMED_SCORE_KEYS = (
 )
 
 
-def _candidate_from_partial(part: dict) -> dict:
+def _candidate_from_partial(part: dict, *, present: Optional[set[str]] = None) -> dict:
     """Rebuild a result.candidate (nested scores) from a streamed partial.
 
     MEASUREMENTS ONLY. This carried the partial's ``filter_status`` across too,
@@ -124,6 +124,10 @@ def _candidate_from_partial(part: dict) -> dict:
     for key in _PROTEINA_SCORE_KEYS + _STREAMED_SCORE_KEYS:
         if part.get(key) is not None:
             scores[key] = part[key]
+    if part.get("counter_iptm") is not None:
+        scores["counter_ipTM"] = part["counter_iptm"]
+    if part.get("selectivity_iptm_delta") is not None:
+        scores["selectivity_iptm_delta"] = part["selectivity_iptm_delta"]
     # NO ``name`` KEY, DELIBERATELY. ``_sanitize_candidate`` allowlists one
     # (webhooks/modal.py:529), so a recovered row drops a name the heartbeat
     # carried — but the readers fall back to the pdb_key rather than to nothing:
@@ -155,6 +159,13 @@ def _candidate_from_partial(part: dict) -> dict:
         candidate["n_hotspots"] = part["n_hotspots"]
     if part.get("contacted_residues") is not None:
         candidate["contacted_residues"] = part["contacted_residues"]
+    raw_counter_key = part.get("counter_pdb_key")
+    if raw_counter_key:
+        from shared.storage import _safe_filename  # noqa: PLC0415
+
+        counter_base = posixpath.basename(str(raw_counter_key))
+        if counter_base and (present is None or _safe_filename(counter_base) in present):
+            candidate["counter_pdb_key"] = f"designs/{counter_base}"
     return candidate
 
 
@@ -245,6 +256,75 @@ def _list_design_files(user_id: str, job_id: str) -> list[str]:
     )
 
 
+def _dedup_and_pair_design_files(files: list[str]) -> list[dict]:
+    """Build fallback candidate records from Storage filenames without duplicating
+    companion formats (``.cif`` + ``.pdb``) or counter-target structures.
+
+    - Standalone ``*_counter_target.{cif,pdb,mmcif}`` files never become their
+      own candidate row; instead, when a matching ``*_on_target.*`` stem exists,
+      the sibling counter-target ``.cif`` (falling back to ``.pdb``) is attached
+      as ``counter_pdb_key``.
+    - When both ``<stem>.cif`` and ``<stem>.pdb`` exist for the same stem, keep
+      one row preferring ``.cif`` (and attach ``pdb_download_key`` for ``.pdb``).
+    - Non-paired filenames from all other tools pass through unchanged.
+    """
+    ext_rank = {".cif": 0, ".mmcif": 1, ".pdb": 2}
+    counter_by_stem: dict[str, str] = {}
+    primary_by_stem: dict[str, tuple[int, str]] = {}
+    pdb_companion_by_stem: dict[str, str] = {}
+    stem_order: list[str] = []
+
+    for name in files:
+        lower = name.lower()
+        for ext in (".mmcif", ".cif", ".pdb"):
+            if lower.endswith(ext):
+                base_no_ext = name[: -len(ext)]
+                rank_val = ext_rank[ext]
+                break
+        else:
+            continue
+
+        if base_no_ext.lower().endswith("_counter_target"):
+            design_stem = base_no_ext[: -len("_counter_target")]
+            prev = counter_by_stem.get(design_stem)
+            if prev is None:
+                counter_by_stem[design_stem] = name
+            else:
+                prev_rank = next(
+                    (ext_rank[e] for e in (".mmcif", ".cif", ".pdb") if prev.lower().endswith(e)),
+                    9,
+                )
+                if rank_val < prev_rank:
+                    counter_by_stem[design_stem] = name
+            continue
+
+        if base_no_ext not in primary_by_stem:
+            stem_order.append(base_no_ext)
+            primary_by_stem[base_no_ext] = (rank_val, name)
+        else:
+            prev_rank, _prev_name = primary_by_stem[base_no_ext]
+            if rank_val < prev_rank:
+                primary_by_stem[base_no_ext] = (rank_val, name)
+
+        if lower.endswith(".pdb"):
+            pdb_companion_by_stem[base_no_ext] = name
+
+    out: list[dict] = []
+    for idx, stem in enumerate(stem_order):
+        _r, chosen = primary_by_stem[stem]
+        row: dict = {"rank": idx + 1, "pdb_key": f"designs/{chosen}", "scores": {}}
+        if stem.lower().endswith("_on_target"):
+            design_stem = stem[: -len("_on_target")]
+            counter_name = counter_by_stem.get(design_stem)
+            if counter_name:
+                row["counter_pdb_key"] = f"designs/{counter_name}"
+        pdb_comp = pdb_companion_by_stem.get(stem)
+        if pdb_comp and pdb_comp != chosen:
+            row["pdb_download_key"] = f"designs/{pdb_comp}"
+        out.append(row)
+    return out
+
+
 def reconstruct(job) -> list[dict]:  # noqa: ANN001 — ToolJob, avoid import cycle
     """Rebuild result.candidates, keeping only designs that exist in Storage.
 
@@ -275,15 +355,12 @@ def reconstruct(job) -> list[dict]:  # noqa: ANN001 — ToolJob, avoid import cy
         basename = posixpath.basename(str(part.get("pdb_key") or ""))
         if not basename or _safe_filename(basename) not in present:
             continue
-        candidates.append(_candidate_from_partial(part))
+        candidates.append(_candidate_from_partial(part, present=present))
     if candidates:
         return candidates
     # Partials missing/empty — list Storage directly (no scores recoverable).
     files = _list_design_files(job.user_id, job.id)
-    return [
-        {"rank": i + 1, "pdb_key": f"designs/{name}", "scores": {}}
-        for i, name in enumerate(files)
-    ]
+    return _dedup_and_pair_design_files(files)
 
 
 def _probe_modal(job) -> tuple[Optional[dict], str]:  # noqa: ANN001

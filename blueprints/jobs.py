@@ -267,7 +267,7 @@ def _share_headline_metric(tool: str, preset, record) -> tuple[str, float] | Non
             if chosen is not None:
                 return chosen
 
-    key, direction = _result_columns.primary_metric_for(tool)
+    key, direction = _result_columns.primary_metric_for(tool, preset)
     if key and direction == "desc" and score_legends.get_legend(tool, key):
         chosen = _reading(key)
         if chosen is not None:
@@ -1059,8 +1059,13 @@ def _scale_up_target_id(user_id: str, job) -> "str | None":  # noqa: ANN001
         data = download_input(path)
     except StorageError:
         return None
-    # The staged bytes are already PDB, so the name must not say .cif.
-    filename = str(inputs.get("_pdb_filename") or "target").rsplit(".", 1)[0] + ".pdb"
+    raw_name = str(inputs.get("_pdb_filename") or "target")
+    if str(path).lower().endswith((".cif", ".mmcif")) or b"_atom_site." in data[:4096]:
+        filename = raw_name if raw_name.lower().endswith((".cif", ".mmcif")) else (
+            raw_name.rsplit(".", 1)[0] + ".cif"
+        )
+    else:
+        filename = raw_name.rsplit(".", 1)[0] + ".pdb"
     chain = str(inputs.get("target_chain") or "").strip()
     upload, _err = resolve_target_upload(
         FileStorage(stream=BytesIO(data), filename=filename), target_chain=chain,
@@ -1384,10 +1389,14 @@ def _refold_hotspot_ints(raw) -> list:
             continue
         except (TypeError, ValueError):
             pass
-        # Chain-prefixed ("A296"): keep the number. split_hotspot needs a chain
-        # list to recognise a prefix, and this path has no target to read one
-        # from, so match the token shape directly.
-        m = re.match(r"^[A-Za-z]{1,4}(-?\d+)$", str(item).strip())
+        # Chain-prefixed ("A296"), Mosaic chain/identity ("A:54", "A:L54",
+        # "LEU54", "A:LEU54"): extract integer author resnum when unambiguous.
+        # Insertion codes like "52A" have no integer Boltz-2 sequence position
+        # equivalent and are skipped cleanly.
+        m = re.match(
+            r"^(?:[A-Za-z0-9]{1,4}:)?(?:[A-Za-z]{1,4})?(-?\d+)$",
+            str(item).strip(),
+        )
         if m:
             out.append(int(m.group(1)))
     return out
@@ -1453,6 +1462,37 @@ def _spawn_refold_job(user_id, dest_adapter, dest_tool, seq, src, campaign_label
                 src.id,
             )
             return None
+        src_chain = str(src_inputs.get("target_chain") or "A").strip() or "A"
+        src_fname = str(src_inputs.get("_pdb_filename") or "")
+        # Boltz-2's container parser is PDB-column-strict (1-char chain ID).
+        # If the source job (e.g. Mosaic) staged raw mmCIF bytes, convert to
+        # PDB into a sibling object so Boltz-2 receives valid PDB text.
+        if src_fname.lower().endswith((".cif", ".mmcif")) or staged_path.lower().endswith((".cif", ".mmcif")):
+            if len(src_chain) != 1:
+                logger.warning(
+                    "refold->boltz2: skipping job %s with multi-char mmCIF chain %r",
+                    src.id, src_chain,
+                )
+                return None
+            try:
+                from shared.pdb_inspect import CifConversionError, convert_cif_to_pdb_bytes  # noqa: PLC0415
+                from shared.storage import download_input, upload_input  # noqa: PLC0415
+
+                raw_cif = download_input(staged_path)
+                converted_pdb = convert_cif_to_pdb_bytes(raw_cif, src_fname or "target.cif")
+                staged_path = upload_input(
+                    user_id=user_id,
+                    job_id=f"refold-{src.id[:8]}-{seq.rank}",
+                    filename=(src_fname.rsplit(".", 1)[0] if src_fname else "target") + ".pdb",
+                    data=converted_pdb,
+                    content_type="chemical/x-pdb",
+                )
+            except (CifConversionError, StorageError, Exception):
+                logger.warning(
+                    "refold->boltz2: CIF->PDB conversion failed for source job %s",
+                    src.id, exc_info=True,
+                )
+                return None
         try:
             src_presigned = presigned_input_url(staged_path, expires_seconds=7200)
         except Exception:
@@ -1461,7 +1501,6 @@ def _spawn_refold_job(user_id, dest_adapter, dest_tool, seq, src, campaign_label
                 staged_path,
             )
             return None
-        src_chain = str(src_inputs.get("target_chain") or "A").strip() or "A"
         hotspot_list = _refold_hotspot_ints(
             src_inputs.get("hotspot_residues"))
         inputs = {
@@ -2014,9 +2053,14 @@ def job_candidate_pdb(job_id: str, filename: str):
             # template's converted value is never reached.
             # Converting only there left this on the old scale.
             data = _pdb_bfactors.bfactors_on_100_bytes(data)
+            resp_mime = (
+                "chemical/x-mmcif"
+                if safe_download_name.lower().endswith((".cif", ".mmcif"))
+                else "chemical/x-pdb"
+            )
             return Response(
                 data,
-                mimetype="chemical/x-pdb",
+                mimetype=resp_mime,
                 headers={
                     "Content-Disposition": (
                         f'attachment; filename="{safe_download_name}"'

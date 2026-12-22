@@ -125,10 +125,11 @@ def test_proteina_rules_allow_multi_chain_and_optional_hotspots():
 
 
 def test_preflight_tools_includes_boltz2():
-    # boltz2 gets a hard-gate too, but via its own evaluator, so it is not
-    # a "binder design tool".
-    assert PREFLIGHT_TOOLS == BINDER_DESIGN_TOOLS | frozenset({"boltz2"})
+    # boltz2 and mosaic get hard-gates via their own dedicated evaluators,
+    # so neither is a member of BINDER_DESIGN_TOOLS / _PREVIEW_FN.
+    assert PREFLIGHT_TOOLS == BINDER_DESIGN_TOOLS | frozenset({"boltz2", "mosaic"})
     assert "boltz2" not in BINDER_DESIGN_TOOLS
+    assert "mosaic" not in BINDER_DESIGN_TOOLS
 
 
 def test_hotspots_required_for_five_tools():

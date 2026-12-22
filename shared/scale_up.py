@@ -14,7 +14,7 @@ SUGGESTED_COUNT = 100
 # which its MAX_TOTAL_PASSES comment sizes to fit one session. Its campaign
 # ceiling (compute_campaigns._CHUNK_SIZE_OVERRIDE) is a lower, pricing-derived
 # chunk size; gating on it would reprice single runs of 41-100 samples.
-SINGLE_JOB_TOOLS = frozenset({"iggm"})
+SINGLE_JOB_TOOLS = frozenset({"iggm", "mosaic"})
 
 # tool -> (the input key that carries the candidate count, the most one run takes)
 SCALE_UP: dict[str, tuple[str, int]] = {
@@ -29,7 +29,25 @@ SCALE_UP: dict[str, tuple[str, int]] = {
     "boltzgen": ("budget", 50),
     # tools/esmfold2_design/__init__.py N_SEEDS_MAX.
     "esmfold2-design": ("n_seeds", 64),
+    # tools/mosaic/__init__.py: 16 in single_target, 8 in contrastive (override below).
+    "mosaic": ("num_designs", 16),
 }
+
+# Preset-specific max-count overrides when a tool enforces a tighter cap on
+# one preset (e.g. Mosaic contrastive mode is capped at 8 designs vs 16).
+_PRESET_SCALE_UP_CAP: dict[tuple[str, str], int] = {
+    ("mosaic", "contrastive"): 8,
+}
+
+
+def max_count_for(tool: str, preset: Optional[str] = None) -> int:
+    """Maximum single-run candidate count for ``(tool, preset)``."""
+    if preset:
+        override = _PRESET_SCALE_UP_CAP.get((tool, str(preset).strip()))
+        if override is not None:
+            return override
+    entry = SCALE_UP.get(tool)
+    return entry[1] if entry is not None else SUGGESTED_COUNT
 
 
 # Fold predictors get an offer too, so a successful fold is not a dead end.
@@ -259,12 +277,13 @@ def quote(user_id: str, job) -> Optional[ScaleUp]:  # noqa: ANN001
         return None
     if not tool_enabled(job.tool):
         return None
-    key, max_count = entry
+    key, _default_max = entry
+    preset = job.preset or "pilot"
+    max_count = max_count_for(job.tool, preset)
     inputs = {k: v for k, v in (job.inputs or {}).items() if not k.startswith("_")}
     count = min(SUGGESTED_COUNT, max_count)
     if _current_count(inputs, key) >= count:
         return None
-    preset = job.preset or "pilot"
 
     split = job.tool in cc.SUPPORTED_TOOLS and count > cc.single_container_ceiling(job.tool, preset)
     if split and job.tool in SINGLE_JOB_TOOLS:

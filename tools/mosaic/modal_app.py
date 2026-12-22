@@ -1,4 +1,4 @@
-"""Modal app for Mosaic differentiable binder design (``ranomics-mosaic-internal``).
+"""Modal app for Mosaic differentiable binder design (``ranomics-mosaic-prod``).
 
 100% MIT model code and weights (with commercially permissive runtime deps):
 - ``escalante-bio/mosaic`` (MIT)
@@ -9,10 +9,9 @@
   with ``escalante-bio/mosaic``)
 - Zero PyRosetta, zero non-commercial weights.
 
-Initial staging uses ``ranomics-mosaic-internal``. Promote the app name to
-``ranomics-mosaic-prod`` and add ``mosaic`` to
-``.github/workflows/deploy-modal.yml`` only after explicit review and staging
-verification.
+Promoted to ``ranomics-mosaic-prod`` and wired into
+``.github/workflows/deploy-modal.yml`` after Rung 1–3 GPU verification
+(CUDA/weights check, Mode A single-target, and Mode B contrastive).
 
 Direct invocation (staging):
     PYTHONIOENCODING=utf-8 PYTHONUTF8=1 modal run tools/mosaic/modal_app.py::check
@@ -166,7 +165,13 @@ def _merged_environment(payload: dict, work_dir: str = "") -> dict[str, str]:
 
 
 def _start_beat(env: dict) -> None:
-    """POST a ``starting`` heartbeat to the hub if WEBHOOK_URL and JOB_ID are set."""
+    """POST a ``starting`` heartbeat to the hub as the GPU function begins.
+
+    The hub stamps ``started_at`` on a job's first heartbeat
+    (webhooks/modal.py::_handle_heartbeat), and a cancel bills from
+    ``started_at`` once a heartbeat has arrived (shared/jobs.py::cancel_job).
+    A failed POST is printed and the run goes on.
+    """
     import urllib.parse
     import urllib.request
 
@@ -178,13 +183,10 @@ def _start_beat(env: dict) -> None:
         body.update(seed=env["SEED_NAME"], job_token=env.get("JOB_TOKEN", ""))
     try:
         beat_url = urllib.parse.urlunparse(
-            urllib.parse.urlparse(url)._replace(path="/webhooks/heartbeat")
-        )
+            urllib.parse.urlparse(url)._replace(path="/webhooks/heartbeat"))
         req = urllib.request.Request(
-            beat_url,
-            data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
-        )
+            beat_url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=10).close()
     except Exception as exc:  # noqa: BLE001
         print(f"[start_beat] heartbeat failed: {exc}", flush=True)
@@ -280,7 +282,7 @@ image = (
     .add_local_file(_RUN_PIPELINE_LOCAL, _RUN_PIPELINE_REMOTE, copy=True)
 )
 
-app = modal.App("ranomics-mosaic-internal")
+app = modal.App("ranomics-mosaic-prod")
 
 
 @app.function(
@@ -426,10 +428,11 @@ def run_tool(payload: Any) -> dict:
     Subprocess stdout/stderr live-stream to Modal's function logs.
     ``payload`` accepts either a dict (hub dispatch) or a JSON string.
     """
-    payload_dict = _normalize_payload(payload)
+    payload = _normalize_payload(payload)
     work_dir = tempfile.mkdtemp(prefix="mosaic_")
-    env = _merged_environment(payload_dict, work_dir=work_dir)
+    env = _merged_environment(payload)
     _start_beat(env)
+    env["MOSAIC_WORK_DIR"] = work_dir
     cmd = [_PYTHON, "-u", _RUN_PIPELINE_REMOTE]
 
     print(f"[run_tool] spawning: {' '.join(cmd)}", flush=True)
@@ -480,7 +483,7 @@ def run_tool(payload: Any) -> dict:
         # If the pipeline died via OOM/SIGKILL before _ship_raw() ran, tar
         # work_dir directly so partial raw outputs are still preserved.
         _fallback_tar_work_dir(work_dir)
-        raw_info = _stash_raw(str(payload_dict.get("job_id") or ""))
+        raw_info = _stash_raw(str(payload.get("job_id") or ""))
         # Always remove per-run work_dir so warm containers never leak /tmp.
         shutil.rmtree(work_dir, ignore_errors=True)
         try:
@@ -513,7 +516,7 @@ def run_tool(payload: Any) -> dict:
         "timed_out": timed_out,
         "stdout_tail": "",
         "stderr_tail": "",
-        "provider_job_id": payload_dict.get("job_id") or "",
+        "provider_job_id": payload.get("job_id") or "",
         "smoke_result": smoke_result,
         **raw_info,
     }

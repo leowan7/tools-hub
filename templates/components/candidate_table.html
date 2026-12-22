@@ -1254,7 +1254,8 @@
                 {% set disp = '—' %}
                 {% set fval = '' %}
               {% elif col in ('ipTM', 'pTM', 'shape_complementarity',
-                              'CDR_iPTM_proxy') %}
+                              'CDR_iPTM_proxy', 'counter_ipTM',
+                              'selectivity_iptm_delta') %}
                 {% set disp = '%.3f' | format(fval) %}
               {% elif col == 'pLDDT' %}
                 {% set disp = '%.1f' | format(fval) %}
@@ -1367,7 +1368,58 @@
               <code class="cand-seq">{{ row_seq }}</code>
             </div>
             {% endif %}
+            {% set raw_counter_pdb_key = cand.get('counter_pdb_key', '') if cand is mapping else '' %}
+            {% set counter_pdb_key = (raw_counter_pdb_key | string) if raw_counter_pdb_key else '' %}
+            {% set raw_pdb_dl_key = cand.get('pdb_download_key', '') if cand is mapping else '' %}
+            {% set pdb_dl_key = (raw_pdb_dl_key | string) if raw_pdb_dl_key else '' %}
+            {% set raw_counter_pdb_dl_key = cand.get('counter_pdb_download_key', '') if cand is mapping else '' %}
+            {% set counter_pdb_dl_key = (raw_counter_pdb_dl_key | string) if raw_counter_pdb_dl_key else '' %}
+            {% if (counter_pdb_key or pdb_dl_key or counter_pdb_dl_key) and not is_example %}
+            <div class="cand-complex-bar" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.55rem 1.25rem; border-bottom:1px solid var(--border); background:var(--bg-elevated);">
+              {% if counter_pdb_key %}
+              <div style="display:inline-flex; gap:0.35rem;" role="group" aria-label="Complex view toggle">
+                <button type="button"
+                        class="btn-secondary complex-toggle-btn is-active"
+                        style="padding:0.25rem 0.65rem; font-size:0.8rem;"
+                        data-complex="on"
+                        data-on-viewer="mol-viewer-{{ scope }}-{{ idx }}"
+                        data-counter-viewer="mol-viewer-counter-{{ scope }}-{{ idx }}">
+                  On-target complex
+                </button>
+                <button type="button"
+                        class="btn-secondary complex-toggle-btn"
+                        style="padding:0.25rem 0.65rem; font-size:0.8rem;"
+                        data-complex="counter"
+                        data-on-viewer="mol-viewer-{{ scope }}-{{ idx }}"
+                        data-counter-viewer="mol-viewer-counter-{{ scope }}-{{ idx }}"
+                        data-pdb-url="/api/jobs/{{ src_job }}/pdb/{{ counter_pdb_key | urlencode }}">
+                  Counter-target complex
+                </button>
+              </div>
+              {% endif %}
+              <div style="display:inline-flex; flex-wrap:wrap; gap:0.65rem; font-size:0.8rem;">
+                {% if pdb_dl_key %}
+                <a href="/api/jobs/{{ src_job }}/pdb/{{ pdb_dl_key | urlencode }}"
+                   download="{{ pdb_dl_key.rsplit('/', 1)[-1] }}"
+                   class="cand-pdb-download">Download on-target .pdb</a>
+                {% endif %}
+                {% if counter_pdb_key %}
+                <a href="/api/jobs/{{ src_job }}/pdb/{{ counter_pdb_key | urlencode }}"
+                   download="{{ counter_pdb_key.rsplit('/', 1)[-1] }}"
+                   class="cand-pdb-download">Download counter-target .cif</a>
+                {% endif %}
+                {% if counter_pdb_dl_key %}
+                <a href="/api/jobs/{{ src_job }}/pdb/{{ counter_pdb_dl_key | urlencode }}"
+                   download="{{ counter_pdb_dl_key.rsplit('/', 1)[-1] }}"
+                   class="cand-pdb-download">Download counter-target .pdb</a>
+                {% endif %}
+              </div>
+            </div>
+            {% endif %}
             <div id="mol-viewer-{{ scope }}-{{ idx }}" class="mol-viewer-container"></div>
+            {% if counter_pdb_key and not is_example %}
+            <div id="mol-viewer-counter-{{ scope }}-{{ idx }}" class="mol-viewer-container" style="display:none;"></div>
+            {% endif %}
 
             {# ── Measured surface screen, ON REQUEST ──────────────────────
                A BUTTON AND AN EMPTY DIV, deliberately: no figure is rendered

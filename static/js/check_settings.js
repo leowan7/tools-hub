@@ -15,6 +15,10 @@
       // other files (af2's fasta_file) are read by the adapter and are sent whole.
       var pdb = form.querySelector("input[type=file][name=target_pdb]");
       if (pdb && pdb.files && pdb.files.length) body.set(pdb.name, new Blob([]), pdb.files[0].name);
+      var counterPdb = form.querySelector("input[type=file][name=counter_target_pdb]");
+      if (counterPdb && counterPdb.files && counterPdb.files.length) {
+        body.set(counterPdb.name, new Blob([]), counterPdb.files[0].name);
+      }
       // _campaign_reroute.html repoints the form at campaigns when it goes over the ceiling.
       if ((form.getAttribute("action") || "").indexOf("/tools/" + slug + "/submit") === -1) {
         body.set("_campaign", "1");

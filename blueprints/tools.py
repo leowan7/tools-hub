@@ -16,7 +16,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from flask import (
     Blueprint,
@@ -71,6 +71,7 @@ from shared.pdb_preflight import (
 )
 from shared.storage import (
     StorageError,
+    _safe_filename,
     copy_input,
     download_input,
     input_exists,
@@ -106,8 +107,14 @@ tools_bp = Blueprint("tools", __name__)
 # is step 7's, not step 3's: this declares which tools must have it.
 _PREFLIGHT_PANEL_FORMS: frozenset = frozenset(
     {"rfantibody", "rfdiffusion", "bindcraft", "boltzgen", "pxdesign", "boltz2",
-     "proteina", "rfd4", "germinal"}
+     "proteina", "rfd4", "germinal", "mosaic"}
 )
+
+# Tools whose container parses mmCIF natively (including multi-character mmCIF
+# chain IDs and >99,999 atoms), so uploads preserve raw .cif bytes instead of
+# forcing legacy PDB conversion at intake. Downstream non-native consumers
+# convert on-the-fly at the reuse / refold / scale-up boundary.
+_NATIVE_CIF_TOOLS: frozenset = frozenset({"mosaic"})
 
 
 @tools_bp.route("/developability", methods=["GET"])
@@ -555,6 +562,12 @@ _PREVIEW_SEO_PHRASES: dict[str, tuple[str, str]] = {
         "the results afterwards, so every candidate was built against your "
         "epitope rather than sorted for it"
     ),
+    "mosaic": (
+        "no-install online differentiable minibinder design tool",
+        "Designs de novo minibinders directly against your epitope with "
+        "Boltz-2 and SolubleMPNN, with optional paralog-selective negative "
+        "design against a counter-target"
+    ),
 }
 
 def _preview_seo_phrases(slug: str) -> tuple[str, str]:
@@ -621,6 +634,7 @@ _PREVIEW_TITLE_PHRASES: dict[str, str] = {
     "rfd4": "One-Model Binder Design",
     # Says the mechanism, not a rank, under the same rule as rfd4 above.
     "germinal": "Epitope-Targeted Nanobody Design",
+    "mosaic": "Differentiable Minibinder Design",
 }
 
 def _preview_title_phrase(slug: str) -> str:
@@ -658,6 +672,7 @@ _RELATED_TOOLS: dict[str, tuple[str, ...]] = {
     "colabfold":   ("af2", "esmfold", "mpnn"),
     "esmfold":     ("af2", "colabfold", "mpnn"),
     "boltz2":      ("af2", "colabfold", "boltzgen"),
+    "mosaic":      ("bindcraft", "boltzgen", "rfd4"),
 }
 
 # Tools whose form asks the user to name the residues a binder should
@@ -678,7 +693,7 @@ _RELATED_TOOLS: dict[str, tuple[str, ...]] = {
 # them well is not a precondition for the run being worth paying for.
 _HOTSPOT_TOOLS: frozenset[str] = frozenset({
     "rfdiffusion", "bindcraft", "pxdesign", "rfantibody",
-    "boltzgen", "proteina", "iggm",
+    "boltzgen", "proteina", "iggm", "mosaic",
 })
 
 def _prerequisite_tool(slug: str) -> dict | None:
@@ -823,7 +838,13 @@ def _form_takes_structure(adapter) -> bool:
     return "pdb_source_banner(" in source
 
 
-def _clone_missing(adapter, prior_inputs: dict, pre_fill: dict, pdb_source) -> list[str]:
+def _clone_missing(
+    adapter,
+    prior_inputs: dict,
+    pre_fill: dict,
+    pdb_source,
+    counter_pdb_source=None,
+) -> list[str]:
     """Labels of the cloned run's inputs the form could not refill."""
     missing = [
         label for stored, field, label in _CLONE_RENAMES.get(adapter.slug, ())
@@ -858,6 +879,12 @@ def _clone_missing(adapter, prior_inputs: dict, pre_fill: dict, pdb_source) -> l
             )
     if pdb_source is None and _needs_pdb(adapter, preset, prior_inputs):
         missing.append("Structure file (upload it again)")
+    if (
+        adapter.slug == "mosaic"
+        and prior_inputs.get("preset") == "contrastive"
+        and counter_pdb_source is None
+    ):
+        missing.append("Counter-target structure file (upload it again)")
     return missing
 
 
@@ -1443,6 +1470,7 @@ def tool_form(tool: str):
             error=None,
             pre_fill=pilot_pre_fill,
             pdb_source=None,
+            counter_pdb_source=None,
             wallet=None,
             single_container_ceiling=None,
             authenticated=False,
@@ -1478,6 +1506,7 @@ def tool_form(tool: str):
 
     pre_fill: dict = {}
     pdb_source = None  # dict describing a reusable PDB, or None
+    counter_pdb_source = None  # dict describing a reusable counter-target, or None
     clone_missing: list[str] = []
 
     clone_from = request.args.get("clone_from", "").strip()
@@ -1497,13 +1526,26 @@ def tool_form(tool: str):
                     "filename": stored_name,
                     "token": f"job:{prior.id}",
                 }
+            c_path = (prior.inputs or {}).get("_counter_pdb_storage_path")
+            c_name = (prior.inputs or {}).get("_counter_pdb_filename")
+            if c_path and c_name and not _upload_purged(c_path):
+                counter_pdb_source = {
+                    "label": f"Counter-target from job {prior.id[:8]} ({c_name})",
+                    "filename": c_name,
+                    "token": f"job:{prior.id}",
+                }
             clone_missing = _clone_missing(
-                adapter, prior.inputs or {}, pre_fill, pdb_source
+                adapter,
+                prior.inputs or {},
+                pre_fill,
+                pdb_source,
+                counter_pdb_source=counter_pdb_source,
             )
-            from shared.scale_up import SCALE_UP  # noqa: PLC0415
+            from shared.scale_up import SCALE_UP, max_count_for  # noqa: PLC0415
             scale_to = request.args.get("scale_to", "").strip()
             if scale_to.isdigit() and adapter.slug in SCALE_UP:
-                key, max_count = SCALE_UP[adapter.slug]
+                key, _default_max = SCALE_UP[adapter.slug]
+                max_count = max_count_for(adapter.slug, pre_fill.get("preset"))
                 pre_fill[key] = str(max(1, min(int(scale_to), max_count)))
 
     from_job = request.args.get("from_job", "").strip()
@@ -1523,7 +1565,8 @@ def tool_form(tool: str):
                 if isinstance(val, list):
                     val = ",".join(str(x) for x in val)
                 pre_fill[key] = val
-            pre_fill["preset"] = "pilot"
+            if adapter.preset_for("pilot") is not None:
+                pre_fill["preset"] = "pilot"
             stored_path = src_inputs.get("_pdb_storage_path")
             stored_name = src_inputs.get("_pdb_filename")
             if stored_path and stored_name and _upload_purged(stored_path):
@@ -1660,6 +1703,7 @@ def tool_form(tool: str):
         error=None,
         pre_fill=pre_fill,
         pdb_source=pdb_source,
+        counter_pdb_source=counter_pdb_source,
         clone_missing=clone_missing,
         wallet=wallet_for_form,
         single_container_ceiling=campaign_ceiling,
@@ -1744,27 +1788,34 @@ def tool_preflight(tool: str):
         target_chain = " ".join(_contig_chains)
     _chains = list(tool_base.parse_target_chains(target_chain))
 
-    hotspots: list = []
+    hotspots: Any = []
     if raw_hotspots:
-        # Tokenize the way the adapters do —
-        # tools/base.py::parse_hotspot_residues and proteina's _parse_hotspots
-        # both fold separators into whitespace and split on it. Splitting on
-        # commas alone made "A54 B56" one unparseable token, so the panel saw
-        # zero hotspots, said "This tool needs at least one hotspot residue",
-        # and disabled Run for a field the gate accepts. That direction is the
-        # one the rule above forbids, and 8644c74 is what created it: before
-        # that commit the gate refused the same input, so panel and gate
-        # agreed by both being wrong.
-        for _tok in raw_hotspots.replace(";", ",").replace(",", " ").split():
-            _cid, _resnum = split_hotspot(_tok, _chains)
-            if _resnum is None:
-                # Skipped, not fatal — the adapter refuses it on submit, with
-                # wording this function has no business inventing.
-                continue
-            hotspots.append(_resnum if _cid is None else f"{_cid}{_resnum}")
+        if adapter.slug == "mosaic":
+            # Mosaic validates insertion codes (52A), residue-identity tokens
+            # (A:L54, LEU54), and chain-qualified tokens natively inside
+            # _preflight_mosaic; split_hotspot would drop them silently.
+            hotspots = raw_hotspots
+        else:
+            # Tokenize the way the adapters do —
+            # tools/base.py::parse_hotspot_residues and proteina's _parse_hotspots
+            # both fold separators into whitespace and split on it. Splitting on
+            # commas alone made "A54 B56" one unparseable token, so the panel saw
+            # zero hotspots, said "This tool needs at least one hotspot residue",
+            # and disabled Run for a field the gate accepts. That direction is the
+            # one the rule above forbids, and 8644c74 is what created it: before
+            # that commit the gate refused the same input, so panel and gate
+            # agreed by both being wrong.
+            for _tok in raw_hotspots.replace(";", ",").replace(",", " ").split():
+                _cid, _resnum = split_hotspot(_tok, _chains)
+                if _resnum is None:
+                    # Skipped, not fatal — the adapter refuses it on submit, with
+                    # wording this function has no business inventing.
+                    continue
+                hotspots.append(_resnum if _cid is None else f"{_cid}{_resnum}")
 
-    # Source the bytes: file upload OR AlphaFold fetch.
+    # Source the bytes: file upload, AlphaFold fetch, OR owner-scoped reuse token.
     af_accession = (request.form.get("alphafold_accession") or "").strip()
+    reuse_token = (request.form.get("reuse_pdb_token") or "").strip()
     uploaded = request.files.get("target_pdb")
     pdb_bytes: Optional[bytes] = None
     source_label: str = ""
@@ -1792,30 +1843,46 @@ def tool_preflight(tool: str):
     elif uploaded and uploaded.filename:
         pdb_bytes = uploaded.read()
         source_label = uploaded.filename
-        # DO NOT CONVERT HERE. The conversion now happens below the
-        # inspection gate, and that order is the entire defect this
-        # comment replaces.
-        #
-        # inspect_pdb_bytes picks its parser off the FILENAME EXTENSION
-        # (shared/pdb_inspect.py). Converting first left source_label as
-        # the user's own `.cif` name while pdb_bytes had already become
-        # PDB text, so MMCIFParser was handed PDB and raised on the first
-        # token. EVERY cif upload came back "Could not parse the uploaded
-        # file as mmCIF. Error: ValueError." on all SEVEN tools in
-        # PREFLIGHT_TOOLS. Eight forms mount this panel; iggm is not in
-        # that set, so the route returns READY above without ever reading
-        # the upload and its panel inspects nothing at all.
-        #
-        # Meanwhile tool_submit inspects raw and converts after, so it
-        # accepted the same bytes and ran the job: the panel refused
-        # targets the gate was happy to run.
-        #
-        # tool_submit (below) and pdb_intake.resolve_target_upload are the
-        # two existing implementations of the correct order; this is the
-        # third. convert_cif_to_pdb_bytes' own docstring states that it
-        # runs "after inspect_pdb_bytes has already validated".
-        needs_cif_convert = source_label.lower().endswith(
-            (".cif", ".mmcif")
+        needs_cif_convert = (
+            adapter.slug not in _NATIVE_CIF_TOOLS
+            and source_label.lower().endswith((".cif", ".mmcif"))
+        )
+    elif reuse_token.startswith("job:"):
+        ctx_pf = load_user_context()
+        prior_id = reuse_token.split(":", 1)[1].strip()
+        prior = (
+            get_job(prior_id, user_id=ctx_pf.user_id)
+            if ctx_pf is not None and prior_id
+            else None
+        )
+        src_path = (prior.inputs or {}).get("_pdb_storage_path") if prior else None
+        src_name = (prior.inputs or {}).get("_pdb_filename") if prior else None
+        if not (src_path and src_name):
+            return ({
+                "kind": "needs_fix", "ok": False,
+                "tool_slug": adapter.slug,
+                "reason": "The reused structure could not be found.",
+                "suggested_fix": "Upload a target structure file above.",
+                "cleanup_items": [],
+                "hotspots": {"surviving": [], "dropped": []},
+                "alphafold": None,
+            }, 200)
+        try:
+            pdb_bytes = download_input(src_path)
+        except StorageError:
+            return ({
+                "kind": "needs_fix", "ok": False,
+                "tool_slug": adapter.slug,
+                "reason": "Could not load the reused structure from storage.",
+                "suggested_fix": "Upload the target structure file again.",
+                "cleanup_items": [],
+                "hotspots": {"surviving": [], "dropped": []},
+                "alphafold": None,
+            }, 200)
+        source_label = src_name
+        needs_cif_convert = (
+            adapter.slug not in _NATIVE_CIF_TOOLS
+            and source_label.lower().endswith((".cif", ".mmcif"))
         )
     else:
         return ({
@@ -1891,25 +1958,46 @@ def tool_preflight(tool: str):
 
         if adapter.slug in cc.SUPPORTED_TOOLS:
             num_designs = min(num_designs, cc.single_container_ceiling(adapter.slug))
+    counter_pdb_bytes_pf: Optional[bytes] = None
+    counter_chain_pf: Optional[str] = None
+    counter_hotspots_pf: Optional[str] = None
+    preset_pf = (request.form.get("preset") or "").strip() or None
+    if adapter.slug == "mosaic" and preset_pf == "contrastive":
+        counter_chain_pf = (request.form.get("counter_target_chain") or "A").strip()
+        counter_hotspots_pf = (request.form.get("counter_hotspot_residues") or "").strip()
+        c_up = request.files.get("counter_target_pdb")
+        c_reuse = (request.form.get("reuse_counter_pdb_token") or "").strip()
+        if c_up and c_up.filename:
+            counter_pdb_bytes_pf = c_up.read()
+        elif c_reuse.startswith("job:"):
+            ctx_pf_c = load_user_context()
+            c_prior_id = c_reuse.split(":", 1)[1].strip()
+            c_prior = (
+                get_job(c_prior_id, user_id=ctx_pf_c.user_id)
+                if ctx_pf_c is not None and c_prior_id
+                else None
+            )
+            c_src_path = (
+                (c_prior.inputs or {}).get("_counter_pdb_storage_path")
+                if c_prior
+                else None
+            )
+            if c_src_path:
+                try:
+                    counter_pdb_bytes_pf = download_input(c_src_path)
+                except StorageError:
+                    counter_pdb_bytes_pf = None
+
     verdict = preflight_for_tool(
         adapter.slug, pdb_bytes,
         target_chain=target_chain, hotspots=hotspots,
         binder_max_aa=binder_max_aa, num_designs=num_designs,
         offer_alphafold=request.form.get("no_alphafold") != "1",
-        # Sizes the region the user typed, so the panel and the submit-time
-        # gate below judge the same run. Without it the panel would size the
-        # whole upload and refuse targets that submit then accepts.
-        #
-        # HALF OF THIS LIVES IN THE BROWSER. `preflight_target_segments` reads
-        # `target_input` off the form, so the sentence above is only true while
-        # static/js/preflight.js actually POSTS that field — and for its first
-        # release it did not. The server was correct in isolation and the
-        # feature was still dead: whole 3S7G plus contig `A236-300,B236-300`
-        # arrived here with no contig at all, sized 415, and greyed out the Run
-        # button for a 130-residue run. Both halves are pinned by
-        # tests/test_preflight_panel_contract.py; do not read this comment as a
-        # description of the system unless that file is still passing.
         target_segments=preflight_target_segments(request.form),
+        preset=preset_pf,
+        counter_pdb_bytes=counter_pdb_bytes_pf,
+        counter_target_chain=counter_chain_pf,
+        counter_hotspots=counter_hotspots_pf,
     )
     return (_verdict_to_json(verdict, source_label), 200)
 
@@ -1992,6 +2080,32 @@ def _has_pdb_source() -> bool:
     )
 
 
+def _has_counter_pdb_source() -> bool:
+    counter_uploaded = request.files.get("counter_target_pdb")
+    reuse_counter_token = (
+        request.form.get("reuse_counter_pdb_token") or ""
+    ).strip()
+    return bool(
+        (counter_uploaded is not None and counter_uploaded.filename)
+        or reuse_counter_token.startswith("job:")
+    )
+
+
+def _disambiguate_counter_filename(
+    raw_counter_name: str, target_staged_name: str
+) -> str:
+    """Ensure the counter-target storage filename never collides with the target."""
+    candidate = (
+        raw_counter_name
+        if raw_counter_name.lower().startswith("counter_")
+        else f"counter_{raw_counter_name}"
+    )
+    target_safe = _safe_filename(target_staged_name or "")
+    while _safe_filename(candidate) == target_safe:
+        candidate = f"counter_target_{candidate}"
+    return candidate
+
+
 @tools_bp.route("/tools/<tool>/validate", methods=["POST"])
 @login_required
 def tool_validate(tool: str):
@@ -2031,6 +2145,15 @@ def tool_validate(tool: str):
         return {"ok": False, "error": refusal[0]}
     if _needs_pdb(adapter, preset, inputs) and not _has_pdb_source():
         return {"ok": False, "error": "Upload a target PDB file."}
+    if (
+        adapter.slug == "mosaic"
+        and inputs.get("preset") == "contrastive"
+        and not _has_counter_pdb_source()
+    ):
+        return {
+            "ok": False,
+            "error": "Upload a counter-target structure file for contrastive design.",
+        }
     return {"ok": True, "error": None}
 
 
@@ -2098,6 +2221,19 @@ def tool_submit(tool: str):
     uploaded = request.files.get("target_pdb")
     reuse_token = (request.form.get("reuse_pdb_token") or "").strip()
 
+    # Mosaic Mode B (contrastive) requires a second structure upload or reuse token.
+    needs_counter_pdb = (
+        adapter.slug == "mosaic" and preset.slug == "contrastive"
+    )
+    counter_uploaded = (
+        request.files.get("counter_target_pdb") if needs_counter_pdb else None
+    )
+    reuse_counter_token = (
+        (request.form.get("reuse_counter_pdb_token") or "").strip()
+        if needs_counter_pdb
+        else ""
+    )
+
     # Gate "no PDB attached" BEFORE create_job. Otherwise the row gets
     # written, the upload check fails further down, and the row sits
     # in 'pending' forever as an orphan with no Modal call and no
@@ -2109,6 +2245,14 @@ def tool_submit(tool: str):
             adapter.form_template,
             adapter=adapter,
             error="Upload a target PDB file.",
+            pre_fill=inputs,
+            pdb_source=None,
+        )
+    if needs_counter_pdb and not _has_counter_pdb_source():
+        return render_template(
+            adapter.form_template,
+            adapter=adapter,
+            error="Upload a counter-target structure file for contrastive design.",
             pre_fill=inputs,
             pdb_source=None,
         )
@@ -2171,8 +2315,33 @@ def tool_submit(tool: str):
     # Bytes are read here ONCE; we pass them through to upload_input
     # below so we don't need to seek the file pointer back.
     pdb_bytes: bytes | None = None
+    counter_pdb_bytes: bytes | None = None
     inspection = None
     converted_filename: str | None = None
+    if needs_counter_pdb and counter_uploaded is not None and counter_uploaded.filename:
+        counter_pdb_bytes = counter_uploaded.read()
+        c_insp = inspect_pdb_bytes(
+            counter_pdb_bytes, filename=counter_uploaded.filename
+        )
+        if not c_insp.ok:
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=f"Counter-target structure: {c_insp.error}",
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        c_chain = (inputs.get("counter_target_chain") or "").strip()
+        if c_chain:
+            c_chain_err = validate_target_chain(c_insp, c_chain)
+            if c_chain_err:
+                return render_template(
+                    adapter.form_template,
+                    adapter=adapter,
+                    error=f"Counter-target: {c_chain_err}",
+                    pre_fill=inputs,
+                    pdb_source=None,
+                )
     if needs_pdb and uploaded is not None and uploaded.filename:
         pdb_bytes = uploaded.read()
         inspection = inspect_pdb_bytes(pdb_bytes, filename=uploaded.filename)
@@ -2197,12 +2366,10 @@ def tool_submit(tool: str):
                     error=chain_err, pre_fill=inputs, pdb_source=None,
                 )
             hotspots = inputs.get("hotspot_residues") or []
-            # boltz2 hotspots are 1-indexed SEQUENCE positions, not
-            # original PDB numbering; they are range-checked against the
-            # antigen length in boltz2's own preflight, so skip the
-            # original-numbering check here (it would false-reject an
-            # antigen whose numbering does not start at 1).
-            if hotspots and adapter.slug != "boltz2":
+            # boltz2 hotspots are 1-indexed sequence positions and mosaic
+            # hotspots support insertion codes (52A) and residue-identity
+            # tokens (A:L54, LEU54); both are checked by their own preflights.
+            if hotspots and adapter.slug not in ("boltz2", "mosaic"):
                 in_range, out_of_range = validate_hotspots(
                     inspection, target_chain, hotspots,
                 )
@@ -2215,17 +2382,12 @@ def tool_submit(tool: str):
                         pre_fill=inputs, pdb_source=None,
                     )
 
-        # ---- CIF -> PDB conversion (fleet-wide fix for
-        # MPNN/RFdiff/BindCraft/RFantibody) ----
-        # ProteinMPNN's parser and the rfdiffusion / bindcraft /
-        # rfantibody docker pipelines are PDB-column-strict and
-        # crash on CIF text (ValueError on byte-slice float
-        # conversion). Convert here, before storage upload, so
-        # Modal workers always see real PDB content. Pxdesign and
-        # Boltzgen accept PDB just as well as CIF, so this is
-        # universally safe across the tool set.
+        # ---- CIF -> PDB conversion (skipped for _NATIVE_CIF_TOOLS) ----
         fname_lower = uploaded.filename.lower()
-        if fname_lower.endswith(".cif") or fname_lower.endswith(".mmcif"):
+        if (
+            adapter.slug not in _NATIVE_CIF_TOOLS
+            and (fname_lower.endswith(".cif") or fname_lower.endswith(".mmcif"))
+        ):
             try:
                 pdb_bytes = convert_cif_to_pdb_bytes(
                     pdb_bytes, uploaded.filename,
@@ -2332,10 +2494,11 @@ def tool_submit(tool: str):
                 hotspots=preflight_hotspots,
                 binder_max_aa=preflight_binder_max,
                 num_designs=preflight_num_designs,
-                # The validator already parsed the contig, so this is the
-                # exact selection that will reach the model — no re-parse and
-                # no chance of the gate sizing something the run will not use.
                 target_segments=preflight_target_segments(inputs),
+                preset=preset.slug,
+                counter_pdb_bytes=counter_pdb_bytes,
+                counter_target_chain=inputs.get("counter_target_chain"),
+                counter_hotspots=inputs.get("counter_hotspot_residues"),
             )
         except Exception:
             # Defensive: a preflight crash must not block submit on
@@ -2511,30 +2674,32 @@ def tool_submit(tool: str):
     presigned_url = ""
     staged_path = ""
     staged_filename = ""
-    # Bytes resolved in-memory by a reuse token (resample:),
+    counter_presigned_url = ""
+    counter_staged_path = ""
+    counter_staged_filename = ""
+    # Bytes resolved in-memory by a reuse token (resample: or CIF->PDB bridge),
     # captured so the reuse verification below need not re-download them.
     reuse_resolved_bytes: bytes | None = None
+    reuse_counter_resolved_bytes: bytes | None = counter_pdb_bytes
     if needs_pdb:
         try:
             if uploaded is not None and uploaded.filename:
-                # converted_filename is the original name with a .pdb
-                # extension after CIF conversion (set above), or the
-                # original .pdb filename unchanged. Storage + Modal
-                # always see .pdb because pdb_bytes is always PDB by
-                # the time we get here.
                 staged_filename = converted_filename or uploaded.filename
-                # pdb_bytes was read (and possibly converted) during
-                # pre-flight; reuse instead of double-reading.
                 file_data = pdb_bytes if pdb_bytes is not None else uploaded.read()
+                staged_ct = (
+                    "chemical/x-mmcif"
+                    if staged_filename.lower().endswith((".cif", ".mmcif"))
+                    else "chemical/x-pdb"
+                )
                 staged_path = upload_input(
                     user_id=ctx.user_id,
                     job_id=job.id,
                     filename=staged_filename,
                     data=file_data,
-                    content_type="chemical/x-pdb",
+                    content_type=staged_ct,
                 )
             elif reuse_token.startswith("job:"):
-                # Wave 3A clone: copy PDB from the original job's prefix.
+                # Wave 3A clone / cross-tool from_job reuse.
                 prior_job_id = reuse_token.split(":", 1)[1]
                 prior = get_job(prior_job_id, user_id=ctx.user_id)
                 if prior is None:
@@ -2543,13 +2708,38 @@ def tool_submit(tool: str):
                 src_name = (prior.inputs or {}).get("_pdb_filename")
                 if not src_path or not src_name:
                     raise StorageError("source job has no stored PDB")
-                staged_filename = src_name
-                staged_path = copy_input(
-                    source_path=src_path,
-                    dest_user_id=ctx.user_id,
-                    dest_job_id=job.id,
-                    filename=src_name,
-                )
+                src_is_cif = src_name.lower().endswith((".cif", ".mmcif"))
+                if src_is_cif and adapter.slug not in _NATIVE_CIF_TOOLS:
+                    # Source job (e.g. Mosaic) kept raw .cif; convert to PDB
+                    # on-the-fly for PDB-only destination tools.
+                    raw_cif = download_input(src_path)
+                    try:
+                        converted_pdb = convert_cif_to_pdb_bytes(raw_cif, src_name)
+                    except CifConversionError as exc:
+                        raise StorageError(str(exc)) from exc
+                    reuse_resolved_bytes = converted_pdb
+                    staged_filename = src_name.rsplit(".", 1)[0] + ".pdb"
+                    staged_path = upload_input(
+                        user_id=ctx.user_id,
+                        job_id=job.id,
+                        filename=staged_filename,
+                        data=converted_pdb,
+                        content_type="chemical/x-pdb",
+                    )
+                else:
+                    staged_filename = src_name
+                    staged_ct = (
+                        "chemical/x-mmcif"
+                        if staged_filename.lower().endswith((".cif", ".mmcif"))
+                        else "chemical/x-pdb"
+                    )
+                    staged_path = copy_input(
+                        source_path=src_path,
+                        dest_user_id=ctx.user_id,
+                        dest_job_id=job.id,
+                        filename=src_name,
+                        content_type=staged_ct,
+                    )
             elif reuse_target is not None:
                 # Target reuse: copy the target's staged structure into this
                 # job's prefix so the RLS owner-prefix still holds, exactly as
@@ -2644,16 +2834,69 @@ def tool_submit(tool: str):
             presigned_url = presigned_input_url(
                 staged_path, expires_seconds=7200
             )
+            if needs_counter_pdb:
+                if counter_uploaded is not None and counter_uploaded.filename:
+                    counter_staged_filename = _disambiguate_counter_filename(
+                        counter_uploaded.filename, staged_filename
+                    )
+                    c_data = (
+                        counter_pdb_bytes
+                        if counter_pdb_bytes is not None
+                        else counter_uploaded.read()
+                    )
+                    c_ct = (
+                        "chemical/x-mmcif"
+                        if counter_staged_filename.lower().endswith((".cif", ".mmcif"))
+                        else "chemical/x-pdb"
+                    )
+                    counter_staged_path = upload_input(
+                        user_id=ctx.user_id,
+                        job_id=job.id,
+                        filename=counter_staged_filename,
+                        data=c_data,
+                        content_type=c_ct,
+                    )
+                elif reuse_counter_token.startswith("job:"):
+                    c_prior_id = reuse_counter_token.split(":", 1)[1].strip()
+                    c_prior = get_job(c_prior_id, user_id=ctx.user_id)
+                    if c_prior is None:
+                        raise StorageError("source counter-target job not found")
+                    src_c_path = (c_prior.inputs or {}).get("_counter_pdb_storage_path")
+                    src_c_name = (c_prior.inputs or {}).get("_counter_pdb_filename")
+                    if not src_c_path or not src_c_name:
+                        raise StorageError("source job has no stored counter-target structure")
+                    counter_staged_filename = _disambiguate_counter_filename(
+                        src_c_name, staged_filename
+                    )
+                    c_ct = (
+                        "chemical/x-mmcif"
+                        if counter_staged_filename.lower().endswith((".cif", ".mmcif"))
+                        else "chemical/x-pdb"
+                    )
+                    counter_staged_path = copy_input(
+                        source_path=src_c_path,
+                        dest_user_id=ctx.user_id,
+                        dest_job_id=job.id,
+                        filename=counter_staged_filename,
+                        content_type=c_ct,
+                    )
+                else:
+                    raise StorageError("counter-target structure is required for contrastive mode")
+                counter_presigned_url = presigned_input_url(
+                    counter_staged_path, expires_seconds=7200
+                )
+
             # Persist the storage path + filename on the job row so a
             # future clone can re-use the file without re-uploading.
-            update_inputs(
-                job.id,
-                {
-                    **inputs,
-                    "_pdb_storage_path": staged_path,
-                    "_pdb_filename": staged_filename,
-                },
-            )
+            persisted_inputs = {
+                **inputs,
+                "_pdb_storage_path": staged_path,
+                "_pdb_filename": staged_filename,
+            }
+            if counter_staged_path and counter_staged_filename:
+                persisted_inputs["_counter_pdb_storage_path"] = counter_staged_path
+                persisted_inputs["_counter_pdb_filename"] = counter_staged_filename
+            update_inputs(job.id, persisted_inputs)
         except StorageError as exc:
             mark_failed(
                 job.id,
@@ -2687,16 +2930,14 @@ def tool_submit(tool: str):
     # pdb_bytes and ran the hard-gate above, so it is excluded.
     if (
         needs_pdb
-        and pdb_bytes is None
-        and reuse_token
-        and not reuse_token.startswith("alphafold:")
         and staged_path
+        and (
+            (pdb_bytes is None and reuse_token and not reuse_token.startswith("alphafold:"))
+            or (needs_counter_pdb and counter_pdb_bytes is None and reuse_counter_token)
+        )
     ):
-        check_bytes = reuse_resolved_bytes
+        check_bytes = pdb_bytes if pdb_bytes is not None else reuse_resolved_bytes
         if check_bytes is None:
-            # job: / handoff: copied storage-to-storage; read the staged
-            # object back to verify it. Best-effort: a verification-only
-            # download hiccup must not block an already-staged reuse.
             try:
                 check_bytes = download_input(staged_path)
             except StorageError:
@@ -2706,6 +2947,17 @@ def tool_submit(tool: str):
                     job.id, staged_path, exc_info=True,
                 )
                 check_bytes = None
+        check_counter_bytes = reuse_counter_resolved_bytes
+        if needs_counter_pdb and check_counter_bytes is None and counter_staged_path:
+            try:
+                check_counter_bytes = download_input(counter_staged_path)
+            except StorageError:
+                logger.warning(
+                    "tool_submit: could not download staged reuse counter-target "
+                    "for verification job=%s path=%s",
+                    job.id, counter_staged_path, exc_info=True,
+                )
+                check_counter_bytes = None
         if check_bytes is not None:
             reuse_binder_max, reuse_num_designs = (
                 _parse_preflight_size_params(inputs)
@@ -2713,15 +2965,15 @@ def tool_submit(tool: str):
             reuse_err = _verify_reuse_pdb_bytes(
                 adapter, check_bytes,
                 target_chain=(inputs.get("target_chain") or "").strip(),
-                # Same rule as the fresh-upload gate above: the prefixed
-                # ``hotspot_spec`` when the adapter emits one, because this
-                # path runs both ``validate_hotspots`` and the full preflight
-                # and both range-check by chain.
                 hotspots=shipped_hotspots(inputs),
                 filename=staged_filename or "input.pdb",
                 binder_max_aa=reuse_binder_max,
                 num_designs=reuse_num_designs,
                 target_segments=preflight_target_segments(inputs),
+                preset=preset.slug,
+                counter_pdb_bytes=check_counter_bytes,
+                counter_target_chain=inputs.get("counter_target_chain"),
+                counter_hotspots=inputs.get("counter_hotspot_residues"),
             )
             if reuse_err:
                 mark_failed(
@@ -2761,16 +3013,20 @@ def tool_submit(tool: str):
         _external=True,
     )
 
+    modal_inputs = {
+        **job_spec,
+        "_input_pdb_url": presigned_url,
+        "_input_presigned_url": presigned_url,
+        "_upload_urls_endpoint": upload_urls_endpoint,
+    }
+    if counter_presigned_url:
+        modal_inputs["_counter_target_presigned_url"] = counter_presigned_url
+
     try:
         submit_result = current_app.modal_client.submit(
             adapter.slug,
             preset.slug,
-            inputs={
-                **job_spec,
-                "_input_pdb_url": presigned_url,
-                "_input_presigned_url": presigned_url,
-                "_upload_urls_endpoint": upload_urls_endpoint,
-            },
+            inputs=modal_inputs,
             job_id=job.id,
             job_token=job.job_token,
             webhook_url=webhook_url,

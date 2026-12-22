@@ -1044,6 +1044,56 @@ SCORE_LEGENDS: dict[tuple[str, str], Legend] = {
             "docking where you asked."
         ),
     },
+    # ── Mosaic (differentiable Boltz-2 + SolubleMPNN minibinder design) ───
+    # Unjudged in Release 1 (omitted from GATE_COLUMNS): scores come from the
+    # same Boltz-2 model used during gradient optimization, so orthogonal
+    # refolding is recommended before synthesis.
+    ("mosaic", "ipTM"): {
+        "direction": "higher_is_better",
+        "explanation": (
+            "On-target interface pTM from Mosaic's Boltz-2 prediction. "
+            "Validate top candidates with an orthogonal fold predictor."
+        ),
+    },
+    ("mosaic", "pLDDT"): {
+        "good": 80,
+        "excellent": 90,
+        "direction": "higher_is_better",
+        "explanation": (
+            "Mean binder pLDDT on a 0 to 100 scale from Mosaic's Boltz-2 "
+            "prediction. 80 or more is confidently folded; 90 or more is "
+            "high confidence."
+        ),
+    },
+    ("mosaic", "i_pae"): {
+        "direction": "lower_is_better",
+        "explanation": (
+            "Mean binder-target interface PAE in angstroms from Mosaic's "
+            "Boltz-2 complex prediction. Lower values indicate tighter geometry."
+        ),
+    },
+    ("mosaic", "counter_ipTM"): {
+        "direction": "lower_is_better",
+        "explanation": (
+            "Predicted interface pTM against the counter-target paralog. "
+            "Lower values indicate weaker predicted off-target binding."
+        ),
+    },
+    ("mosaic", "counter_i_pae"): {
+        "direction": "higher_is_better",
+        "explanation": (
+            "Mean interface PAE in angstroms against the counter-target "
+            "paralog. Higher values indicate weaker predicted off-target geometry."
+        ),
+    },
+    ("mosaic", "selectivity_iptm_delta"): {
+        "direction": "higher_is_better",
+        "explanation": (
+            "Difference between on-target ipTM and counter-target ipTM "
+            "in contrastive mode. Higher positive values indicate stronger "
+            "predicted target selectivity."
+        ),
+    },
 }
 
 

@@ -798,3 +798,145 @@ class TestLicenseAndVolumeHygiene:
         assert "escalante-bio/mosaic" in mosaic_meta.github_url
         assert "zenodo" in mosaic_meta.paper_url.lower()
         assert mosaic_meta.about["what_it_is"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Canonical candidate schema, ranking, heartbeat & uploads
+# ---------------------------------------------------------------------------
+
+
+class TestCanonicalCandidatesAndUploads:
+    def _conf(self, iptm: float, plddt: float = 0.88, bt_pae: float = 4.0, tb_pae: float = 4.4):
+        return {
+            "iptm": iptm,
+            "mean_binder_plddt": plddt,
+            "mean_complex_plddt": plddt - 0.02,
+            "mean_bt_pae": bt_pae,
+            "mean_tb_pae": tb_pae,
+            "plddt_per_residue": [0.85, 0.90, 0.88],
+        }
+
+    def test_build_candidate_record_scales_plddt_and_drops_per_residue_bloat(self):
+        cand = mp.build_candidate_record(
+            design_id="mosaic_design_000",
+            seed=42,
+            binder_length=65,
+            binder_sequence="A" * 65,
+            on_conf=self._conf(0.842, 0.913, 4.0, 4.4),
+            counter_conf=self._conf(0.145, 0.61, 24.0, 25.6),
+            pdb_key="designs/mosaic_design_000_on_target.cif",
+            counter_pdb_key="designs/mosaic_design_000_counter_target.cif",
+            pdb_download_key="designs/mosaic_design_000_on_target.pdb",
+            counter_pdb_download_key="designs/mosaic_design_000_counter_target.pdb",
+        )
+        assert cand["sequence"] == "A" * 65
+        assert cand["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert cand["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert "plddt_per_residue" not in cand
+        assert "on_target" not in cand
+        assert cand["scores"]["ipTM"] == pytest.approx(0.842)
+        assert cand["scores"]["pLDDT"] == pytest.approx(91.3)
+        assert cand["scores"]["i_pae"] == pytest.approx(4.2)
+        assert cand["scores"]["counter_ipTM"] == pytest.approx(0.145)
+        assert cand["scores"]["selectivity_iptm_delta"] == pytest.approx(0.697)
+
+        hb = mp.build_heartbeat_candidate(cand, interim_rank=1)
+        assert hb["rank"] == 1
+        assert hb["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert hb["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert hb["iptm"] == pytest.approx(0.842)
+        assert hb["plddt"] == pytest.approx(91.3)
+        assert hb["i_pae"] == pytest.approx(4.2)
+        assert hb["counter_iptm"] == pytest.approx(0.145)
+        assert hb["selectivity_iptm_delta"] == pytest.approx(0.697)
+
+    def test_rank_candidates_single_target_and_contrastive_tiered(self):
+        c1 = mp.build_candidate_record(
+            design_id="d_weak_high_delta",
+            seed=1,
+            binder_length=65,
+            binder_sequence="G" * 65,
+            on_conf=self._conf(0.40, 0.80, 9.0, 9.0),
+            counter_conf=self._conf(0.02, 0.50, 28.0, 28.0),  # delta = +0.38, but on < 0.50
+        )
+        c2 = mp.build_candidate_record(
+            design_id="d_strong_mod_delta",
+            seed=2,
+            binder_length=65,
+            binder_sequence="L" * 65,
+            on_conf=self._conf(0.85, 0.90, 4.0, 4.0),
+            counter_conf=self._conf(0.55, 0.80, 12.0, 12.0),  # delta = +0.30, on >= 0.50
+        )
+        c3 = mp.build_candidate_record(
+            design_id="d_strong_best_delta",
+            seed=3,
+            binder_length=65,
+            binder_sequence="V" * 65,
+            on_conf=self._conf(0.80, 0.89, 5.0, 5.0),
+            counter_conf=self._conf(0.15, 0.65, 22.0, 22.0),  # delta = +0.65, on >= 0.50
+        )
+
+        ranked_b = mp.rank_candidates([c1, c2, c3], mode="contrastive")
+        assert [c["name"] for c in ranked_b] == [
+            "d_strong_best_delta",
+            "d_strong_mod_delta",
+            "d_weak_high_delta",
+        ]
+        assert [c["rank"] for c in ranked_b] == [1, 2, 3]
+
+        ranked_a = mp.rank_candidates([c1, c2, c3], mode="single_target")
+        assert [c["name"] for c in ranked_a] == [
+            "d_strong_mod_delta",
+            "d_strong_best_delta",
+            "d_weak_high_delta",
+        ]
+
+    def test_validate_batch_non_degenerate_supports_canonical_candidates(self):
+        dup = [
+            mp.build_candidate_record(
+                design_id=f"d{i}",
+                seed=i,
+                binder_length=20,
+                binder_sequence="A" * 20,
+                on_conf=self._conf(0.75, 0.85),
+            )
+            for i in range(3)
+        ]
+        with pytest.raises(ValueError, match="exact same sequence"):
+            mp.validate_batch_non_degenerate(dup)
+
+    def test_upload_design_artifacts_uploads_dual_cif_and_pdb_and_tracks_failures(
+        self, tmp_path, monkeypatch
+    ):
+        design_dir = tmp_path / "mosaic_design_000"
+        design_dir.mkdir()
+        (design_dir / "on_target.cif").write_text("data_on\n", encoding="utf-8")
+        (design_dir / "on_target.pdb").write_text("ATOM on\n", encoding="utf-8")
+        (design_dir / "counter_target.cif").write_text("data_cnt\n", encoding="utf-8")
+        (design_dir / "counter_target.pdb").write_text("ATOM cnt\n", encoding="utf-8")
+
+        uploaded: list[tuple[str, str]] = []
+
+        def fake_request_urls(_endpoint, _token, filenames):
+            # Omit counter_target.pdb to verify failed_uploads tracking
+            return {f: f"https://upload.invalid/{f}" for f in filenames if not f.endswith("counter_target.pdb")}
+
+        def fake_upload_file(url, data, content_type):
+            uploaded.append((url, content_type))
+
+        monkeypatch.setattr(mp, "request_upload_urls", fake_request_urls)
+        monkeypatch.setattr(mp, "upload_file", fake_upload_file)
+
+        keys, failed = mp._upload_design_artifacts(
+            "mosaic_design_000",
+            design_dir,
+            mode="contrastive",
+            upload_endpoint="https://hub.invalid/upload",
+            job_token="tok",
+        )
+        assert keys["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert keys["pdb_download_key"] == "designs/mosaic_design_000_on_target.pdb"
+        assert keys["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert "counter_pdb_download_key" not in keys
+        assert failed == ["mosaic_design_000_counter_target.pdb"]
+        assert len(uploaded) == 3

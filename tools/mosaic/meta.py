@@ -116,12 +116,11 @@ about: dict = {
         },
     ],
     "output_summary": (
-        "Per-design predicted on-target complex structures (<code>.cif</code>) "
-        "and summary confidence metrics (ipTM, chain-pair ipTM, binder pLDDT, "
-        "interface PAE, and selectivity ipTM delta in contrastive mode). Full "
-        "raw outputs including <code>.pdb</code> files, L&times;L PAE "
-        "matrices, per-step loss trajectories, and counter-target predictions "
-        "are archived on the raw run volume for downstream analysis."
+        "Per-design predicted complex structures (<code>.cif</code> and "
+        "<code>.pdb</code>) and confidence metrics including ipTM, binder "
+        "pLDDT, and interface PAE. In contrastive mode each design includes "
+        "both the on-target and counter-target complex structures along with "
+        "counter-target ipTM and selectivity ipTM delta."
     ),
     "paper_citation": paper_citation,
     "paper_url": paper_url,
@@ -129,5 +128,26 @@ about: dict = {
 }
 
 
-PILOT: dict | None = None
+PILOT: dict | None = {
+    "label": "Trial run: 4 minibinders",
+    "goal": (
+        "Check whether Mosaic can place a high-confidence minibinder on your "
+        "target epitope before scaling to a larger batch."
+    ),
+    "you_need": (
+        "A single-model structure file for your target (.pdb or .cif), the "
+        "chain ID, and optional author-numbered hotspot residues."
+    ),
+    "params": {
+        "preset": "single_target",
+        "num_designs": "4",
+        "binder_length_min": "65",
+        "binder_length_max": "65",
+    },
+    "next_step": (
+        "Review ipTM, pLDDT, and interface PAE on the four candidates, then "
+        "validate top hits with an orthogonal structure predictor or clone the "
+        "run to generate more designs."
+    ),
+}
 EXAMPLE: dict | None = None

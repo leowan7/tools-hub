@@ -316,6 +316,63 @@ GLOSSARY: dict[str, dict] = {
         "good_range": "higher is better, within a single preset",
         "citation": "",
     },
+    "selectivity_iptm_delta": {
+        "label": "Selectivity ΔipTM",
+        "definition": (
+            "On-target ipTM minus counter-target ipTM in Mosaic contrastive "
+            "negative design. Positive values indicate stronger predicted "
+            "binding to the intended target than to the paralog counter-target."
+        ),
+        "good_range": "higher positive values indicate stronger selectivity",
+        "citation": "Boyd & Guns, Escalante Bio, 2026 (Mosaic)",
+    },
+    "counter_ipTM": {
+        "label": "Counter ipTM",
+        "definition": (
+            "Predicted interface pTM of the designed binder against the "
+            "counter-target paralog in Mosaic contrastive mode (0–1 scale). "
+            "Lower values indicate weaker predicted off-target binding."
+        ),
+        "good_range": "lower is better for selectivity",
+        "citation": "Boyd & Guns, Escalante Bio, 2026 (Mosaic)",
+    },
+    "counter_i_pae": {
+        "label": "Counter i_pAE (Å)",
+        "definition": (
+            "Mean binder-to-counter-target interface PAE in angstroms in "
+            "Mosaic contrastive mode. Higher values indicate lower off-target "
+            "complex confidence."
+        ),
+        "good_range": "higher is better for off-target rejection",
+        "citation": "Boyd & Guns, Escalante Bio, 2026 (Mosaic)",
+    },
+    "complex_pLDDT": {
+        "label": "Complex pLDDT",
+        "definition": (
+            "Mean per-residue pLDDT across the full binder and target complex "
+            "on a 0–100 scale."
+        ),
+        "good_range": "90 or more very high confidence; 70–90 confident",
+        "citation": "Jumper et al., Nature 2021 (AlphaFold2)",
+    },
+    "bt_pae": {
+        "label": "Binder to Target pAE (Å)",
+        "definition": (
+            "Mean predicted aligned error (Å) of target residues aligned on "
+            "the binder frame."
+        ),
+        "good_range": "lower is better",
+        "citation": "Boyd & Guns, Escalante Bio, 2026 (Mosaic)",
+    },
+    "tb_pae": {
+        "label": "Target to Binder pAE (Å)",
+        "definition": (
+            "Mean predicted aligned error (Å) of binder residues aligned on "
+            "the target frame."
+        ),
+        "good_range": "lower is better",
+        "citation": "Boyd & Guns, Escalante Bio, 2026 (Mosaic)",
+    },
 }
 
 # Display format per metric (Python format spec applied to the float value).
@@ -379,6 +436,12 @@ _FORMAT: dict[str, str] = {
     # cell, the verdict beside it and the card all show three decimals.
     # test_a_gate_leg_renders_at_the_precision_the_share_card_prints pins it.
     "CDR_iPTM_proxy": ".3f",
+    "selectivity_iptm_delta": "+.3f",
+    "counter_ipTM": ".3f",
+    "counter_i_pae": ".2f",
+    "complex_pLDDT": ".1f",
+    "bt_pae": ".2f",
+    "tb_pae": ".2f",
 }
 
 

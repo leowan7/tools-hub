@@ -1,0 +1,92 @@
+{# Mosaic results partial — included by job_detail.html on status=succeeded
+   or a cancelled/timed-out run that kept designs. #}
+{% from "components/results_shell.html" import results_panel %}
+
+{% set output = job.result or {} %}
+{% set candidates = output.get('candidates', []) %}
+{% set mode = output.get('mode') or job.preset or 'single_target' %}
+{% set is_contrastive = (mode == 'contrastive') %}
+{% if output.get('backfilled') %}
+  {% set columns = recovered_columns(candidates) %}
+{% elif is_contrastive %}
+  {% set columns = ['selectivity_iptm_delta', 'ipTM', 'counter_ipTM', 'pLDDT', 'i_pae', 'counter_i_pae'] %}
+{% else %}
+  {% set columns = ['ipTM', 'pLDDT', 'i_pae'] %}
+{% endif %}
+{% set clone_url = url_for('tools.tool_form', tool='mosaic', clone_from=job.id) %}
+{% set resolved_target = output.get('target_resolved_hotspots') or [] %}
+{% set resolved_counter = output.get('counter_target_resolved_hotspots') or [] %}
+
+<div class="panel" style="margin-top: 1rem;">
+  <div class="panel-header">
+    <span class="panel-title">Run configuration and validation note</span>
+  </div>
+  <div class="panel-body">
+    <div style="display: flex; flex-wrap: wrap; gap: 0.75rem 1.5rem; font-size: 0.86rem; color: var(--text-secondary); margin-bottom: 0.85rem;">
+      <div>
+        <strong style="color: var(--text-primary);">Mode:</strong>
+        {{ "Paralog-selective contrastive" if is_contrastive else "Single-target" }}
+      </div>
+      {% if output.get('seed') is not none %}
+      <div>
+        <strong style="color: var(--text-primary);">Seed:</strong>
+        <code>{{ output.get('seed') }}</code>
+      </div>
+      {% endif %}
+      {% if output.get('no_cys') is not none %}
+      <div>
+        <strong style="color: var(--text-primary);">Exclude cysteines:</strong>
+        {{ "On" if output.get('no_cys') else "Off" }}
+      </div>
+      {% endif %}
+      {% if is_contrastive and output.get('negative_weight') is not none %}
+      <div>
+        <strong style="color: var(--text-primary);">Selectivity weight:</strong>
+        <code>{{ output.get('negative_weight') }}</code>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if resolved_target %}
+    <div style="font-size: 0.84rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
+      <strong style="color: var(--text-primary);">Verified target hotspots:</strong>
+      {% for h in resolved_target %}
+        <code>{{ h.chain }}:{{ h.resname_1 }}{{ h.author_resseq }}{{ h.icode }}</code>{% if not loop.last %}, {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if is_contrastive and resolved_counter %}
+    <div style="font-size: 0.84rem; color: var(--text-secondary); margin-bottom: 0.65rem;">
+      <strong style="color: var(--text-primary);">Verified counter-target hotspots:</strong>
+      {% for h in resolved_counter %}
+        <code>{{ h.chain }}:{{ h.resname_1 }}{{ h.author_resseq }}{{ h.icode }}</code>{% if not loop.last %}, {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <p class="subtitle" style="margin: 0.5rem 0 0 0; font-size: 0.85rem;">
+      {% if is_contrastive %}
+        Candidates are ranked with on-target competent designs (ipTM 0.50 or higher) placed first and sorted by selectivity ipTM delta. Expand any row in 3D to compare the on-target and counter-target complexes side by side.
+      {% else %}
+        Candidates are ranked by on-target ipTM descending.
+      {% endif %}
+      Mosaic confidence scores are predicted by the same Boltz-2 model used during optimization. Validate top candidates with an orthogonal fold tool before wet-lab synthesis.
+    </p>
+  </div>
+</div>
+
+{% call results_panel(
+    candidates=candidates,
+    columns=columns,
+    tool_slug='mosaic',
+    job_id=job.id,
+    clone_url=clone_url,
+    tier=output.get('tier'),
+    gpu_seconds=output.get('gpu_seconds') or output.get('runtime_seconds'),
+    send_target_tools=send_target_tools,
+    ranked=(not output.get('backfilled'))) %}
+  <p class="subtitle">
+    No designs were delivered by this run. Check your target structure, chain ID, and hotspot definitions, or clone the run to try a fresh seed.
+  </p>
+{% endcall %}

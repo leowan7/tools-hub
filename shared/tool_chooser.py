@@ -232,6 +232,14 @@ _FACTS: dict[str, _Facts] = {
         shapes=frozenset({"mini-protein"}),
         chemistries=frozenset(),
     ),
+    # Mosaic (escalante-bio/mosaic + Boltz-2 + SolubleMPNN): differentiable
+    # de novo minibinders against a single target chain, with optional
+    # paralog-selective contrastive negative design.
+    "mosaic": _Facts(
+        haves=frozenset({"target-structure"}),
+        shapes=frozenset({"mini-protein"}),
+        chemistries=frozenset(),
+    ),
     # "No PDB required. The gradient loop is sequence-only."
     # — tools/esmfold2_design/meta.py, about["prerequisites"]. Two presets: a
     # paired scFv ("all six binding loops designed jointly against your
@@ -467,6 +475,10 @@ def target_size_ceiling_aa(slug: str) -> int:
     in between, which the form then refused. 0 for a tool preflight does not
     gate on size at all.
     """
+    if slug == "mosaic":
+        from shared.pdb_preflight import MOSAIC_TARGET_HARD_CAP_AA  # noqa: PLC0415
+
+        return MOSAIC_TARGET_HARD_CAP_AA
     rules = TOOL_RULES.get(slug)
     if rules is None:
         return 0
@@ -530,6 +542,17 @@ def _size_clause(slug: str) -> str:
       proteina's 620 budget leaves 320 aa of target at its 300 aa maximum
       against a 500 aa cap -- so the ceiling alone is looser than the gate.
     """
+    if slug == "mosaic":
+        from shared.pdb_preflight import (  # noqa: PLC0415
+            MOSAIC_COMBINED_HARD_CAP_AA,
+            MOSAIC_MIN_TARGET_AA,
+            MOSAIC_TARGET_HARD_CAP_AA,
+        )
+        return (
+            f" Its target can be {MOSAIC_MIN_TARGET_AA} to "
+            f"{MOSAIC_TARGET_HARD_CAP_AA} residues. Target plus binder "
+            f"together must stay within {MOSAIC_COMBINED_HARD_CAP_AA} residues."
+        )
     rules = TOOL_RULES.get(slug)
     ceiling = target_size_ceiling_aa(slug)
     if rules is None or not ceiling:
@@ -612,7 +635,10 @@ _ADAPTER_MULTI_CHAIN_REFUSALS: frozenset[str] = frozenset({"esmfold"})
 # tests/test_tool_chooser.py::
 # test_a_single_sequence_target_tool_is_withheld_for_a_multi_chain_patch,
 # which drives that validate.
-_ADAPTER_SINGLE_CHAIN_TARGETS: frozenset[str] = frozenset({"esmfold2-design"})
+_ADAPTER_SINGLE_CHAIN_TARGETS: frozenset[str] = frozenset({
+    "esmfold2-design",
+    "mosaic",
+})
 
 # Tools that accept a submit with NO upload by falling back to a bundled
 # benchmark target. requires_pdb is False on them, so needs_structure is

@@ -851,7 +851,7 @@ class TestHotspotDeflection:
         # it qualifies on the "preflight requires hotspots" half of the set
         # rather than on any wording in its about panel.
         assert carded == {
-            "bindcraft", "boltzgen", "germinal", "iggm", "pxdesign",
+            "bindcraft", "boltzgen", "germinal", "iggm", "mosaic", "pxdesign",
             "rfantibody", "rfd4", "rfdiffusion",
         }, sorted(carded)
         for slug in slugs:

@@ -1,0 +1,328 @@
+{% extends "base.html" %}
+{% from "components/about_panel.html" import about_panel %}
+{% from "tools/_prefill.html" import pre_value, pre_checked, pdb_source_banner, prefill_script %}
+{% from "wallet/_partials.html" import wallet_estimate_panel, wallet_topup_gate, wallet_partials_script %}
+{% from "components/field_group.html" import field_campaign %}
+{% from "components/preflight_panel.html" import preflight_panel, preflight_styles %}
+{% from "components/form_section.html" import form_section %}
+{% from "tools/_hotspot_picker.html" import hotspot_picker, hotspot_picker_styles %}
+
+{% block title %}{{ page_title or (adapter.label ~ " — Ranomics Tools") }}{% endblock %}
+
+{% block content %}
+  <style>
+    .mosaic-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 360px);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .mosaic-layout { grid-template-columns: 1fr; }
+    }
+    .mosaic-mode-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 0.75rem;
+      margin-bottom: 1.25rem;
+    }
+    .mosaic-mode-card {
+      display: block;
+      padding: 0.85rem 1rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      cursor: pointer;
+    }
+    .mosaic-mode-card:has(input:checked) {
+      border-color: var(--accent, #2B9E7E);
+      background: rgba(43, 158, 126, 0.08);
+    }
+    .mosaic-inline-row {
+      display: flex;
+      gap: 0.85rem;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      margin-bottom: 0.4rem;
+    }
+    .mosaic-input {
+      width: 100%;
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.55rem 0.75rem;
+      font-family: var(--font-body);
+      font-size: 0.9rem;
+    }
+    .mosaic-help {
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+      max-width: 58ch;
+      margin-top: 0.35rem;
+      margin-bottom: 1.15rem;
+    }
+  </style>
+  {{ hotspot_picker_styles() }}
+
+  {% include "tools/_form_hero.html" %}
+
+  {% if error %}
+    <div class="panel" style="background: rgba(248, 113, 113, 0.08); border-color: rgba(248, 113, 113, 0.3);">
+      <div class="panel-body"><strong>Check your inputs:</strong> {{ error }}</div>
+    </div>
+  {% endif %}
+
+  {% set current_preset = (pre_fill.get("preset") if pre_fill else None) or "single_target" %}
+  {% set is_contrastive = (current_preset == "contrastive") %}
+  {% set no_cys_checked = (pre_fill.get("no_cys") not in (false, "0", "false", "")) if (pre_fill and "no_cys" in pre_fill) else (false if (pre_fill and "no_cys_present" in pre_fill) else true) %}
+  {% set use_mpnn_checked = (pre_fill.get("use_mpnn") not in (false, "0", "false", "")) if (pre_fill and "use_mpnn" in pre_fill) else (false if (pre_fill and "use_mpnn_present" in pre_fill) else true) %}
+
+  <div class="mosaic-layout">
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">Design inputs</span>
+      </div>
+      <div class="panel-body">
+        <form method="POST" action="{{ url_for('tools.tool_submit', tool=adapter.slug) }}" enctype="multipart/form-data" data-tool-slug="{{ adapter.slug }}">
+          {{ csrf_input() }}
+
+          <div style="margin-bottom: 0.45rem;" class="label">Design mode</div>
+          <div class="mosaic-mode-grid">
+            {% for p in adapter.presets %}
+              <label class="mosaic-mode-card">
+                <div style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.35rem;">
+                  <input type="radio" name="preset" value="{{ p.slug }}" {{ pre_checked(pre_fill, "preset", p.slug, loop.first) }}>
+                  <strong>{{ p.label }}</strong>
+                </div>
+                <div style="color: var(--text-secondary); font-size: 0.83rem; line-height: 1.45;">
+                  {{ p.description }}
+                </div>
+              </label>
+            {% endfor %}
+          </div>
+
+          {% call form_section("Target", "{target_pdb}, chain {target_chain}, {hotspot_residues#hotspot}", open=true) %}
+          {{ pdb_source_banner(pdb_source) }}
+          <label for="target_pdb" class="label" style="display:block; margin-bottom: 0.4rem;">Target structure</label>
+          <input type="file" name="target_pdb" id="target_pdb" accept=".pdb,.cif,.mmcif"
+                 class="mosaic-input" style="max-width: 520px;"
+                 {% if not pdb_source %}required{% endif %}>
+          <div class="mosaic-help">
+            Upload a single-model target structure as .pdb, .cif, or .mmcif containing standard amino acids (plus optional selenomethionine MSE).
+          </div>
+
+          <label for="target_chain" class="label" style="display:block; margin-bottom: 0.4rem;">Target chain</label>
+          <input type="text" name="target_chain" id="target_chain" {{ pre_value(pre_fill, "target_chain", "A") }} maxlength="4"
+                 class="mosaic-input" style="max-width: 160px;">
+          <div class="mosaic-help">
+            Single chain ID on the target structure (1 to 4 characters, such as <code>A</code>).
+          </div>
+
+          {% set _hs_raw = pre_fill.get("hotspot_residues") if pre_fill else "" %}
+          {% set _hs_val = (_hs_raw | join(",")) if (_hs_raw is iterable and _hs_raw is not string) else (_hs_raw or "") %}
+          <label for="hotspot_residues" class="label" style="display:block; margin-bottom: 0.4rem;">Hotspot residues <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
+          <input type="text" name="hotspot_residues" id="hotspot_residues" placeholder="54,58,62 or A:L54,A:Y58" value="{{ _hs_val }}"
+                 class="mosaic-input" style="max-width: 360px;">
+          <div class="mosaic-help">
+            Leave blank to allow binding anywhere on the target chain, or list author-numbered residues (such as <code>54,58</code>, <code>52A</code>, <code>A:54</code>, or residue-verified <code>A:L54</code> and <code>LEU54</code>). Click residues in the viewer below to toggle them.
+          </div>
+          {% include "tools/_hotspot_scout_hint.html" %}
+
+          {{ hotspot_picker("Upload a target structure above to enable click-to-pick. Typed entry in the Hotspot residues field above also works.") }}
+          {% endcall %}
+
+          <div id="mosaic-contrastive-fields" style="{% if not is_contrastive %}display:none;{% endif %} margin-bottom: 1rem;">
+            {% call form_section("Counter-target (contrastive negative design)", "{counter_target_pdb}, chain {counter_target_chain}", open=true) %}
+            {% if counter_pdb_source %}
+              <div style="margin-bottom: 1rem; padding: 0.85rem 1rem; background: rgba(74, 222, 128, 0.08); border-left: 3px solid #4ade80; border-radius: var(--radius-sm); max-width: 560px;">
+                <strong style="color: var(--text-primary);">Using: {{ counter_pdb_source.label }}</strong>
+                <div style="color: var(--text-secondary); font-size: 0.88rem; margin-top: 0.35rem;">
+                  Leave the file input empty to reuse this counter-target structure, or upload a new one below to override.
+                </div>
+                <input type="hidden" name="reuse_counter_pdb_token" value="{{ counter_pdb_source.token }}">
+              </div>
+            {% endif %}
+
+            <label for="counter_target_pdb" class="label" style="display:block; margin-bottom: 0.4rem;">Counter-target structure</label>
+            <input type="file" name="counter_target_pdb" id="counter_target_pdb" accept=".pdb,.cif,.mmcif"
+                   class="mosaic-input" style="max-width: 520px;"
+                   {% if is_contrastive and not counter_pdb_source %}required{% endif %}>
+            <div class="mosaic-help">
+              Upload the paralog or off-target structure you want Mosaic to avoid binding (.pdb, .cif, or .mmcif).
+            </div>
+
+            <label for="counter_target_chain" class="label" style="display:block; margin-bottom: 0.4rem;">Counter-target chain</label>
+            <input type="text" name="counter_target_chain" id="counter_target_chain" {{ pre_value(pre_fill, "counter_target_chain", "A") }} maxlength="4"
+                   class="mosaic-input" style="max-width: 160px;">
+            <div class="mosaic-help">
+              Single chain ID on the counter-target structure (usually <code>A</code>).
+            </div>
+
+            {% set _chs_raw = pre_fill.get("counter_hotspot_residues") if pre_fill else "" %}
+            {% set _chs_val = (_chs_raw | join(",")) if (_chs_raw is iterable and _chs_raw is not string) else (_chs_raw or "") %}
+            <label for="counter_hotspot_residues" class="label" style="display:block; margin-bottom: 0.4rem;">Counter-target hotspot residues <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
+            <input type="text" name="counter_hotspot_residues" id="counter_hotspot_residues" placeholder="54,58,62" value="{{ _chs_val }}"
+                   class="mosaic-input" style="max-width: 360px;">
+            <div class="mosaic-help">
+              Optional homologous residues on the counter-target to penalize specifically. Leave blank to penalize contacts across the entire counter-target chain.
+            </div>
+
+            <label for="negative_weight" class="label" style="display:block; margin-bottom: 0.4rem;">Selectivity weight</label>
+            <input type="number" name="negative_weight" id="negative_weight" min="0.05" max="5.0" step="0.05" {{ pre_value(pre_fill, "negative_weight", "0.75") }}
+                   class="mosaic-input" style="max-width: 140px;">
+            <div class="mosaic-help">
+              Relative weight on the off-target penalty (0.05 to 5.0, default 0.75). Higher values push counter-target binding down more strongly.
+            </div>
+            {% endcall %}
+          </div>
+
+          {% call form_section("Binder length and batch size", "{num_designs#design}, {binder_length_min}-{binder_length_max} aa", open=true) %}
+          <div class="mosaic-inline-row">
+            <div>
+              <label for="binder_length_min" class="label" style="display:block; margin-bottom: 0.4rem;">Min binder length (aa)</label>
+              <input type="number" name="binder_length_min" id="binder_length_min" min="20" max="300" {{ pre_value(pre_fill, "binder_length_min", "65") }}
+                     class="mosaic-input" style="max-width: 140px;">
+            </div>
+            <div>
+              <label for="binder_length_max" class="label" style="display:block; margin-bottom: 0.4rem;">Max binder length (aa)</label>
+              <input type="number" name="binder_length_max" id="binder_length_max" min="20" max="300" {{ pre_value(pre_fill, "binder_length_max", "65") }}
+                     class="mosaic-input" style="max-width: 140px;">
+            </div>
+          </div>
+          <div class="mosaic-help">
+            Enter the same number in both boxes for a fixed binder length (default 65 residues). Wide length ranges trigger a fresh JAX compilation for each distinct length sampled.
+          </div>
+
+          <label for="num_designs" class="label" style="display:block; margin-bottom: 0.4rem;">Number of designs</label>
+          <input type="number" name="num_designs" id="num_designs" min="1" max="{{ 8 if is_contrastive else 16 }}" {{ pre_value(pre_fill, "num_designs", "4") }}
+                 class="mosaic-input" style="max-width: 140px;">
+          <div class="mosaic-help" id="mosaic-num-designs-help">
+            Up to 16 designs in single-target mode and up to 8 designs in contrastive mode. Start with 4 designs to evaluate the epitope first.
+          </div>
+
+          <input type="hidden" name="no_cys_present" value="1">
+          <label style="display:inline-flex; align-items:center; gap:0.5rem; margin-bottom: 0.5rem; cursor:pointer;">
+            <input type="checkbox" name="no_cys" value="1" {% if no_cys_checked %}checked{% endif %}>
+            <span>Exclude cysteines from designed binders (<code>no_cys</code>)</span>
+          </label>
+          <div class="mosaic-help">
+            Recommended on for soluble minibinders to prevent unintended disulfide cross-linking.
+          </div>
+          {% endcall %}
+
+          <details style="margin-bottom: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.75rem 1rem; background: var(--bg-surface);">
+            <summary style="cursor: pointer; font-weight: 600; font-size: 0.9rem; color: var(--text-primary);">
+              Advanced settings
+            </summary>
+            <div style="margin-top: 1rem;">
+              <label for="seed" class="label" style="display:block; margin-bottom: 0.4rem;">Random seed <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
+              <input type="number" name="seed" id="seed" min="0" max="2147483647" {{ pre_value(pre_fill, "seed", "") }}
+                     class="mosaic-input" style="max-width: 200px;">
+              <div class="mosaic-help">
+                Leave blank to generate a fresh random seed automatically. Cloned runs keep the original seed so you can reproduce a batch, or clear this field to sample new binders.
+              </div>
+
+              <div class="mosaic-inline-row">
+                <div>
+                  <label for="n_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Soft optimization steps</label>
+                  <input type="number" name="n_steps" id="n_steps" min="10" max="150" {{ pre_value(pre_fill, "n_steps", "75") }}
+                         class="mosaic-input" style="max-width: 140px;">
+                </div>
+                <div>
+                  <label for="sharpen_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Sharpening steps</label>
+                  <input type="number" name="sharpen_steps" id="sharpen_steps" min="0" max="100" {{ pre_value(pre_fill, "sharpen_steps", "50") }}
+                         class="mosaic-input" style="max-width: 140px;">
+                </div>
+              </div>
+              <div class="mosaic-help">
+                Controls the simplex gradient optimization schedule (default 75 soft steps followed by 50 sharpening steps).
+              </div>
+
+              <input type="hidden" name="use_mpnn_present" value="1">
+              <label style="display:inline-flex; align-items:center; gap:0.5rem; margin-bottom: 0.25rem; cursor:pointer;">
+                <input type="checkbox" name="use_mpnn" value="1" {% if use_mpnn_checked %}checked{% endif %}>
+                <span>Include SolubleMPNN inverse-folding loss (<code>use_mpnn</code>)</span>
+              </label>
+              <div class="mosaic-help" style="margin-bottom: 0;">
+                Encourages well-packed, soluble sequences during optimization.
+              </div>
+            </div>
+          </details>
+
+          {{ field_campaign(prefilled=pre_fill) }}
+
+          {{ wallet_estimate_panel(tool_slug=adapter.slug, balance_usd=(wallet.get('balance_usd') if wallet else None)) }}
+          {{ wallet_topup_gate(tool_slug=adapter.slug, balance_usd=(wallet.get('balance_usd') if wallet else None)) }}
+
+          {{ preflight_styles() }}
+          {% if preflight_verdict %}
+            {{ preflight_panel(preflight_verdict, tool_slug=adapter.slug) }}
+          {% else %}
+            <div id="preflight-panel"
+                 class="preflight-panel"
+                 data-tool="{{ adapter.slug }}"
+                 data-kind=""
+                 data-ok="1"></div>
+          {% endif %}
+
+          {% if viewer_is_signed_in() %}
+            <button type="submit" class="btn-primary"
+                    id="tool-submit-btn"
+                    {% if preflight_verdict and not preflight_verdict.ok %}disabled aria-disabled="true"{% endif %}>
+              Submit run
+            </button>
+            {% include "components/_check_settings.html" %}
+          {% else %}
+            {% include "components/_signin_cta.html" %}
+          {% endif %}
+        </form>
+      </div>
+    </div>
+
+    {{ about_panel(adapter, tool_about(adapter)) }}
+  </div>
+
+  <script src="{{ url_for('static', filename='vendor/ngl.min.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/hotspot_picker.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/preflight.js') }}" defer></script>
+  <script>
+    window.addEventListener('DOMContentLoaded', function () {
+      if (typeof window.initHotspotPicker === 'function') {
+        window.initHotspotPicker({
+          pdbInputId: 'target_pdb',
+          hotspotInputId: 'hotspot_residues',
+          chainInputId: 'target_chain',
+          viewerId: 'hotspot-viewer',
+          emptyMessageId: 'hotspot-empty',
+          surfaceToggleId: 'hotspot-surface-toggle',
+          clearBtnId: 'hotspot-clear-btn'
+        });
+      }
+
+      var contrastiveBox = document.getElementById('mosaic-contrastive-fields');
+      var counterFile = document.getElementById('counter_target_pdb');
+      var numDesigns = document.getElementById('num_designs');
+      var hasCounterReuse = !!document.querySelector('input[name="reuse_counter_pdb_token"]');
+      var radios = document.querySelectorAll('input[type="radio"][name="preset"]');
+
+      function syncMode() {
+        var sel = document.querySelector('input[type="radio"][name="preset"]:checked');
+        var contrastive = sel && sel.value === 'contrastive';
+        if (contrastiveBox) contrastiveBox.style.display = contrastive ? '' : 'none';
+        if (counterFile) counterFile.required = !!(contrastive && !hasCounterReuse);
+        if (numDesigns) {
+          numDesigns.max = contrastive ? '8' : '16';
+          if (contrastive && parseInt(numDesigns.value, 10) > 8) {
+            numDesigns.value = '8';
+          }
+        }
+      }
+
+      radios.forEach(function (r) { r.addEventListener('change', syncMode); });
+      syncMode();
+    });
+  </script>
+  {{ prefill_script(pre_fill) }}
+  {{ wallet_partials_script() }}
+{% endblock %}

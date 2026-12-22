@@ -256,10 +256,12 @@ _PREVIEW_FN = {
 
 # Tools that get a server-side hard-gate preflight at submit. The binder
 # design tools (incl. pxdesign) run the normalizer dry-run + structural
-# gate via preflight_for_tool. boltz2 is included too but takes a
-# dedicated evaluator (sequence-position hotspots, single antigen chain),
-# so it is NOT a member of BINDER_DESIGN_TOOLS.
-PREFLIGHT_TOOLS: frozenset[str] = BINDER_DESIGN_TOOLS | frozenset({"boltz2"})
+# gate via preflight_for_tool. boltz2 and mosaic take dedicated evaluators
+# (boltz2: 1-based sequence positions; mosaic: native PDB/mmCIF author
+# numbering, residue-identity hotspots, single-model + standard-AA/MSE check,
+# and optional counter-target validation), so neither belongs in
+# BINDER_DESIGN_TOOLS / _PREVIEW_FN.
+PREFLIGHT_TOOLS: frozenset[str] = BINDER_DESIGN_TOOLS | frozenset({"boltz2", "mosaic"})
 
 
 # ---------------------------------------------------------------------------
@@ -500,6 +502,312 @@ def _preflight_boltz2(
     )
 
 
+# ---------------------------------------------------------------------------
+# Mosaic structural preflight
+#
+# Mosaic (escalante-bio/mosaic + Boltz-2 + SolubleMPNN) parses both PDB and
+# mmCIF natively without silent renumbering or MODRES remapping, requires a
+# single-model file and standard amino acids (+ MSE), verifies hotspots by
+# author residue number (with optional insertion code and residue identity),
+# and supports an optional counter-target structure in contrastive mode.
+# Caps below are provisional (untested) until Rung 2 to 3 staging measures
+# peak VRAM on cloud GPU.
+# ---------------------------------------------------------------------------
+
+MOSAIC_MIN_TARGET_AA = 15
+MOSAIC_TARGET_SOFT_WARN_AA = 350
+MOSAIC_TARGET_HARD_CAP_AA = 500
+MOSAIC_COMBINED_HARD_CAP_AA = 600
+MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA = 450
+MOSAIC_CONTRASTIVE_TOTAL_CAP_AA = 800
+
+
+def _mosaic_extract_residues_from_bytes(data: bytes, chain_id: str):
+    """Parse PDB or mmCIF bytes using Mosaic's exact pure-Python extractor."""
+    from tools.mosaic import run_pipeline as _mrp  # noqa: PLC0415
+
+    text = data.decode("utf-8", errors="replace")
+    is_cif = "_atom_site." in text or any(
+        line.lstrip().lower().startswith("data_") for line in text.splitlines()[:40]
+    )
+    residues = (
+        _mrp._extract_residues_from_cif(text, chain_id)
+        if is_cif
+        else _mrp._extract_residues_from_pdb(text, chain_id)
+    )
+    if not residues:
+        raise ValueError(
+            f"Chain {chain_id!r} was not found or contains no polymer CA residues."
+        )
+    return residues
+
+
+def _mosaic_check_one_structure(
+    data: bytes,
+    *,
+    chain_id: str,
+    raw_hotspots,
+    label: str,
+) -> tuple[Optional[list], Optional[list], Optional[str], Optional[str]]:
+    """Validate one structure (target or counter-target) for Mosaic.
+
+    Returns ``(residues, resolved_hotspots, reason, suggested_fix)``.
+    """
+    from tools.mosaic import run_pipeline as _mrp  # noqa: PLC0415
+
+    try:
+        clean_chain = _mrp._validate_chain_id(chain_id, f"{label} chain")
+    except ValueError as exc:
+        return (
+            None,
+            None,
+            str(exc),
+            f"Enter a single {label.lower()} chain ID (1 to 4 letters or digits, such as A).",
+        )
+
+    try:
+        residues = _mosaic_extract_residues_from_bytes(data, clean_chain)
+    except ValueError as exc:
+        msg = str(exc)
+        if "model" in msg.lower():
+            fix = "Export a single structural model (for example model 1) and upload it again."
+        else:
+            fix = (
+                f"Check that your {label.lower()} structure contains polymer "
+                f"chain {clean_chain!r} in valid PDB or mmCIF format."
+            )
+        return None, None, f"{label} structure error: {msg}", fix
+
+    if len(residues) < MOSAIC_MIN_TARGET_AA:
+        return (
+            None,
+            None,
+            (
+                f"{label} chain {clean_chain} has only {len(residues)} polymer "
+                f"residue(s), below the {MOSAIC_MIN_TARGET_AA}-residue minimum."
+            ),
+            f"Upload a {label.lower()} chain with at least {MOSAIC_MIN_TARGET_AA} residues.",
+        )
+
+    bad_modres = [
+        f"{r.resname_3} {r.author_resseq}{r.icode}"
+        for r in residues
+        if r.resname_1 == "X"
+    ]
+    if bad_modres:
+        shown = ", ".join(bad_modres[:6])
+        suffix = f" (and {len(bad_modres) - 6} more)" if len(bad_modres) > 6 else ""
+        return (
+            None,
+            None,
+            (
+                f"{label} chain {clean_chain} contains non-standard polymer "
+                f"residue(s): {shown}{suffix}. Mosaic supports the 20 standard "
+                "amino acids plus selenomethionine (MSE)."
+            ),
+            (
+                "Mutate or strip modified residues (such as SEP, TPO, PTR, "
+                "CME, or CSO) to their standard parent amino acids before uploading."
+            ),
+        )
+
+    try:
+        specs = _mrp.parse_hotspot_specs(raw_hotspots)
+        resolved = _mrp.resolve_and_verify_hotspots(specs, clean_chain, residues)
+    except ValueError as exc:
+        return (
+            None,
+            None,
+            f"{label} hotspot error: {exc}",
+            (
+                "Use author-numbered residue IDs present on the named chain "
+                "(for example 54, A54, A:54, 52A, or A:L54), or leave hotspots blank."
+            ),
+        )
+
+    return residues, resolved, None, None
+
+
+def _preflight_mosaic(
+    pdb_bytes: bytes,
+    *,
+    target_chain: str,
+    hotspots,
+    binder_max_aa: Optional[int] = None,
+    preset: Optional[str] = None,
+    counter_pdb_bytes: Optional[bytes] = None,
+    counter_target_chain: Optional[str] = None,
+    counter_hotspots=None,
+) -> PreflightVerdict:
+    """Dedicated structural preflight for Mosaic (Mode A and Mode B). Never raises."""
+    chain = (target_chain or "A").strip() or "A"
+    is_contrastive = (preset or "").strip() == "contrastive" or counter_pdb_bytes is not None
+
+    def _verdict(kind: VerdictKind, **kw) -> PreflightVerdict:
+        base = dict(
+            tool_slug="mosaic",
+            target_chain=chain,
+            cleanup=CleanupSummary(),
+            hotspot_status={"surviving": [], "dropped": []},
+        )
+        base.update(kw)
+        return PreflightVerdict(kind=kind, **base)
+
+    if len(chain.replace(",", " ").split()) > 1:
+        return _verdict(
+            VerdictKind.NEEDS_FIX,
+            reason=(
+                f"Mosaic optimizes against one target chain per structure, "
+                f"not multiple chains ({chain!r})."
+            ),
+            suggested_fix="Enter a single target chain ID (for example A).",
+        )
+
+    residues, resolved, reason, fix = _mosaic_check_one_structure(
+        pdb_bytes, chain_id=chain, raw_hotspots=hotspots, label="Target"
+    )
+    if reason is not None or residues is None or resolved is None:
+        return _verdict(VerdictKind.NEEDS_FIX, reason=reason, suggested_fix=fix)
+
+    n_target = len(residues)
+    binder_aa = int(binder_max_aa) if (binder_max_aa and int(binder_max_aa) > 0) else 65
+    combined_aa = n_target + binder_aa
+
+    surviving = [
+        f"{h.chain}:{h.resname_1}{h.author_resseq}{h.icode}" for h in resolved
+    ]
+    cleanup = CleanupSummary(
+        residues_kept_on_target_chain=n_target,
+    )
+
+    if n_target > MOSAIC_TARGET_HARD_CAP_AA:
+        size = SizeEnvelopeStatus(
+            residue_count=n_target,
+            soft_warn_target_aa=MOSAIC_TARGET_SOFT_WARN_AA,
+            hard_cap_target_aa=MOSAIC_TARGET_HARD_CAP_AA,
+            hard_cap_combined_aa=MOSAIC_COMBINED_HARD_CAP_AA,
+            binder_max_aa=binder_aa,
+            combined_aa=combined_aa,
+            over_hard_cap=True,
+        )
+        return _verdict(
+            VerdictKind.NEEDS_FIX,
+            cleanup=cleanup,
+            hotspot_status={"surviving": surviving, "dropped": []},
+            size_envelope=size,
+            reason=(
+                f"Target chain {chain} has {n_target} residues, above the "
+                f"{MOSAIC_TARGET_HARD_CAP_AA}-residue Mosaic envelope on cloud GPU."
+            ),
+            suggested_fix=(
+                f"Trim chain {chain} to the domain containing your epitope "
+                f"({MOSAIC_TARGET_HARD_CAP_AA} residues or fewer) and upload again."
+            ),
+        )
+
+    if combined_aa > MOSAIC_COMBINED_HARD_CAP_AA:
+        size = SizeEnvelopeStatus(
+            residue_count=n_target,
+            soft_warn_target_aa=MOSAIC_TARGET_SOFT_WARN_AA,
+            hard_cap_target_aa=MOSAIC_TARGET_HARD_CAP_AA,
+            hard_cap_combined_aa=MOSAIC_COMBINED_HARD_CAP_AA,
+            binder_max_aa=binder_aa,
+            combined_aa=combined_aa,
+            over_combined_cap=True,
+        )
+        return _verdict(
+            VerdictKind.NEEDS_FIX,
+            cleanup=cleanup,
+            hotspot_status={"surviving": surviving, "dropped": []},
+            size_envelope=size,
+            reason=(
+                f"Target chain {chain} ({n_target} residues) plus maximum binder "
+                f"length ({binder_aa} residues) totals {combined_aa} residues, "
+                f"above the {MOSAIC_COMBINED_HARD_CAP_AA}-residue Mosaic complex "
+                "envelope on cloud GPU."
+            ),
+            suggested_fix=(
+                "Trim the target chain to the epitope domain or shorten the "
+                "maximum binder length."
+            ),
+        )
+
+    warn_msg: Optional[str] = None
+    over_soft = n_target > MOSAIC_TARGET_SOFT_WARN_AA
+    if over_soft:
+        warn_msg = (
+            f"Target chain {chain} has {n_target} residues. Trimming to the "
+            "epitope domain reduces GPU memory pressure and speeds up optimization."
+        )
+
+    if is_contrastive and counter_pdb_bytes is not None:
+        c_chain = (counter_target_chain or "A").strip() or "A"
+        c_res, _c_resolved, c_reason, c_fix = _mosaic_check_one_structure(
+            counter_pdb_bytes,
+            chain_id=c_chain,
+            raw_hotspots=counter_hotspots,
+            label="Counter-target",
+        )
+        if c_reason is not None or c_res is None:
+            return _verdict(
+                VerdictKind.NEEDS_FIX,
+                cleanup=cleanup,
+                hotspot_status={"surviving": surviving, "dropped": []},
+                reason=c_reason,
+                suggested_fix=c_fix,
+            )
+        n_counter = len(c_res)
+        max_complex = max(n_target, n_counter) + binder_aa
+        total_dual = n_target + n_counter + 2 * binder_aa
+        if (
+            max_complex > MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA
+            or total_dual > MOSAIC_CONTRASTIVE_TOTAL_CAP_AA
+        ):
+            size = SizeEnvelopeStatus(
+                residue_count=max(n_target, n_counter),
+                soft_warn_target_aa=MOSAIC_TARGET_SOFT_WARN_AA,
+                hard_cap_target_aa=MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA,
+                hard_cap_combined_aa=MOSAIC_CONTRASTIVE_TOTAL_CAP_AA,
+                binder_max_aa=binder_aa,
+                combined_aa=total_dual,
+                over_combined_cap=True,
+            )
+            return _verdict(
+                VerdictKind.NEEDS_FIX,
+                cleanup=cleanup,
+                hotspot_status={"surviving": surviving, "dropped": []},
+                size_envelope=size,
+                reason=(
+                    f"Contrastive mode evaluates both target ({n_target} aa) and "
+                    f"counter-target ({n_counter} aa) with the binder ({binder_aa} aa) "
+                    "in each optimization step, exceeding the provisional cloud GPU "
+                    f"envelope (max single complex {MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA} aa, "
+                    f"combined dual total {MOSAIC_CONTRASTIVE_TOTAL_CAP_AA} aa)."
+                ),
+                suggested_fix=(
+                    "Trim both structures to their homologous binding domains or "
+                    "reduce maximum binder length."
+                ),
+            )
+
+    size = SizeEnvelopeStatus(
+        residue_count=n_target,
+        soft_warn_target_aa=MOSAIC_TARGET_SOFT_WARN_AA,
+        hard_cap_target_aa=MOSAIC_TARGET_HARD_CAP_AA,
+        hard_cap_combined_aa=MOSAIC_COMBINED_HARD_CAP_AA,
+        binder_max_aa=binder_aa,
+        combined_aa=combined_aa,
+        over_soft_warn=over_soft,
+        warn_message=warn_msg,
+    )
+    return _verdict(
+        VerdictKind.READY,
+        cleanup=cleanup,
+        hotspot_status={"surviving": surviving, "dropped": []},
+        size_envelope=size,
+    )
+
+
 def preflight_for_tool(
     tool_slug: str,
     pdb_bytes: bytes,
@@ -510,6 +818,10 @@ def preflight_for_tool(
     num_designs: Optional[int] = None,
     target_segments: Optional[list] = None,
     offer_alphafold: bool = True,
+    preset: Optional[str] = None,
+    counter_pdb_bytes: Optional[bytes] = None,
+    counter_target_chain: Optional[str] = None,
+    counter_hotspots=None,
 ) -> PreflightVerdict:
     """Top-level entry. Returns a PreflightVerdict for the named binder tool.
 
@@ -551,6 +863,17 @@ def preflight_for_tool(
         return _preflight_boltz2(
             pdb_bytes, target_chain=target_chain, hotspots=hotspots,
             binder_max_aa=binder_max_aa,
+        )
+    if tool_slug == "mosaic":
+        return _preflight_mosaic(
+            pdb_bytes,
+            target_chain=target_chain,
+            hotspots=hotspots,
+            binder_max_aa=binder_max_aa,
+            preset=preset,
+            counter_pdb_bytes=counter_pdb_bytes,
+            counter_target_chain=counter_target_chain,
+            counter_hotspots=counter_hotspots,
         )
     if tool_slug not in BINDER_DESIGN_TOOLS:
         # Defensive: if a caller asks us to gate a tool not in the list,

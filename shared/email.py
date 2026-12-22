@@ -409,13 +409,24 @@ def _top_candidate_summary(
 
     legends = score_legends.score_legends_for(tool_slug)
 
-    # Prefer columns with a registered legend so the caption is
-    # meaningful. Then fall back to the first numeric score we see.
+    # Prefer the tool/mode's declared primary metric when present with a
+    # legend (prevents Postgres jsonb key ordering from putting shorter keys
+    # like "ipTM" ahead of "selectivity_iptm_delta" in Mosaic contrastive mode).
+    from shared import result_columns as _result_columns  # noqa: PLC0415
+
     chosen_col = None
-    for col in scores:
-        if col in legends and isinstance(scores.get(col), (int, float)):
-            chosen_col = col
-            break
+    primary_key, _primary_dir = _result_columns.primary_metric_for(tool_slug, mode)
+    if (
+        primary_key
+        and primary_key in legends
+        and isinstance(scores.get(primary_key), (int, float))
+    ):
+        chosen_col = primary_key
+    if chosen_col is None:
+        for col in scores:
+            if col in legends and isinstance(scores.get(col), (int, float)):
+                chosen_col = col
+                break
     if chosen_col is None:
         for col, val in scores.items():
             if isinstance(val, (int, float)):
@@ -580,6 +591,7 @@ def _tool_label(slug: str) -> str:
         "esmfold": "ESMFold",
         "esmfold2-design": "ESMFold2 design",
         "iggm": "IgGM",
+        "mosaic": "Mosaic",
         "mpnn": "ProteinMPNN",
         "opendde": "OpenDDE co-folding",
         "proteina": "Proteina-Complexa",

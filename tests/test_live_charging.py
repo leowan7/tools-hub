@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
 LIVE = {"af2", "colabfold", "esmfold", "boltz2"}
 LIVE_ALL_PRESETS = {"bindcraft", "boltz2", "esmfold2-design", "germinal", "iggm",
-                    "proteina", "pxdesign", "rfantibody", "rfd4", "rfdiffusion"}
+                    "mosaic", "proteina", "pxdesign", "rfantibody", "rfd4", "rfdiffusion"}
 # 936.78 s, _RFDIFFUSION's one-design run at the 120-aa pivot, at the A100-40GB rate.
 RFD_START = Decimal("1.1371")
 # A flat $2.00 to start an rfantibody run, the figure Leo picked 2026-10-20.
@@ -58,11 +58,14 @@ RFD4_START = Decimal("1.00")
 # Germinal run has executed on this account -- so it is a conservative stand-in
 # until rung 3 of docs/scoping/GERMINAL-SCOPE-2026-12-16.md times one.
 GERMINAL_START = Decimal("8.00")
+# Provisional flat $3.00 start minimum for Mosaic (mirrors iggm so a $5
+# minimum top-up covers a run) until Rung 2 to 3 staging timing lands.
+MOSAIC_START = Decimal("3.00")
 STARTS = {"rfdiffusion": RFD_START, "rfantibody": RFA_START,
           "bindcraft": BC_START, "iggm": IGGM_START,
           "proteina": PROTEINA_START, "esmfold2-design": ESMFOLD2_START,
           "pxdesign": PXDESIGN_START, "rfd4": RFD4_START,
-          "germinal": GERMINAL_START}
+          "germinal": GERMINAL_START, "mosaic": MOSAIC_START}
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +129,13 @@ def test_rfd4_uploads_and_beats_once_per_design():
     """
     assert _upload_sites("rfd4", "upload_one") == [(("sweep_designs",), True)]
     assert (("sweep_designs",), True) in _upload_sites("rfd4", "send_heartbeat")
+
+
+def test_mosaic_uploads_and_beats_once_per_design():
+    """mosaic uploads per-design artifacts and sends a heartbeat inside main's loop."""
+    assert _upload_sites("mosaic", "_upload_design_artifacts") == [(("main",), True)]
+    assert _upload_sites("mosaic", "upload_file") == [(("_upload_design_artifacts",), True)]
+    assert (("main",), True) in _upload_sites("mosaic", "send_heartbeat")
 
 
 # Live tools whose container is not in this repo, so the heartbeat check

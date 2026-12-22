@@ -54,7 +54,7 @@ KNOWN_LOGIN_WALLED_ROUTES = {"/scout/", "/developability"}
 # fails the moment one of these registers, so the exception cannot outlive
 # the gap it covers. Currently holds ``mosaic`` while its GPU pipeline and
 # metadata stage ahead of web-tier adapter registration.
-UNREGISTERED_SLUGS: set[str] = {"mosaic"}
+UNREGISTERED_SLUGS: set[str] = set()
 
 # Matches the href of a tool-catalog card on either page. The homepage
 # uses ``home-catalog-card``, /tools uses ``catalog-card``; both put the
