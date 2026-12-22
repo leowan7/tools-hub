@@ -1165,42 +1165,14 @@ def _persist_timeout_gpu_seconds(
     current_gpu_seconds: object,
     poll_gpu_seconds: object,
 ) -> None:
-    """Best-effort monotonic persist of timeout-reported GPU seconds before settlement.
+    """Best-effort monotonic persist of timeout-reported GPU seconds before settlement."""
+    from shared.jobs import persist_timeout_gpu_seconds  # noqa: PLC0415
 
-    Only writes when ``poll_gpu_seconds`` is a finite positive number exceeding
-    ``current_gpu_seconds``. Leaves non-positive or missing poll values alone so
-    existing callers/mocks (e.g. ``FunctionTimeoutError`` returning ``None``) do
-    zero extra DB work.
-    """
-    if (
-        poll_gpu_seconds is None
-        or isinstance(poll_gpu_seconds, bool)
-        or not isinstance(poll_gpu_seconds, (int, float))
-        or not math.isfinite(poll_gpu_seconds)
-    ):
-        return
-    poll_int = int(round(poll_gpu_seconds))
-    curr_int = int(current_gpu_seconds or 0)
-    if poll_int <= curr_int:
-        return
-    try:
-        from shared.credits import get_service_client  # noqa: PLC0415
-
-        client = get_service_client()
-        if client is None:
-            return
-        (
-            client.table("tool_jobs")
-            .update({"gpu_seconds_used": poll_int})
-            .eq("id", job_id)
-            .in_("status", ["pending", "running"])
-            .execute()
-        )
-    except Exception:
-        logger.warning(
-            "_persist_timeout_gpu_seconds: update failed for job %s",
-            job_id, exc_info=True,
-        )
+    persist_timeout_gpu_seconds(
+        job_id,
+        current_gpu_seconds=current_gpu_seconds,
+        poll_gpu_seconds=poll_gpu_seconds,
+    )
 
 
 def settle_from_poll(job, poll: dict, *, inline_only: bool = False) -> bool:

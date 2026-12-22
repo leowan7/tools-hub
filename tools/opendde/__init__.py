@@ -122,7 +122,7 @@ MODEL_NAME = "opendde_v1"  # -n value (the architecture, not a job id)
 # Chain-id pool for auto-assignment in guided mode.
 _CHAIN_ID_POOL = list(string.ascii_uppercase) + list(string.ascii_lowercase)
 _CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9]{1,4}$")
-_CCD_LIGAND_RE = re.compile(r"^CCD_[A-Za-z0-9]{1,5}(?:_[A-Za-z0-9]{1,5}){0,31}$")
+_CCD_LIGAND_RE = re.compile(r"^CCD_[A-Z0-9]{1,5}(?:_[A-Z0-9]{1,5}){0,31}$")
 
 
 def _validate_ligand_code(raw: str, label: str = "A ligand entry") -> tuple[Optional[str], Optional[str]]:

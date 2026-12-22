@@ -129,6 +129,7 @@ def _redact_url(url: str) -> str:
 
 def _redact_text(text: str) -> str:
     cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
     return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
 
 
@@ -2533,7 +2534,11 @@ def run_webhook_tier(job_payload: dict) -> None:
 
     except Exception as exc:
         safe_exc = _redact_text(str(exc))
-        logger.exception("Webhook-tier pipeline failed: %s", safe_exc)
+        logger.error(
+            "Webhook-tier pipeline failed: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
         try:
             elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {

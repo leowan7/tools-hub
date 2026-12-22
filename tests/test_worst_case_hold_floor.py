@@ -543,13 +543,13 @@ def _esmfold2_timeouts() -> dict[str, int]:
         if isinstance(call, ast.Call)
         and (
             "subprocess.run" in ast.unparse(call.func)
-            or "_run_pipeline_with_timeout" in ast.unparse(call.func)
+            or "_wait_with_timeout" in ast.unparse(call.func)
         )
         for kw in call.keywords
         if kw.arg == "timeout"
     ]
     assert len(budgets) == 1, (
-        f"{path}: expected exactly one subprocess.run/_run_pipeline_with_timeout(timeout=...) inside "
+        f"{path}: expected exactly one subprocess.run/_wait_with_timeout(timeout=...) inside "
         f"_run_one_seed, found {len(budgets)}. With more than one this guard "
         f"cannot say which bounds the run."
     )

@@ -216,24 +216,9 @@ def _redact_webhook_url(url: str) -> str:
         return "<redacted>"
 
 
-def _clear_stale_tmp() -> None:
-    for path in (
-        "/tmp/smoke_results.json",
-        _RAW_ARCHIVE,
-        "/tmp/webhook_outcome.json",
-        "/tmp/preflight_failure.json",
-    ):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"[run_tool] could not remove stale {path}: {exc}", flush=True)
-
-
-def _kill_process_group(proc: subprocess.Popen, sig: int) -> None:
+def _kill_process_group(proc: subprocess.Popen, sig: int | None) -> None:
     try:
-        if hasattr(os, "killpg"):
+        if hasattr(os, "killpg") and sig is not None:
             os.killpg(proc.pid, sig)
         elif sig == signal.SIGTERM:
             proc.terminate()
@@ -248,61 +233,74 @@ def _kill_process_group(proc: subprocess.Popen, sig: int) -> None:
             pass
 
 
-def _run_pipeline_with_timeout(
-    cmd: list[str], env: dict[str, str], timeout_s: int, grace_s: int = _SIGTERM_GRACE_S,
-) -> tuple[int, bool]:
-    if hasattr(os, "setsid"):
-        proc = subprocess.Popen(
-            cmd, env=env, stdout=sys.stdout, stderr=sys.stderr, start_new_session=True,
-        )
-    else:
-        proc = subprocess.Popen(cmd, env=env, stdout=sys.stdout, stderr=sys.stderr)
+def _process_group_alive(pgid: int) -> bool:
+    if not hasattr(os, "killpg") or pgid <= 0:
+        return False
     try:
-        return proc.wait(timeout=timeout_s), False
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen, grace_s: float = _SIGTERM_GRACE_S,
+) -> None:
+    _kill_process_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    try:
+        proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    while _process_group_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if proc.poll() is None or _process_group_alive(proc.pid):
+        print("[run_tool] SIGTERM grace expired; sending SIGKILL", flush=True)
+        _kill_process_group(proc, getattr(signal, "SIGKILL", None))
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        kill_deadline = time.monotonic() + 5.0
+        while _process_group_alive(proc.pid) and time.monotonic() < kill_deadline:
+            time.sleep(0.1)
+
+
+def _wait_with_timeout(
+    proc: subprocess.Popen,
+    *,
+    timeout: float,
+    started_at: float | None = None,
+    grace_s: float = _SIGTERM_GRACE_S,
+) -> tuple[int, bool]:
+    remaining = float(timeout)
+    if started_at is not None:
+        remaining = max(1.0, remaining - max(0.0, time.monotonic() - started_at))
+    try:
+        return proc.wait(timeout=remaining), False
     except subprocess.TimeoutExpired:
         print(
-            f"[run_tool] subprocess exceeded {timeout_s}s; "
+            f"[run_tool] subprocess exceeded {remaining:.1f}s; "
             f"sending SIGTERM ({grace_s}s grace for raw archive)",
             flush=True,
         )
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            print("[run_tool] SIGTERM grace expired; sending SIGKILL", flush=True)
-            _kill_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
+        _terminate_process_group(proc, grace_s=grace_s)
         return 124, True
     except BaseException:
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+        _terminate_process_group(proc, grace_s=5)
         raise
 
 
-def _load_and_verify_smoke_result(expected_job_id: str) -> dict | None:
-    try:
-        with open("/tmp/smoke_results.json") as fh:
-            smoke_result = json.load(fh)
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"[run_tool] failed to read smoke_results.json: {exc}", flush=True)
-        return None
-    if not isinstance(smoke_result, dict):
+def _verify_smoke_result(loaded: Any, expected_job_id: str) -> dict | None:
+    if not isinstance(loaded, dict):
         return None
     exp_id = str(expected_job_id or "").strip()
     got_id = str(
-        smoke_result.get("provider_job_id") or smoke_result.get("job_id") or ""
+        loaded.get("provider_job_id") or loaded.get("job_id") or ""
     ).strip()
     if exp_id and got_id and got_id != exp_id:
         print(
@@ -320,12 +318,12 @@ def _load_and_verify_smoke_result(expected_job_id: str) -> dict | None:
             },
         }
     print(
-        f"[run_tool] loaded smoke_results.json: status={smoke_result.get('status')} "
-        f"completed={smoke_result.get('designs_completed')}/"
-        f"{smoke_result.get('designs_total')}",
+        f"[run_tool] loaded smoke_results.json: status={loaded.get('status')} "
+        f"completed={loaded.get('designs_completed')}/"
+        f"{loaded.get('designs_total')}",
         flush=True,
     )
-    return smoke_result
+    return loaded
 
 
 weights = modal.Volume.from_name(_WEIGHTS_VOLUME)
@@ -569,6 +567,7 @@ def run_tool(payload: Any) -> dict:
     Subprocess stdout/stderr live-stream to Modal's function logs.
     ``payload`` accepts either a dict (hub dispatch) or a JSON string.
     """
+    t0 = time.monotonic()
     payload_dict = _normalize_payload(payload)
     work_dir = tempfile.mkdtemp(prefix="mosaic_")
     env = _merged_environment(payload_dict, work_dir=work_dir)
@@ -582,16 +581,32 @@ def run_tool(payload: Any) -> dict:
         flush=True,
     )
 
-    _clear_stale_tmp()
+    for _stale in (
+        "/tmp/smoke_results.json",
+        _RAW_ARCHIVE,
+        "/tmp/webhook_outcome.json",
+        "/tmp/preflight_failure.json",
+    ):
+        try:
+            os.remove(_stale)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[run_tool] could not remove stale {_stale}: {exc}", flush=True)
 
     raw_info: dict[str, str] = {}
     returncode = -1
     timed_out = False
-    t0 = time.time()
     job_id = str(payload_dict.get("job_id") or "")
     try:
-        returncode, timed_out = _run_pipeline_with_timeout(
-            cmd, env, _SUBPROCESS_TIMEOUT_S, grace_s=_SIGTERM_GRACE_S,
+        popen_kwargs: dict[str, Any] = (
+            {"start_new_session": True} if hasattr(os, "setsid") else {}
+        )
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=sys.stdout, stderr=sys.stderr, **popen_kwargs,
+        )
+        returncode, timed_out = _wait_with_timeout(
+            proc, timeout=_SUBPROCESS_TIMEOUT_S, started_at=t0, grace_s=_SIGTERM_GRACE_S,
         )
     finally:
         # If the pipeline died via OOM/SIGKILL before _ship_raw() ran, tar
@@ -605,7 +620,7 @@ def run_tool(payload: Any) -> dict:
         except Exception as exc:  # noqa: BLE001
             print(f"[run_tool] weights.commit() raised: {exc}", flush=True)
 
-    elapsed_s = int(time.time() - t0)
+    elapsed_s = int(time.monotonic() - t0)
     print(
         f"[run_tool] subprocess exited: {returncode} (timed_out={timed_out})",
         flush=True,
@@ -623,7 +638,14 @@ def run_tool(payload: Any) -> dict:
             },
         }
     else:
-        smoke_result = _load_and_verify_smoke_result(job_id)
+        smoke_result = None
+        try:
+            with open("/tmp/smoke_results.json") as fh:
+                smoke_result = _verify_smoke_result(json.load(fh), job_id)
+        except FileNotFoundError:
+            pass
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"[run_tool] failed to read smoke_results.json: {exc}", flush=True)
 
     return {
         "exit_code": returncode,

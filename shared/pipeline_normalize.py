@@ -96,13 +96,14 @@ class _PipelineSelect(Select):
     """Biopython PDBIO selector implementing the per-tool cleanup contract.
 
     ``keep_atoms`` is the per-atom altloc allowlist computed by
-    ``_pick_altloc_per_residue``: ``(chain_id, resnum, icode, atom_name) ->
-    chosen_altloc``. When an atom's altloc differs from the chosen one for
-    that name, ``accept_atom`` drops it. This is what collapses multi-altloc
-    crystal structures (e.g. 3IUT, 3KKU) down to a single-conformation PDB
-    before RFdiffusion's frame builder sees them — without it, downstream
-    tools encounter two CA records per residue and produce degenerate
-    rotation frames.
+    ``_pick_altloc_per_residue``: ``(chain_id, residue_id, atom_name) ->
+    chosen_altloc`` (where ``residue_id`` is Biopython's full
+    ``(hetflag, resseq, icode)`` tuple). When an atom's altloc differs from the
+    chosen one for that name, ``accept_atom`` drops it. This is what collapses
+    multi-altloc crystal structures (e.g. 3IUT, 3KKU) down to a
+    single-conformation PDB before RFdiffusion's frame builder sees them —
+    without it, downstream tools encounter two CA records per residue and
+    produce degenerate rotation frames.
     """
 
     def __init__(
@@ -158,6 +159,7 @@ def _rename_modres_atom(residue, atom, new_aname: str, new_elem: str) -> None:
             child.fullname = fullname
             child.element = new_elem
             child.full_id = None
+            child.get_full_id()
         atom.id = new_aname
     else:
         atom.id = new_aname
@@ -165,6 +167,7 @@ def _rename_modres_atom(residue, atom, new_aname: str, new_elem: str) -> None:
         atom.fullname = fullname
         atom.element = new_elem
         atom.full_id = None
+        atom.get_full_id()
     if (
         old_id != new_aname
         and old_id in residue.child_dict
@@ -316,7 +319,7 @@ def normalize_for_pipeline(
                     residue.resname = new_name
                     if new_id != rid:
                         residue.id = new_id
-                        residue.full_id = None
+                        residue.get_full_id()
                     for atom in list(residue):
                         aname = atom.get_name().strip()
                         if aname in atom_fixes:

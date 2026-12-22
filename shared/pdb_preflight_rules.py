@@ -1110,14 +1110,15 @@ _RFD4 = ToolRules(
         # measured target size is what moves it.
         runtime_alpha=1.0,
         runtime_baseline_designs=8,  # run_pipeline.DEFAULT_NUM_DESIGNS
-        # 2670 s, and the SOURCE DIFFERS from every other entry's. This field's
+        # 2580 s, and the SOURCE DIFFERS from every other entry's. This field's
         # docstring quotes the sibling repo llm-proteinDesigner because that is
         # where the other six tools' pipelines live; rfd4's lives here, so the
         # number is read from this repo -- the
-        # ``subprocess.run(..., timeout=max(60, _MAX_SESSION_S - 30))`` in
-        # tools/rfd4/modal_app.py:229, which fires 30 s before Modal's own
-        # function timeout on the same decorator (line 187).
-        runtime_ceiling_s=2670,
+        # ``_wait_with_timeout(..., timeout=max(60, _MAX_SESSION_S - 120))`` in
+        # tools/rfd4/modal_app.py, which fires 120 s before Modal's own
+        # function timeout so teardown, archive parking, and volume commits
+        # always complete cleanly.
+        runtime_ceiling_s=2580,
         # NOTHING HAS BEEN RUN NEAR 400 aa: both completed rfd4 runs were on
         # the same 115 aa target (scope sections 5.7 and 5.8). This is the
         # first entry in this file to
@@ -1231,12 +1232,11 @@ _GERMINAL = ToolRules(
         runtime_fixed_min=4.0,
         # THE WALL-CLOCK THE CONTAINER ACTUALLY DIES AT. Read from this repo,
         # as rfd4's is and unlike the five whose pipelines live in the sibling
-        # repo: the ``subprocess.run(..., timeout=max(60, _MAX_SESSION_S -
-        # 30))`` in tools/germinal/modal_app.py, which fires 30 s before
-        # Modal's own function timeout on the same decorator -- the same 30 s
-        # margin tools/rfd4/modal_app.py reserves. This read 21480 while that
-        # call said 30, i.e. a figure matching no code in the repo.
-        runtime_ceiling_s=21570,
+        # repo: the ``_wait_with_timeout(..., timeout=max(60, _MAX_SESSION_S -
+        # 120))`` in tools/germinal/modal_app.py, which fires 120 s before
+        # Modal's own function timeout on the same decorator -- the same 120 s
+        # teardown margin tools/rfd4/modal_app.py reserves.
+        runtime_ceiling_s=21480,
         # Nothing has been run on our hardware at any size. The refusal copy
         # must not predict an OOM off this cap --
         # pdb_preflight.py::_check_size_envelope reserves that wording for a

@@ -2755,28 +2755,15 @@ def reconcile_campaign_children(campaign_id: str, *, max_poll: int = 64) -> int:
                     r.get("id"), exc_info=True,
                 )
         elif status == "timeout":
+            from shared.jobs import persist_timeout_gpu_seconds  # noqa: PLC0415
+
+            persist_timeout_gpu_seconds(
+                str(r["id"]),
+                current_gpu_seconds=r.get("gpu_seconds_used"),
+                poll_gpu_seconds=poll.get("gpu_seconds_used"),
+                client=client,
+            )
             try:
-                poll_gpu = poll.get("gpu_seconds_used")
-                if (
-                    poll_gpu is not None
-                    and not isinstance(poll_gpu, bool)
-                    and isinstance(poll_gpu, (int, float))
-                    and math.isfinite(poll_gpu)
-                    and int(round(poll_gpu)) > int(r.get("gpu_seconds_used") or 0)
-                ):
-                    try:
-                        (
-                            client.table("tool_jobs")
-                            .update({"gpu_seconds_used": int(round(poll_gpu))})
-                            .eq("id", str(r["id"]))
-                            .in_("status", ["pending", "running"])
-                            .execute()
-                        )
-                    except Exception:
-                        logger.warning(
-                            "reconcile_campaign_children: gpu_seconds_used update failed for %s",
-                            r.get("id"), exc_info=True,
-                        )
                 timeout_stuck_job(str(r["id"]), probe_modal=False)
                 reconciled += 1
             except Exception:

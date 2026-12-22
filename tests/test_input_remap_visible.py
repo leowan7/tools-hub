@@ -113,16 +113,15 @@ _ICODE_RESURRECT = _pdb({"A": (
 
 
 def _pdb_zero_atom_resurrection() -> bytes:
-    """A resurrected residue that ends up written as no lines at all.
+    """A dropped water sharing chain, resSeq, and icode with an altloc'd residue.
 
-    Residue 102 is altloc'd A/B on every backbone atom, B at the higher
-    occupancy, so the writer's chosen altloc for each of its atom names is B.
-    A water shares chain, resSeq AND insertion code with it, so the water's
-    single blank-altloc atom hits that same chosen-altloc lookup and loses it.
-    The water is dropped by the water filter, but the writer's residue test
-    strips the hetflag, so it is accepted as a residue and rejected atom by
-    atom -- written as nothing, and therefore absent from the renumbered file.
-    A preview that stops at the residue test counts it anyway.
+    Residue 102 is altloc'd A/B on every backbone atom (B at higher occupancy).
+    A water shares chain, resSeq, and insertion code with it. Previously, when
+    ``keep_residues`` stripped the hetflag, the writer accepted the water as a
+    residue and rejected it atom by atom while a naive preview counted it.
+    Now that ``keep_residues`` and ``keep_atoms`` key on the full Biopython
+    residue ID ``(hetflag, resseq, icode)``, both preview and writer reject the
+    water cleanly at ``accept_residue`` and never count or emit it.
     """
     lines = ["HEADER    SYNTHETIC\n"]
     serial = 0
@@ -179,23 +178,24 @@ def _preview_and_written(pdb_bytes: bytes, chain: str) -> tuple[dict, dict]:
     pytest.param(_ICODE, "A", id="insertion-code"),
     pytest.param(
         _ICODE_RESURRECT, "A",
-        id="icode-sibling-resurrects-a-dropped-residue",
+        id="dropped-residue-not-resurrected-by-icode-sibling",
     ),
     pytest.param(
         _ZERO_ATOM_RESURRECT, "A",
-        id="resurrected-residue-loses-every-atom",
+        id="dropped-water-sharing-resseq-stays-dropped",
     ),
 ])
 def test_preview_renumber_map_equals_the_written_map(pdb_bytes, chain):
     """The panel prints the PREVIEW map; the container applies the WRITTEN one.
 
     If they can differ, the form is free to promise a number the run will not
-    use — which is worse than saying nothing. Both insertion-code rows are
-    cases where a plausible preview gets it wrong: the first because
-    ``keep_residues`` is keyed on ``(chain, resnum)`` and so holds ONE entry
-    for 140 and 140A (deriving the map from it yields first-wins where the
-    writing pass yields last-wins), the second because that same stripped key
-    lets a residue the filters dropped be written anyway.
+    use — which is worse than saying nothing. All three edge-case fixtures
+    guard against historic preview/writer drift: duplicate resSeq across
+    insertion codes (140 and 140A), a dropped residue sharing resSeq with a
+    surviving insertion-code sibling (141 vs 141A), and a dropped water
+    sharing resSeq with an altloc'd polymer residue (102). With
+    ``keep_residues`` and ``keep_atoms`` keyed on full ``(chain_id, residue_id)``
+    tuples, preview and writer agree on every case.
     """
     preview, written = _preview_and_written(pdb_bytes, chain)
     assert written, "the written pass produced no map; fixture is not renumbered"
@@ -231,11 +231,12 @@ def test_a_dropped_residue_is_not_revived_by_its_icode_sibling():
 
 
 def test_a_resurrected_residue_with_no_surviving_atom_takes_no_number():
-    """Guards the zero-atom row from becoming vacuous.
+    """Guards the dropped-water resSeq collision row from becoming vacuous.
 
     The water shares resSeq 102 with an altloc'd polymer residue and comes
-    last in the file, so a preview that counted it would hand ``("A", 102)``
-    the LAST index instead of the second. Asserting the value, not just
+    last in the file, so a regression that stripped hetflag from
+    ``keep_residues`` and counted accepted residues would hand ``("A", 102)``
+    the LAST index instead of the third. Asserting the value, not just
     equality, is what fails if the fixture stops reproducing the case.
     """
     text = _ZERO_ATOM_RESURRECT.decode()

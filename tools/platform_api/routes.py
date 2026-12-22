@@ -728,9 +728,14 @@ def _is_quote_expired(
     """
     if valid_until is None:
         return False
-    now_utc = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    else:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        now_utc = now.astimezone(timezone.utc)
     if isinstance(valid_until, datetime):
-        if valid_until.tzinfo is None:
+        if valid_until.tzinfo is None or valid_until.utcoffset() is None:
             return True
         return valid_until.astimezone(timezone.utc) < now_utc
     if isinstance(valid_until, date):
@@ -767,7 +772,7 @@ def _is_quote_expired(
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return True
-        if dt.tzinfo is None:
+        if dt.tzinfo is None or dt.utcoffset() is None:
             return True
         return dt.astimezone(timezone.utc) < now_utc
     return True

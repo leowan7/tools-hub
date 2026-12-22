@@ -1551,13 +1551,23 @@ def rfd4_command(
     controls = controls or {}
     overrides: list[str] = []
     if "seed" in controls:
-        overrides.append(f"seed={int(controls['seed'])}")
+        raw_seed = controls["seed"]
+        if isinstance(raw_seed, bool):
+            raise ValueError(f"invalid seed: {raw_seed!r}")
+        overrides.append(f"seed={int(raw_seed)}")
     if "nsteps" in controls:
-        overrides.append(f"generation.args.nsteps={int(controls['nsteps'])}")
+        raw_nsteps = controls["nsteps"]
+        if isinstance(raw_nsteps, bool):
+            raise ValueError(f"invalid nsteps: {raw_nsteps!r}")
+        overrides.append(f"generation.args.nsteps={int(raw_nsteps)}")
     if "guidance_w" in controls:
-        overrides.append(
-            f"generation.args.guidance_w={float(controls['guidance_w'])}"
-        )
+        raw_gw = controls["guidance_w"]
+        if isinstance(raw_gw, bool):
+            raise ValueError(f"invalid guidance_w: {raw_gw!r}")
+        gw_val = float(raw_gw)
+        if not math.isfinite(gw_val):
+            raise ValueError(f"guidance_w must be finite: {raw_gw!r}")
+        overrides.append(f"generation.args.guidance_w={gw_val}")
     # Defense-in-depth: re-vet hydra_overrides against the exact 6-key leaf
     # allowlist (mirroring tools/rfd4/__init__.py::_parse_hydra_overrides) so
     # direct Modal calls cannot inject arbitrary Hydra overrides.

@@ -37,6 +37,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -552,6 +553,7 @@ def _redact_url(url: str) -> str:
 
 def _redact_text(text: str) -> str:
     cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
     return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
 
 
@@ -1209,17 +1211,22 @@ SMOKE_TARGET_PDB = "/opt/smoke_target.pdb"
 SMOKE_RESULTS_PATH = "/tmp/smoke_results.json"
 
 
+_SMOKE_START_TS: float | None = None
+
+
 def _write_smoke_failure(
     bucket: str,
     check: str,
     detail: str,
     runtime_seconds: int | None = None,
 ) -> None:
-    """Write a structured failure to ``/tmp/smoke_results.json`` and exit 1.
+    """Write a structured failure to ``/tmp/smoke_results.json`` (caller exits).
 
     Matches the shape required by docs/SMOKE-TEST-SPEC.md Layer 2.
     """
     safe_detail = _redact_text(detail)[:4000]
+    if runtime_seconds is None and _SMOKE_START_TS is not None and bucket != "preflight":
+        runtime_seconds = int(time.time() - _SMOKE_START_TS)
     payload: dict = {
         "status": "FAILED",
         "error": {"bucket": bucket, "check": check, "detail": safe_detail},
@@ -1374,8 +1381,10 @@ def run_smoke_pipeline(tier: str) -> None:
     """
     import base64
 
+    global _SMOKE_START_TS
     preset = _get_smoke_preset(tier)
     pipeline_start = time.time()
+    _SMOKE_START_TS = pipeline_start
 
     work_dir = tempfile.mkdtemp(prefix="rfantibody_smoke_")
     target_pdb = os.path.join(work_dir, "target.pdb")
@@ -1567,8 +1576,18 @@ def run_smoke_pipeline(tier: str) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        logger.exception("Unhandled smoke-pipeline error")
-        _write_smoke_failure("unhandled", "exception", f"{exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error(
+            "Unhandled smoke-pipeline error: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
+        _write_smoke_failure(
+            "unhandled",
+            "exception",
+            safe_exc,
+            runtime_seconds=int(time.time() - pipeline_start),
+        )
         sys.exit(1)
     finally:
         # Ship the complete tree before it is destroyed. In the finally because
@@ -1749,8 +1768,11 @@ def main():
                 )
         except RuntimeError as exc:
             logger.error("RFdiffusion failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": _classify_rfdiffusion_error(str(exc), preprocess_stats),
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -1768,9 +1790,12 @@ def main():
                 )
         except RuntimeError as exc:
             logger.error("ProteinMPNN failed: %s", exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": f"ProteinMPNN failed: {exc}",
                 "partial": True,
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -1824,17 +1849,25 @@ def main():
             extract_scores(predictions_qv, scores_tsv)
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             logger.error("Score extraction failed: %s", exc)
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": f"Score extraction failed: {exc}",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         all_designs = parse_scores_tsv(scores_tsv)
         if not all_designs:
             logger.error("No designs found in scores TSV")
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": "RF2 produced no scored designs",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         # Extract PDB files from predictions quiver
@@ -2067,7 +2100,11 @@ def main():
         })
     except Exception as exc:
         safe_exc = _redact_text(str(exc))
-        logger.exception("Unhandled pipeline error: %s", safe_exc)
+        logger.error(
+            "Unhandled pipeline error: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
         try:
             elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {

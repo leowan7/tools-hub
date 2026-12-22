@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from glob import glob
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -100,8 +101,9 @@ def _redact_url(url: str) -> str:
 
 
 def _redact_text(text: str) -> str:
-    """Strip presigned query strings and webhook tokens from exception text."""
+    """Strip presigned query strings, Bearer tokens, and webhook tokens from exception text."""
     cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
     return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
 
 
@@ -184,7 +186,7 @@ def _write_smoke_failure(
     """
     payload: dict = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": detail[:2000]},
+        "error": {"bucket": bucket, "check": check, "detail": _redact_text(detail)[:2000]},
         "provider_job_id": os.environ.get("JOB_ID", ""),
     }
     if runtime_seconds is not None:
@@ -451,7 +453,7 @@ def run_smoke_tier(
     # legacy full pilot path does. Without this both stages were getting
     # passed empty strings and every heartbeat was being suppressed.
     webhook_url = os.environ.get("WEBHOOK_URL", "")
-    job_id = os.environ.get("JOB_ID", "unknown")
+    job_id = os.environ.get("JOB_ID", "")
 
     # Resolve the target into the work dir so RFdiffusion can write adjacent.
     # A caller-supplied URL wins; otherwise the baked single-chain fixture.
@@ -490,22 +492,28 @@ def run_smoke_tier(
     try:
         run_command(rfdiff_cmd, timeout=1800)
     except RuntimeError as exc:
+        elapsed = int(time.time() - start)
         return {
             "status": "FAILED",
             "error": {"bucket": "tool-invocation", "check": "rfdiffusion",
-                      "detail": str(exc)[:2000]},
+                      "detail": _redact_text(str(exc))[:2000]},
             "tier": tier,
-            "gpu_seconds": int(time.time() - start),
+            "gpu_seconds": elapsed,
+            "runtime_seconds": elapsed,
+            "provider_job_id": job_id,
         }
 
     backbone_pdbs = sorted(glob(os.path.join(rfdiff_output, "design_*.pdb")))
     if not backbone_pdbs:
+        elapsed = int(time.time() - start)
         return {
             "status": "FAILED",
             "error": {"bucket": "output-parse", "check": "rfdiffusion",
                       "detail": "no design_*.pdb emitted"},
             "tier": tier,
-            "gpu_seconds": int(time.time() - start),
+            "gpu_seconds": elapsed,
+            "runtime_seconds": elapsed,
+            "provider_job_id": job_id,
         }
     logger.info("RFdiffusion emitted %d backbone PDBs", len(backbone_pdbs))
 
@@ -518,12 +526,15 @@ def run_smoke_tier(
             binder_length=params.get("binder_length"),
         )
     except RuntimeError as exc:
+        elapsed = int(time.time() - start)
         return {
             "status": "FAILED",
             "error": {"bucket": "tool-invocation", "check": "proteinmpnn",
-                      "detail": str(exc)[:2000]},
+                      "detail": _redact_text(str(exc))[:2000]},
             "tier": tier,
-            "gpu_seconds": int(time.time() - start),
+            "gpu_seconds": elapsed,
+            "runtime_seconds": elapsed,
+            "provider_job_id": job_id,
         }
 
     # ---- Stage 3 (mini_pilot only): AF2 validation ----
@@ -545,20 +556,26 @@ def run_smoke_tier(
                 webhook_url=webhook_url, job_id=job_id, tier=tier,
             )
         except RuntimeError as exc:
+            elapsed = int(time.time() - start)
             return {
                 "status": "FAILED",
                 "error": {"bucket": "tool-invocation", "check": "af2",
-                          "detail": str(exc)[:2000]},
+                          "detail": _redact_text(str(exc))[:2000]},
                 "tier": tier,
-                "gpu_seconds": int(time.time() - start),
+                "gpu_seconds": elapsed,
+                "runtime_seconds": elapsed,
+                "provider_job_id": job_id,
             }
         if not af2_results:
+            elapsed = int(time.time() - start)
             return {
                 "status": "FAILED",
                 "error": {"bucket": "output-parse", "check": "af2",
                           "detail": "zero AF2 results parsed"},
                 "tier": tier,
-                "gpu_seconds": int(time.time() - start),
+                "gpu_seconds": elapsed,
+                "runtime_seconds": elapsed,
+                "provider_job_id": job_id,
             }
 
     # ---- Build candidates ----
@@ -619,12 +636,15 @@ def run_smoke_tier(
                 # Fallback: just take the i-th backbone.
                 backbone_pdb = backbone_pdbs[min(rank_idx, len(backbone_pdbs) - 1)]
         if not os.path.exists(backbone_pdb):
+            elapsed = int(time.time() - start)
             return {
                 "status": "FAILED",
                 "error": {"bucket": "output-parse", "check": "backbone_pdb",
                           "detail": f"no PDB found for {design_name}"},
                 "tier": tier,
-                "gpu_seconds": int(time.time() - start),
+                "gpu_seconds": elapsed,
+                "runtime_seconds": elapsed,
+                "provider_job_id": job_id,
             }
         candidates.append({
             "rank": rank_idx + 1,
@@ -728,9 +748,13 @@ def send_heartbeat(
             candidate is dropped silently. We add a try/except around the
             assignment so a bad shape cannot crash the pipeline.
     """
+    if not webhook_url:
+        return
     from urllib.parse import urlparse, urlunparse
     parsed = urlparse(webhook_url)
-    heartbeat_url = urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    heartbeat_url = urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -1592,8 +1616,8 @@ def build_hydra_args(job_spec: dict, target_pdb_path: str) -> list[str]:
     if isinstance(_raw_noise, bool):
         raise ValueError(f"invalid noise_scale: {_raw_noise!r}")
     noise_scale = 0.0 if _raw_noise is None else float(_raw_noise)
-    if not math.isfinite(noise_scale):
-        raise ValueError(f"noise_scale must be finite; got {_raw_noise!r}")
+    if not math.isfinite(noise_scale) or noise_scale < 0:
+        raise ValueError(f"noise_scale must be finite and >= 0; got {_raw_noise!r}")
 
     hydra_args = [
         f"inference.input_pdb={target_pdb_path}",
@@ -2335,6 +2359,7 @@ def main():
                 _write_smoke_failure("preflight", "af2_weight_download", str(exc))
                 sys.exit(1)
 
+        smoke_start = time.time()
         work_dir = tempfile.mkdtemp(prefix="rfdiffusion_smoke_")
         try:
             result = run_smoke_tier(
@@ -2342,6 +2367,9 @@ def main():
                 job_spec_override=job_payload.get("job_spec") or {},
                 input_url=(job_payload.get("input_pdb_url") or ""),
             )
+            if isinstance(result, dict):
+                result.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
+                result.setdefault("runtime_seconds", int(time.time() - smoke_start))
             with open(SMOKE_RESULTS_PATH, "w") as fh:
                 json.dump(result, fh)
             logger.info(
@@ -2351,6 +2379,20 @@ def main():
             if result.get("status") != "COMPLETED":
                 sys.exit(1)
             return
+        except Exception as exc:
+            safe_exc = _redact_text(str(exc))
+            logger.error(
+                "Smoke tier crashed: %s\n%s",
+                safe_exc,
+                _redact_text(traceback.format_exc()),
+            )
+            _write_smoke_failure(
+                "unhandled",
+                "run_smoke_tier",
+                safe_exc,
+                runtime_seconds=int(time.time() - smoke_start),
+            )
+            sys.exit(1)
         finally:
             # In the finally, immediately before the rmtree: this covers the
             # clean return, the sys.exit(1) above (SystemExit still unwinds
@@ -2360,7 +2402,7 @@ def main():
 
     # ---- Legacy webhook path ----
     webhook_url = os.environ.get("WEBHOOK_URL", "")
-    job_id = os.environ.get("JOB_ID", "unknown")
+    job_id = os.environ.get("JOB_ID", "")
     pod_id = os.environ.get("RUNPOD_POD_ID", os.environ.get("POD_ID", "unknown"))
 
     job_spec = job_payload["job_spec"]
@@ -2488,6 +2530,7 @@ def main():
         if not af2_results:
             logger.error("AF2 validation parsed zero results from %d designs.",
                          len(designed_fastas))
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": (
                     f"AF2 validation produced no scores for any of "
@@ -2496,6 +2539,8 @@ def main():
                 "partial": True,
                 "backbone_count": len(backbone_pdbs),
                 "designed_count": len(designed_fastas),
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 

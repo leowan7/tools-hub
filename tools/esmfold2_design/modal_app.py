@@ -59,11 +59,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -278,24 +280,9 @@ def _redact_webhook_url(url: str) -> str:
         return "<redacted>"
 
 
-def _clear_stale_tmp() -> None:
-    for path in (
-        "/tmp/smoke_results.json",
-        _RAW_ARCHIVE_PATH,
-        "/tmp/webhook_outcome.json",
-        "/tmp/preflight_failure.json",
-    ):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"[_run_one_seed] could not remove stale {path}: {exc}", flush=True)
-
-
-def _kill_process_group(proc: subprocess.Popen, sig: int) -> None:
+def _kill_process_group(proc: subprocess.Popen, sig: int | None) -> None:
     try:
-        if hasattr(os, "killpg"):
+        if hasattr(os, "killpg") and sig is not None:
             os.killpg(proc.pid, sig)
         elif sig == signal.SIGTERM:
             proc.terminate()
@@ -310,58 +297,70 @@ def _kill_process_group(proc: subprocess.Popen, sig: int) -> None:
             pass
 
 
-def _run_pipeline_with_timeout(
-    cmd: list[str], env: dict[str, str], timeout: int, grace_s: int = 15,
-) -> tuple[int, bool]:
-    import sys
-
-    if hasattr(os, "setsid"):
-        proc = subprocess.Popen(
-            cmd, env=env, stdout=sys.stdout, stderr=sys.stderr, start_new_session=True,
-        )
-    else:
-        proc = subprocess.Popen(cmd, env=env, stdout=sys.stdout, stderr=sys.stderr)
+def _process_group_alive(pgid: int) -> bool:
+    if not hasattr(os, "killpg") or pgid <= 0:
+        return False
     try:
-        return proc.wait(timeout=timeout), False
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 15) -> None:
+    _kill_process_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    try:
+        proc.wait(timeout=max(0.05, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        print(f"[_run_one_seed] subprocess timed out after {timeout}s; terminating pg", flush=True)
-        _kill_process_group(proc, signal.SIGTERM)
+        pass
+    while _process_group_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if proc.poll() is None or _process_group_alive(proc.pid):
+        _kill_process_group(proc, getattr(signal, "SIGKILL", None))
         try:
-            proc.wait(timeout=grace_s)
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
+            pass
+        kill_deadline = time.monotonic() + 5.0
+        while _process_group_alive(proc.pid) and time.monotonic() < kill_deadline:
+            time.sleep(0.1)
+
+
+def _wait_with_timeout(
+    proc: subprocess.Popen,
+    *,
+    timeout: float,
+    started_at: float | None = None,
+    grace_s: float = 15,
+) -> tuple[int, bool]:
+    remaining = float(timeout)
+    if started_at is not None:
+        remaining = max(1.0, remaining - max(0.0, time.monotonic() - started_at))
+    try:
+        return proc.wait(timeout=remaining), False
+    except subprocess.TimeoutExpired:
+        print(
+            f"[_run_one_seed] subprocess timed out after {remaining:.1f}s; terminating pg",
+            flush=True,
+        )
+        _terminate_process_group(proc, grace_s=grace_s)
         return 124, True
     except BaseException:
-        _kill_process_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+        _terminate_process_group(proc, grace_s=5)
         raise
 
 
-def _load_and_verify_smoke_result(expected_job_id: str) -> dict | None:
-    try:
-        with open("/tmp/smoke_results.json") as fh:
-            smoke_result = json.load(fh)
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"[_run_one_seed] failed to read smoke_results.json: {exc}", flush=True)
-        return None
-    if not isinstance(smoke_result, dict):
+def _verify_smoke_result(loaded: Any, expected_job_id: str) -> dict | None:
+    if not isinstance(loaded, dict):
         return None
     exp_id = str(expected_job_id or "").strip()
     got_id = str(
-        smoke_result.get("provider_job_id") or smoke_result.get("job_id") or ""
+        loaded.get("provider_job_id") or loaded.get("job_id") or ""
     ).strip()
     if exp_id and got_id and got_id != exp_id:
         print(
@@ -380,12 +379,12 @@ def _load_and_verify_smoke_result(expected_job_id: str) -> dict | None:
         }
     print(
         f"[_run_one_seed] loaded smoke_results.json: "
-        f"status={smoke_result.get('status')} "
-        f"completed={smoke_result.get('designs_completed')}/"
-        f"{smoke_result.get('designs_total')}",
+        f"status={loaded.get('status')} "
+        f"completed={loaded.get('designs_completed')}/"
+        f"{loaded.get('designs_total')}",
         flush=True,
     )
-    return smoke_result
+    return loaded
 
 
 # ESMFold2 + ESMC weights download is ~30-40 GB on first run. The Volume
@@ -580,6 +579,7 @@ def _run_one_seed(payload: Any) -> dict:
     failures are visible via ``modal app logs ranomics-esmfold2-design-prod``
     without fetching the FunctionCall return.
     """
+    t0 = time.monotonic()
     env = _merged_environment(payload)
     _start_beat(env)
     cmd = [_PYTHON, "-u", _RUN_PIPELINE_REMOTE]
@@ -593,16 +593,32 @@ def _run_one_seed(payload: Any) -> dict:
         flush=True,
     )
 
-    _clear_stale_tmp()
+    for _stale in (
+        "/tmp/smoke_results.json",
+        _RAW_ARCHIVE_PATH,
+        "/tmp/webhook_outcome.json",
+        "/tmp/preflight_failure.json",
+    ):
+        try:
+            os.remove(_stale)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"[_run_one_seed] could not remove stale {_stale}: {exc}", flush=True)
 
-    t0 = time.time()
     rc = 1
     timed_out = False
     raw_keys: dict[str, str] = {}
     job_id = str((payload or {}).get("job_id") or "")
     try:
-        rc, timed_out = _run_pipeline_with_timeout(
-            cmd, env, timeout=max(60, _MAX_SESSION_S - 30),
+        popen_kwargs: dict[str, Any] = (
+            {"start_new_session": True} if hasattr(os, "setsid") else {}
+        )
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=sys.stdout, stderr=sys.stderr, **popen_kwargs,
+        )
+        rc, timed_out = _wait_with_timeout(
+            proc, timeout=max(60, _MAX_SESSION_S - 120), started_at=t0, grace_s=15,
         )
     finally:
         raw_keys = _park_raw_archive(payload)
@@ -611,7 +627,7 @@ def _run_one_seed(payload: Any) -> dict:
         except Exception as exc:
             print(f"[_run_one_seed] weights.commit() raised: {exc}", flush=True)
 
-    elapsed_s = int(time.time() - t0)
+    elapsed_s = int(time.monotonic() - t0)
     print(f"[_run_one_seed] subprocess exited: {rc} (timed_out={timed_out})", flush=True)
 
     if timed_out:
@@ -622,11 +638,18 @@ def _run_one_seed(payload: Any) -> dict:
             "error": {
                 "bucket": "modal_timeout",
                 "check": "subprocess_timeout",
-                "detail": f"run_pipeline timed out after {max(60, _MAX_SESSION_S - 30)}s",
+                "detail": f"run_pipeline timed out after {max(60, _MAX_SESSION_S - 120)}s",
             },
         }
     else:
-        smoke_result = _load_and_verify_smoke_result(job_id)
+        smoke_result = None
+        try:
+            with open("/tmp/smoke_results.json") as fh:
+                smoke_result = _verify_smoke_result(json.load(fh), job_id)
+        except FileNotFoundError:
+            pass
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"[_run_one_seed] failed to read smoke_results.json: {exc}", flush=True)
 
     return {
         "exit_code": rc,
@@ -670,10 +693,10 @@ def _reap_children(
     ``terminate_containers`` is left at its default False. That is the opposite
     of tools/proteina/_hotspot_canary.py's explicit True, and deliberate:
     False cancels the INPUT (SIGUSR1 -> InputCancellation in the worker's main
-    thread; CPython's ``subprocess.run`` turns any BaseException out of
-    ``communicate`` into ``process.kill()`` via its bare ``except:``, Lib/
-    subprocess.py), so ``_run_one_seed``'s ``finally`` at modal_app.py:460
-    still parks the raw archive on the way out. True kills the container
+    thread; ``_wait_with_timeout`` catches ``BaseException`` and tears down the
+    entire subprocess process group via ``_terminate_process_group`` before
+    re-raising), so ``_run_one_seed``'s ``finally`` still parks the raw archive
+    on the way out. True kills the container
     mid-flight and takes that archive with it. What False leaves on the table
     is the now-idle container's scaledown window, not another session.
     Pinned by test_reap_leaves_terminate_containers_at_its_default.
@@ -938,6 +961,28 @@ def run_tool(payload: Any) -> dict:
     return _aggregate(successes, failures, payload)
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(f) or f < 0:
+        return 0
+    return int(f)
+
+
+def _is_timeout_failure_note(msg: Any) -> bool:
+    low = str(msg or "").lower()
+    return (
+        "no result within the orchestrator" in low
+        or "functiontimeouterror" in low
+        or "timed out" in low
+        or "timeout" in low
+    )
+
+
 def _aggregate(
     successes: list[tuple[int, dict]],
     failures: list[tuple[int, str]],
@@ -974,8 +1019,11 @@ def _aggregate(
     all_returned_timed_out = True
 
     for seed, child_ret in successes:
-        ret = child_ret if isinstance(child_ret, dict) else {}
-        smoke = ret.get("smoke_result") if isinstance(ret.get("smoke_result"), dict) else {}
+        is_dict = isinstance(child_ret, dict)
+        ret = child_ret if is_dict else {}
+        raw_smoke = ret.get("smoke_result")
+        has_smoke_dict = isinstance(raw_smoke, dict) and bool(raw_smoke)
+        smoke = raw_smoke if has_smoke_dict else {}
         ec_raw = ret.get("exit_code")
         bad_exit = False
         if ec_raw is not None:
@@ -990,7 +1038,8 @@ def _aggregate(
         child_err = smoke.get("error")
         if not child_timed_out and isinstance(child_err, dict) and child_err.get("bucket") == "modal_timeout":
             child_timed_out = True
-        smoke_failed = str(smoke.get("status") or "").upper() == "FAILED"
+        smoke_status = str(smoke.get("status") or "").strip().upper()
+        smoke_failed = (not is_dict) or (not has_smoke_dict) or smoke_status not in ("COMPLETED", "OK")
         if bad_exit or child_timed_out or smoke_failed:
             returned_failures.append((seed, ret))
             if not child_timed_out:
@@ -1002,7 +1051,7 @@ def _aggregate(
                 failed_raw_paths.append(
                     f"{_RAW_MOUNT}/{_raw_stem(f'seed{seed}_', umbrella_provider_id)}.tgz"
                 )
-            rt = int(smoke.get("runtime_seconds") or ret.get("runtime_seconds") or 0)
+            rt = _safe_nonneg_int(smoke.get("runtime_seconds")) or _safe_nonneg_int(ret.get("runtime_seconds"))
             failed_runtime_s += rt
             failed_wall_s = max(failed_wall_s, rt)
             if child_err:
@@ -1013,8 +1062,10 @@ def _aggregate(
                     note = str(child_err)
             elif child_timed_out:
                 note = "timed out"
+            elif not is_dict or not has_smoke_dict:
+                note = f"missing smoke_result (exit_code={ec_raw})"
             else:
-                note = f"exit_code={ec_raw}"
+                note = f"exit_code={ec_raw} status={smoke_status or 'missing'}"
             returned_failure_notes.append((seed, note))
         else:
             good_successes.append((seed, ret))
@@ -1033,7 +1084,12 @@ def _aggregate(
                 else f"All {len(all_failures)} seeds failed. {err}"
             )
         )
-        all_timed_out = bool(returned_failures) and not failures and all_returned_timed_out
+        all_failures_timed_out = all(_is_timeout_failure_note(msg) for _, msg in failures)
+        all_timed_out = (
+            bool(all_failures)
+            and all_returned_timed_out
+            and all_failures_timed_out
+        )
         all_raw_paths = list(failed_raw_paths) + [
             f"{_RAW_MOUNT}/{_raw_stem(f'seed{s}_', umbrella_provider_id)}.tgz"
             for s, _ in failures
@@ -1108,11 +1164,14 @@ def _aggregate(
             tagged = dict(d)
             tagged["seed"] = seed
             all_designs.append(tagged)
-        designs_total += int(smoke.get("designs_total") or 0)
-        designs_completed += int(smoke.get("designs_completed") or 0)
-        inner_failures += int(smoke.get("n_failures") or 0)
-        upload_failures += int(smoke.get("n_upload_failures") or 0)
-        child_runtime = int(smoke.get("runtime_seconds") or (child_ret or {}).get("runtime_seconds") or 0)
+        designs_total += _safe_nonneg_int(smoke.get("designs_total"))
+        designs_completed += _safe_nonneg_int(smoke.get("designs_completed"))
+        inner_failures += _safe_nonneg_int(smoke.get("n_failures"))
+        upload_failures += _safe_nonneg_int(smoke.get("n_upload_failures"))
+        child_runtime = (
+            _safe_nonneg_int(smoke.get("runtime_seconds"))
+            or _safe_nonneg_int((child_ret or {}).get("runtime_seconds"))
+        )
         total_gpu_seconds += child_runtime
         wall_clock_seconds = max(wall_clock_seconds, child_runtime)
 
@@ -1237,6 +1296,8 @@ def _aggregate(
 
     out = {
         "exit_code": 0 if designs_completed > 0 else 1,
+        "timed_out": False,
+        "runtime_seconds": total_gpu_seconds,
         "stdout_tail": "",
         "stderr_tail": "",
         "provider_job_id": umbrella_provider_id,

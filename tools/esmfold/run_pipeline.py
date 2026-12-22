@@ -1172,7 +1172,9 @@ def _run_batch_folds(
 
 
 def main() -> None:
+    global _RUN_START_TS
     start = time.time()
+    _RUN_START_TS = start
     payload = parse_payload()
     preflight(payload)
 

@@ -61,23 +61,124 @@ class TestModalClientAndTimeoutBilling:
             {
                 "exit_code": 124,
                 "timed_out": True,
-                "runtime_seconds": 3570,
+                "runtime_seconds": 3480,
                 "provider_job_id": "job-1",
                 "smoke_result": {
                     "status": "FAILED",
-                    "runtime_seconds": 3570,
+                    "runtime_seconds": 3480,
                     "provider_job_id": "job-1",
                     "error": {
                         "bucket": "modal_timeout",
                         "check": "subprocess_timeout",
-                        "detail": "run_pipeline timed out after 3570s",
+                        "detail": "run_pipeline timed out after 3480s",
                     },
                 },
             },
         )
         assert out["status"] == "timeout"
-        assert out["gpu_seconds_used"] == 3570
+        assert out["gpu_seconds_used"] == 3480
         assert out["error_bucket"] == "modal_timeout"
+
+    def test_timed_out_with_mismatched_smoke_result_still_returns_timeout(self):
+        from gpu.modal_client import _interpret_pipeline_return
+
+        out = _interpret_pipeline_return(
+            {
+                "exit_code": 124,
+                "timed_out": True,
+                "runtime_seconds": 3480,
+                "provider_job_id": "job-new",
+                "smoke_result": {
+                    "status": "COMPLETED",
+                    "runtime_seconds": 10,
+                    "provider_job_id": "job-stale",
+                    "error": "other customer",
+                },
+            },
+        )
+        assert out["status"] == "timeout"
+        assert out["gpu_seconds_used"] == 3480
+        assert "other customer" not in (out["error"] or "")
+
+    def test_zero_smoke_runtime_does_not_shadow_positive_wrapper_runtime(self):
+        from gpu.modal_client import _interpret_pipeline_return
+
+        out_to = _interpret_pipeline_return(
+            {
+                "exit_code": 124,
+                "timed_out": True,
+                "runtime_seconds": 420,
+                "provider_job_id": "job-zero",
+                "smoke_result": {
+                    "status": "FAILED",
+                    "runtime_seconds": 0,
+                    "provider_job_id": "job-zero",
+                    "error": {"bucket": "modal_timeout", "check": "subprocess_timeout", "detail": "to"},
+                },
+            },
+        )
+        assert out_to["status"] == "timeout"
+        assert out_to["gpu_seconds_used"] == 420
+
+        out_fail = _interpret_pipeline_return(
+            {
+                "exit_code": 1,
+                "runtime_seconds": 315,
+                "provider_job_id": "job-fail",
+                "smoke_result": {
+                    "status": "FAILED",
+                    "runtime_seconds": 0,
+                    "provider_job_id": "job-fail",
+                    "error": "oom",
+                },
+            },
+        )
+        assert out_fail["status"] == "failed"
+        assert out_fail["gpu_seconds_used"] == 315
+
+    def test_malformed_runtime_and_exit_code_never_crash_interpreter_or_poll(self):
+        from gpu.modal_client import ModalClient, _interpret_pipeline_return
+
+        out = _interpret_pipeline_return(
+            {
+                "exit_code": "not-an-int",
+                "runtime_seconds": float("nan"),
+                "provider_job_id": "job-bad",
+                "smoke_result": {
+                    "status": "COMPLETED",
+                    "runtime_seconds": True,
+                    "provider_job_id": "job-bad",
+                },
+            },
+        )
+        assert out["status"] == "error"
+        assert out["gpu_seconds_used"] is None
+
+        out_completed_bad_rt = _interpret_pipeline_return(
+            {
+                "exit_code": 0,
+                "runtime_seconds": float("nan"),
+                "provider_job_id": "job-bad-rt",
+                "smoke_result": {
+                    "status": "COMPLETED",
+                    "runtime_seconds": True,
+                    "provider_job_id": "job-bad-rt",
+                },
+            },
+        )
+        assert out_completed_bad_rt["status"] == "succeeded"
+        assert out_completed_bad_rt["gpu_seconds_used"] is None
+
+        client = ModalClient()
+        fake_modal = MagicMock()
+        with (
+            patch("gpu.modal_client._import_modal", return_value=fake_modal),
+            patch("gpu.modal_client._bounded_modal_call", return_value={"ok": 1}),
+            patch("gpu.modal_client._interpret_pipeline_return", side_effect=RuntimeError("boom")),
+        ):
+            polled = client.poll("fc-123")
+        assert polled["status"] == "error"
+        assert "malformed modal return" in (polled["error"] or "").lower()
 
     def test_exit_124_modal_timeout_bucket_maps_to_timeout_without_flag(self):
         from gpu.modal_client import _interpret_pipeline_return
@@ -136,9 +237,10 @@ class TestModalClientAndTimeoutBilling:
 
     def test_persist_timeout_gpu_seconds_monotonic_and_noop(self):
         from blueprints.jobs import _persist_timeout_gpu_seconds
+        from shared.jobs import persist_timeout_gpu_seconds
 
         fake_client = MagicMock()
-        with patch("shared.credits.get_service_client", return_value=fake_client):
+        with patch("shared.jobs.get_service_client", return_value=fake_client):
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=None)
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=0)
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=-5)
@@ -146,11 +248,19 @@ class TestModalClientAndTimeoutBilling:
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=100)
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=True)
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=float("inf"))
+            # Malformed or negative current_gpu_seconds must not raise or allow <= 0 writes.
+            persist_timeout_gpu_seconds("j1", current_gpu_seconds="corrupt", poll_gpu_seconds=0)
+            persist_timeout_gpu_seconds("j1", current_gpu_seconds=-50, poll_gpu_seconds=-10)
+            persist_timeout_gpu_seconds("j1", current_gpu_seconds=True, poll_gpu_seconds=0)
             fake_client.table.assert_not_called()
 
             _persist_timeout_gpu_seconds("j1", current_gpu_seconds=100, poll_gpu_seconds=250.4)
             fake_client.table.assert_called_once_with("tool_jobs")
             fake_client.table.return_value.update.assert_called_once_with({"gpu_seconds_used": 250})
+
+            fake_client.reset_mock()
+            persist_timeout_gpu_seconds("j2", current_gpu_seconds="bad", poll_gpu_seconds=75)
+            fake_client.table.return_value.update.assert_called_once_with({"gpu_seconds_used": 75})
 
     def test_reconcile_campaign_children_handles_timeout_and_persists_gpu_seconds(self):
         from shared import compute_campaigns as cc
@@ -383,6 +493,7 @@ class TestGpuPipelineSecurity:
         assert _validate_ligand_code("FILE_/etc/passwd")[1] is not None
         assert _validate_ligand_code("file_secret.sdf")[1] is not None
         assert _validate_ligand_code("CCD_INVALID!BAD")[1] is not None
+        assert _validate_ligand_code("CCD_atp")[1] is not None
         assert _validate_ligand_code("CCD_ATP")[1] is None
         assert _validate_ligand_code("CCD_NAG_BMA_MAN_NAG_FUC_GAL")[1] is None
         assert _validate_ligand_code("CCO")[1] is None
@@ -396,8 +507,28 @@ class TestGpuPipelineSecurity:
             [{"name": "ok_job", "sequences": [{"ligand": {"ligand": "CCD_bad!smiles", "count": 1}}]}]
         )
         assert err_ccd is not None and "CCD" in err_ccd
+        err_lower_ccd = od_rp._validate_runtime_spec(
+            [{"name": "ok_job", "sequences": [{"ligand": {"ligand": "CCD_atp", "count": 1}}]}]
+        )
+        assert err_lower_ccd is not None
+        err_padded = od_rp._validate_runtime_spec(
+            [{"name": "ok_job", "sequences": [{"ligand": {"ligand": " CCD_ATP ", "count": 1}}]}]
+        )
+        assert err_padded is not None
+        # Strict allowlist blocks path-bearing / unexpected keys (msa, userCCD, msaPath, ion).
+        assert od_rp._validate_runtime_spec([{"name": "ok", "sequences": [], "msa": "/etc/passwd"}]) is not None
+        assert od_rp._validate_runtime_spec([{"name": "ok", "sequences": [{"ion": {"ion": "MG"}}]}]) is not None
+        assert od_rp._validate_runtime_spec(
+            [{"name": "ok", "sequences": [{"proteinChain": {"sequence": "ACDEF", "msaPath": "/etc/passwd"}}]}]
+        ) is not None
+        assert od_rp._validate_runtime_spec(
+            [{"name": "ok", "sequences": [{"ligand": {"ligand": "CCD_ATP", "userCCD": "/etc/passwd"}}]}]
+        ) is not None
         err_name = od_rp._validate_runtime_spec([{"name": "../escape", "sequences": []}])
         assert err_name is not None and "name" in err_name
+        err_id = od_rp._validate_runtime_spec([{"id": "../escape"}])
+        assert err_id is not None and "id" in err_id
+        assert od_rp._validate_runtime_spec([{"id": "A"}]) is None
         # Empty sequences stays allowed (pinned by test_opendde_smoke.py).
         assert od_rp._validate_runtime_spec([{"name": "empty_ok", "sequences": []}]) is None
 
@@ -517,6 +648,74 @@ class TestGpuPipelineSecurity:
                 {"target_chain": "A", "parameters": {"noise_scale": float("inf")}},
                 str(pdb),
             )
+        with pytest.raises(ValueError, match="noise_scale"):
+            rfd_rp.build_hydra_args(
+                {"target_chain": "A", "parameters": {"noise_scale": -0.5}},
+                str(pdb),
+            )
+
+    def test_composite_pipelines_redact_secrets_and_stamp_metadata(self, tmp_path, monkeypatch):
+        for rel in ("docker/pxdesign/run_pipeline.py", "docker/rfantibody/run_pipeline.py"):
+            src = (_REPO / rel).read_text(encoding="utf-8")
+            assert "logger.exception(" not in src, f"unredacted logger.exception in {rel}"
+
+        for idx, rel in enumerate(
+            (
+                "docker/boltzgen/run_pipeline.py",
+                "docker/boltzgen_turbo/run_pipeline.py",
+                "docker/rfdiffusion/run_pipeline.py",
+                "docker/bindcraft/run_pipeline.py",
+            )
+        ):
+            mod = _load_module_from_path(f"_test_comp_rp_{idx}", rel)
+            redacted = mod._redact_text(
+                "Bearer SECRET_BEARER https://storage.example/f.pdb?token=TOP_SECRET_TOK&sig=XYZ"
+            )
+            assert "SECRET_BEARER" not in redacted
+            assert "TOP_SECRET_TOK" not in redacted
+
+        rfd_rp = _load_module_from_path("_test_rfd_smoke_fail", "docker/rfdiffusion/run_pipeline.py")
+        smoke_path = tmp_path / "rfd_smoke.json"
+        monkeypatch.setattr(rfd_rp, "SMOKE_RESULTS_PATH", str(smoke_path))
+        monkeypatch.setenv("JOB_ID", "job-rfd-1")
+        rfd_rp._write_smoke_failure(
+            "compute",
+            "download",
+            "download failed https://s.example/a?token=SECRET123",
+            runtime_seconds=17,
+        )
+        data = json.loads(smoke_path.read_text(encoding="utf-8"))
+        assert data["provider_job_id"] == "job-rfd-1"
+        assert data["runtime_seconds"] == 17
+        assert "SECRET123" not in data["error"]["detail"]
+
+        bg_rp = _load_module_from_path("_test_bg_smoke_fail", "docker/boltzgen/run_pipeline.py")
+        bg_smoke = tmp_path / "bg_smoke.json"
+        monkeypatch.setattr(bg_rp, "SMOKE_RESULTS_PATH", str(bg_smoke))
+        monkeypatch.setenv("JOB_ID", "job-bg-1")
+        bg_rp._write_smoke_failure(
+            "compute",
+            "download",
+            "failed https://s.example/b?token=SECRET999",
+            runtime_seconds=23,
+        )
+        bg_data = json.loads(bg_smoke.read_text(encoding="utf-8"))
+        assert bg_data["provider_job_id"] == "job-bg-1"
+        assert bg_data["runtime_seconds"] == 23
+        assert "SECRET999" not in bg_data["error"]["detail"]
+
+        # Heartbeat URL strips query/fragment and no-ops on empty webhook_url
+        posted_urls: list[str] = []
+
+        def _fake_post(url, **_kw):
+            posted_urls.append(url)
+            return SimpleNamespace(status_code=200)
+
+        monkeypatch.setattr(bg_rp.requests, "post", _fake_post)
+        bg_rp.send_heartbeat("", "j1", "running")
+        assert posted_urls == []
+        bg_rp.send_heartbeat("https://hub.example/webhooks/modal/tok?secret=1#frag", "j1", "running")
+        assert posted_urls == ["https://hub.example/webhooks/heartbeat"]
 
     def test_bindcraft_post_webhook_guards_empty_url_and_writes_outcome(self, tmp_path, monkeypatch):
         bc_rp = _load_module_from_path("_test_bc_rp", "docker/bindcraft/run_pipeline.py")
@@ -580,7 +779,7 @@ class TestAll18ModalWrappers:
             assert _fn_dump(rel) == baseline, f"_start_beat AST drift in {rel}"
 
     @pytest.mark.parametrize("rel", _ALL_18_MODAL_APPS)
-    def test_wrapper_helpers_redact_and_reject_stale_smoke(self, rel, tmp_path, monkeypatch):
+    def test_wrapper_helpers_redact_and_reject_stale_smoke(self, rel):
         mod = _load_module_from_path(f"_modal_{rel.replace('/', '_').replace('.', '_')}", rel)
 
         redacted = mod._redact_webhook_url("https://hub.example/webhooks/modal/secret-token?sig=abc")
@@ -588,56 +787,125 @@ class TestAll18ModalWrappers:
         assert "sig=abc" not in redacted
         assert redacted == "https://hub.example/webhooks/modal/***"
 
-        stale = tmp_path / "smoke_results.json"
-        stale.write_text(json.dumps({"status": "COMPLETED", "provider_job_id": "other-job"}), encoding="utf-8")
-        real_open = open
-
-        def _fake_open(path, *args, **kwargs):
-            if str(path) == "/tmp/smoke_results.json":
-                return real_open(stale, *args, **kwargs)
-            return real_open(path, *args, **kwargs)
-
-        monkeypatch.setattr("builtins.open", _fake_open)
-        loaded = mod._load_and_verify_smoke_result("expected-job")
+        stale_payload = {"status": "COMPLETED", "provider_job_id": "other-job"}
+        loaded = mod._verify_smoke_result(stale_payload, "expected-job")
         assert loaded is not None
         assert loaded["status"] == "FAILED"
         assert loaded["error"]["check"] == "stale_smoke_result"
 
-    def test_run_pipeline_with_timeout_kills_process_and_returns_124(self):
-        mod = _load_module_from_path("_modal_af2_timeout", "tools/af2/modal_app.py")
-        rc, timed_out = mod._run_pipeline_with_timeout(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            dict(),
-            timeout_s=0.15,
-            grace_s=1,
+        ok_payload = {"status": "COMPLETED", "provider_job_id": "expected-job"}
+        assert mod._verify_smoke_result(ok_payload, "expected-job") == ok_payload
+
+        # Every wrapper must reserve at least 120s below _MAX_SESSION_S and anchor t0 before _start_beat.
+        src = (_REPO / rel).read_text(encoding="utf-8")
+        assert "_MAX_SESSION_S - 120" in src, f"{rel} missing 120s timeout margin"
+        assert "t0 = time.monotonic()" in src, f"{rel} missing monotonic t0 anchor"
+        assert src.index("t0 = time.monotonic()") < src.index("_start_beat(env)"), (
+            f"{rel} must anchor t0 before _start_beat(env)"
         )
+
+    def test_wait_with_timeout_kills_process_and_deducts_started_at(self):
+        import time
+
+        mod = _load_module_from_path("_modal_af2_timeout", "tools/af2/modal_app.py")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        rc, timed_out = mod._wait_with_timeout(proc, timeout=0.15, grace_s=1)
         assert rc == 124
         assert timed_out is True
+
+        # started_at deducts elapsed time since container entry
+        seen_timeouts: list[float] = []
+
+        class _FakeProc:
+            pid = 12345
+
+            def wait(self, timeout=None):
+                seen_timeouts.append(timeout)
+                return 0
+
+        rc2, to2 = mod._wait_with_timeout(
+            _FakeProc(), timeout=300, started_at=time.monotonic() - 10.0, grace_s=1
+        )
+        assert (rc2, to2) == (0, False)
+        assert 285.0 <= seen_timeouts[0] <= 291.0
+
+    def test_terminate_process_group_escalates_sigkill_for_surviving_grandchild(self, monkeypatch):
+        import signal as _sig
+
+        mod = _load_module_from_path("_modal_af2_pgkill", "tools/af2/modal_app.py")
+        signals_sent: list[int] = []
+        alive_checks = {"n": 0}
+
+        class _ExitedParentProc:
+            pid = 99999
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        def _fake_killpg(proc, sig):
+            signals_sent.append(sig)
+
+        kill_sig = getattr(_sig, "SIGKILL", None)
+
+        def _fake_alive(_pgid):
+            alive_checks["n"] += 1
+            # Stay alive until SIGKILL escalation is sent.
+            return kill_sig not in signals_sent
+
+        monkeypatch.setattr(mod, "_kill_process_group", _fake_killpg)
+        monkeypatch.setattr(mod, "_process_group_alive", _fake_alive)
+        mod._terminate_process_group(_ExitedParentProc(), grace_s=0.05)
+        assert signals_sent == [_sig.SIGTERM, kill_sig]
 
     def test_germinal_modal_app_defaults_job_tier_to_vhh(self):
         mod = _load_module_from_path("_modal_germinal_tier", "tools/germinal/modal_app.py")
         env = mod._build_run_env({"job_id": "g-1"})
         assert env["JOB_TIER"] == "vhh"
 
-    def test_esmfold2_aggregate_handles_nonzero_exit_and_timeouts(self):
+    def test_esmfold2_aggregate_handles_nonzero_exit_missing_smoke_and_mixed_timeouts(self):
         from tools.esmfold2_design.modal_app import _aggregate
 
         timed_out_child = {
             "exit_code": 124,
             "timed_out": True,
-            "runtime_seconds": 5370,
+            "runtime_seconds": 5280,
             "raw_tgz_volume_path": "/raw/seed0_j1.tgz",
             "smoke_result": {
                 "status": "FAILED",
-                "runtime_seconds": 5370,
+                "runtime_seconds": 5280,
                 "error": {"bucket": "modal_timeout", "check": "subprocess_timeout", "detail": "timed out"},
             },
         }
         all_to = _aggregate([(0, timed_out_child), (1, timed_out_child)], [], {"job_id": "j1", "tier": "design"})
         assert all_to["timed_out"] is True
         assert all_to["exit_code"] == 124
-        assert all_to["smoke_result"]["runtime_seconds"] == 10740
+        assert all_to["smoke_result"]["runtime_seconds"] == 10560
         assert all_to["smoke_result"]["error"]["bucket"] == "modal_timeout"
+
+        # Mixed timeout: seed 0 timed out in _run_one_seed, seed 1 timed out in _gather_children.
+        mixed_to = _aggregate(
+            [(0, timed_out_child)],
+            [(1, "no result within the orchestrator's 6000s child budget (TimeoutError)")],
+            {"job_id": "j-mixto", "tier": "design"},
+        )
+        assert mixed_to["timed_out"] is True
+        assert mixed_to["exit_code"] == 124
+
+        # Child with smoke_result=None must be treated as failed, not succeeded.
+        empty_child = {"exit_code": 0, "timed_out": False, "runtime_seconds": 90, "smoke_result": None}
+        all_empty = _aggregate([(0, empty_child)], [], {"job_id": "j-empty", "tier": "design"})
+        assert all_empty["exit_code"] == 1
+        assert all_empty["timed_out"] is False
+        assert all_empty["smoke_result"]["seeds_succeeded"] == 0
+        assert all_empty["smoke_result"]["seeds_failed"] == 1
+        assert all_empty["smoke_result"]["runtime_seconds"] == 90
 
         good_child = {
             "exit_code": 0,
@@ -657,7 +925,9 @@ class TestAll18ModalWrappers:
         }
         mixed = _aggregate([(0, good_child), (1, timed_out_child)], [], {"job_id": "j2", "tier": "design"})
         assert mixed["exit_code"] == 0
+        assert mixed["timed_out"] is False
+        assert mixed["runtime_seconds"] == 5880
         assert mixed["smoke_result"]["seeds_succeeded"] == 1
         assert mixed["smoke_result"]["seeds_failed"] == 1
-        assert mixed["smoke_result"]["runtime_seconds"] == 5970
-        assert mixed["smoke_result"]["wall_clock_seconds"] == 5370
+        assert mixed["smoke_result"]["runtime_seconds"] == 5880
+        assert mixed["smoke_result"]["wall_clock_seconds"] == 5280

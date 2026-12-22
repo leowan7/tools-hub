@@ -1185,11 +1185,11 @@ def format_hotspot_selection(
         raise NumberingError(
             f"invalid label_asym_id {label_asym_id!r} for RFD4 condition spec"
         )
-    if isinstance(label_seq_id, bool) or not isinstance(label_seq_id, int):
+    if isinstance(label_seq_id, bool) or not isinstance(label_seq_id, int) or label_seq_id <= 0:
         raise NumberingError(
             f"invalid label_seq_id {label_seq_id!r} for RFD4 condition spec"
         )
-    if not atom_names:
+    if not atom_names or isinstance(atom_names, (str, bytes)):
         raise NumberingError("a hotspot selection needs at least one atom name")
     for atom_name in atom_names:
         if not isinstance(atom_name, str) or not _SAFE_LABEL_ATOM_RE.fullmatch(atom_name):

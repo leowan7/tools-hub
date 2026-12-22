@@ -435,6 +435,9 @@ def _write_result(payload: dict[str, Any]) -> None:
         logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
+_RUN_START_TS: float | None = None
+
+
 def _fail(
     bucket: str,
     check: str,
@@ -450,6 +453,8 @@ def _fail(
         "tier": os.environ.get("JOB_TIER", ""),
         "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is None and _RUN_START_TS is not None and bucket != "preflight":
+        runtime_seconds = int(time.time() - _RUN_START_TS)
     if runtime_seconds is not None:
         payload["runtime_seconds"] = int(runtime_seconds)
     _write_result(payload)
@@ -577,7 +582,9 @@ def resolve_input_pdb(payload: dict[str, Any], workdir: Path) -> Path:
                     if chunk:
                         fh.write(chunk)
     except Exception as exc:
-        _fail("input", "download", f"PDB download failed: {exc}")
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP {status}" if status is not None else type(exc).__name__
+        _fail("input", "download", f"PDB download failed: {reason}")
     if not dest.is_file() or dest.stat().st_size < 100:
         _fail("input", "download", "downloaded PDB is empty or tiny")
     return dest
@@ -686,6 +693,7 @@ def run_mpnn(
         )
     logger.info("mpnn cmd: %s", " ".join(cmd))
     sub_env = {k: v for k, v in os.environ.items() if k not in _MPNN_SECRET_ENV_KEYS}
+    mpnn_start = time.time()
     try:
         result = subprocess.run(
             cmd,
@@ -696,15 +704,23 @@ def run_mpnn(
             env=sub_env,
         )
     except subprocess.TimeoutExpired as exc:
-        _fail("tool-invocation", "timeout", f"MPNN exceeded 9 min: {exc}")
+        elapsed_s = int(time.time() - (_RUN_START_TS if _RUN_START_TS is not None else mpnn_start))
+        _fail(
+            "tool-invocation",
+            "timeout",
+            f"MPNN exceeded 9 min: {exc}",
+            runtime_seconds=elapsed_s,
+        )
         return out_dir  # unreachable
 
     if result.returncode != 0:
         tail = (result.stderr or "")[-1500:]
+        elapsed_s = int(time.time() - (_RUN_START_TS if _RUN_START_TS is not None else mpnn_start))
         _fail(
             "tool-invocation",
             "exit",
             f"MPNN exited {result.returncode}: ...{tail}",
+            runtime_seconds=elapsed_s,
         )
 
     logger.info("mpnn exit 0")
@@ -1235,7 +1251,9 @@ def _archive_raw(work_dir: Path) -> None:
 
 
 def main() -> None:
+    global _RUN_START_TS
     start = time.time()
+    _RUN_START_TS = start
     payload = parse_payload()
     preflight(payload)
 

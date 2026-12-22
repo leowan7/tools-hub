@@ -49,6 +49,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from glob import glob
 from pathlib import Path
@@ -319,11 +320,15 @@ def send_heartbeat(
             tools-hub gates it server-side via JOB_TOKEN and projects it to
             a fixed schema, so a malformed candidate is dropped silently.
     """
+    if not webhook_url:
+        return
     # Derive heartbeat URL safely using urllib rather than brittle string replace
     from urllib.parse import urlparse, urlunparse
     parsed = urlparse(webhook_url)
     heartbeat_path = "/webhooks/heartbeat"
-    heartbeat_url = urlunparse(parsed._replace(path=heartbeat_path))
+    heartbeat_url = urlunparse(
+        parsed._replace(path=heartbeat_path, params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -517,6 +522,7 @@ def _redact_url(url: str) -> str:
 
 def _redact_text(text: str) -> str:
     cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
     return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
 
 
@@ -976,7 +982,7 @@ def _smoke_failure(
     """Build a Layer 2 / Layer 3 structured failure dict."""
     out: dict = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": str(detail)[:2000]},
+        "error": {"bucket": bucket, "check": check, "detail": _redact_text(str(detail))[:2000]},
         "output": {"candidates": []},
         "tier": tier,
         "provider_job_id": os.environ.get("JOB_ID", ""),
@@ -1452,7 +1458,7 @@ def run_smoke_tier(
     except Exception as exc:  # noqa: BLE001 — network/HTTP failure is a clean report
         return _finish("FAILED", error={
             "bucket": "preflight", "check": "target_download",
-            "detail": str(exc)[:2000]})
+            "detail": _redact_text(str(exc))[:2000]})
     diagnostics["target_bytes"] = os.path.getsize(target_pdb)
 
     # ----- Settings -----
@@ -1697,6 +1703,7 @@ def main():
     tier = job_payload.get("tier", "")
     if tier in SMOKE_TIERS:
         preflight(job_payload)
+        smoke_start = time.time()
         smoke_work_dir = tempfile.mkdtemp(prefix="bindcraft_smoke_")
         try:
             result = run_smoke_tier(
@@ -1707,10 +1714,19 @@ def main():
                            or job_payload.get("input_presigned_url") or ""),
             )
         except Exception as exc:  # noqa: BLE001 — the report is the deliverable
-            logger.exception("Smoke tier raised")
+            safe_exc = _redact_text(str(exc))
+            logger.error(
+                "Smoke tier raised: %s\n%s",
+                safe_exc,
+                _redact_text(traceback.format_exc()),
+            )
             result = _smoke_failure(
-                "tool-invocation", "unhandled_exception",
-                f"{type(exc).__name__}: {exc}", tier)
+                "tool-invocation",
+                "unhandled_exception",
+                f"{type(exc).__name__}: {safe_exc}",
+                tier,
+                runtime_seconds=int(time.time() - smoke_start),
+            )
         finally:
             # Archive before the rmtree, same contract as the legacy path: the
             # tree of a run that accepted nothing is the tree you most need.
