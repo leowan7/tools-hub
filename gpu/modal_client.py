@@ -195,6 +195,11 @@ PRESET_CAPS: Dict[tuple[str, str], int] = {
     # 40-trajectory cap at ~480 s a trajectory, not measured -- no Germinal run
     # has executed on this account as of 2026-12-16.
     ("germinal", "vhh"):           21600,
+    # Mosaic differentiable minibinder design: slug "mosaic" ->
+    # ``ranomics-mosaic-prod``. Matches _MAX_SESSION_S = 3600 in
+    # tools/mosaic/modal_app.py (provisional until Rung 2 to 3 timing).
+    ("mosaic", "single_target"):    3600,
+    ("mosaic", "contrastive"):      3600,
     # Atomic primitives.
     # D1 MPNN: slug "mpnn" matches the tools-hub adapter; the Modal app
     # is named ``ranomics-mpnn-prod`` per the ``ranomics-<slug>-prod``
@@ -697,6 +702,10 @@ class ModalClient:
         The dict is constructed via ``ToolPayload`` from the shared
         contracts module so both sides validate against the same schema.
         """
+        extra_kwargs: Dict[str, Any] = {}
+        counter_url = inputs.get("_counter_target_presigned_url", "")
+        if counter_url:
+            extra_kwargs["counter_target_presigned_url"] = counter_url
         payload = ToolPayload(
             job_id=job_id,
             job_token=job_token,
@@ -708,6 +717,7 @@ class ModalClient:
             input_pdb_url=inputs.get("_input_pdb_url", ""),
             upload_urls_endpoint=inputs.get("_upload_urls_endpoint", ""),
             total_budget_hours=inputs.get("_total_budget_hours", 4),
+            **extra_kwargs,
         )
         return payload.model_dump()
 

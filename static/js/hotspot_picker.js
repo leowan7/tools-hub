@@ -100,6 +100,87 @@
     }).join(',');
   }
 
+  // --- rich single-chain token mode (opt-in, default OFF) ----------------
+  //
+  // Mirrors tools/mosaic/run_pipeline.py::parse_hotspot_specs (all 5 string
+  // branches): bare ints ("54", "52A", "-5"), colon-qualified ("A:54",
+  // "A:L54", "A:LEU54", "A:L52A"), 1-letter chain + 3-letter AA ("ALEU54",
+  // "ATYR52A", "AMSE10"), 3-letter AA ("LEU54"), and 1-letter chain ("A54").
+  // When opts.preserveRichTokens is true, typed rich tokens survive clicks
+  // and highlight in the viewer (when on the target chain), while clicking an
+  // unselected residue appends a bare residue number (plus insertion code).
+  var _AA3_CODES = {
+    ALA: 1, ARG: 1, ASN: 1, ASP: 1, CYS: 1,
+    GLN: 1, GLU: 1, GLY: 1, HIS: 1, ILE: 1,
+    LEU: 1, LYS: 1, MET: 1, PHE: 1, PRO: 1,
+    SER: 1, THR: 1, TRP: 1, TYR: 1, VAL: 1,
+    MSE: 1,
+  };
+  var _AA1_CODES = 'ARNDCQEGHILKMFPSTWYV';
+  var _RICH_BARE_RE = /^(-?\d+)([A-Za-z])?$/;
+  var _RICH_COLON_CHAIN_RE = /^[A-Za-z0-9]{1,4}$/;
+  var _RICH_COLON_REST_RE = /^(?:([A-Za-z]{3})|([A-Za-z]))?(-?\d+)([A-Za-z])?$/;
+  var _RICH_CH_RES3_RE = /^([A-Za-z])([A-Za-z]{3})(-?\d+)([A-Za-z])?$/;
+  var _RICH_RES3_RE = /^([A-Za-z]{3})(-?\d+)([A-Za-z])?$/;
+  var _RICH_CH_RE = /^([A-Za-z])(-?\d+)([A-Za-z])?$/;
+
+  function _parseOneRichToken(tok) {
+    var m = _RICH_BARE_RE.exec(tok);
+    if (m) {
+      return { raw: tok, chain: null, resno: parseInt(m[1], 10), icode: (m[2] || '').toUpperCase() };
+    }
+    var colonIdx = tok.indexOf(':');
+    if (colonIdx >= 0) {
+      var ch = tok.slice(0, colonIdx).trim();
+      var rest = tok.slice(colonIdx + 1).trim();
+      if (_RICH_COLON_CHAIN_RE.test(ch)) {
+        m = _RICH_COLON_REST_RE.exec(rest);
+        if (m &&
+            (!m[1] || _AA3_CODES[m[1].toUpperCase()]) &&
+            (!m[2] || _AA1_CODES.indexOf(m[2].toUpperCase()) !== -1)) {
+          return { raw: tok, chain: ch, resno: parseInt(m[3], 10), icode: (m[4] || '').toUpperCase() };
+        }
+      }
+      return { raw: tok, chain: null, resno: null, icode: '' };
+    }
+    m = _RICH_CH_RES3_RE.exec(tok);
+    if (m && _AA3_CODES[m[2].toUpperCase()]) {
+      return { raw: tok, chain: m[1], resno: parseInt(m[3], 10), icode: (m[4] || '').toUpperCase() };
+    }
+    m = _RICH_RES3_RE.exec(tok);
+    if (m && _AA3_CODES[m[1].toUpperCase()]) {
+      return { raw: tok, chain: null, resno: parseInt(m[2], 10), icode: (m[3] || '').toUpperCase() };
+    }
+    m = _RICH_CH_RE.exec(tok);
+    if (m) {
+      return { raw: tok, chain: m[1], resno: parseInt(m[2], 10), icode: (m[3] || '').toUpperCase() };
+    }
+    return { raw: tok, chain: null, resno: null, icode: '' };
+  }
+
+  function parseRichHotspots(text) {
+    if (!text) return [];
+    var out = [];
+    var seen = Object.create(null);
+    var parts = String(text).split(/[,\s]+/);
+    for (var i = 0; i < parts.length; i++) {
+      var tok = parts[i].trim();
+      if (!tok) continue;
+      var parsed = _parseOneRichToken(tok);
+      var key = parsed.resno === null
+        ? ('raw:' + tok)
+        : ((parsed.chain || '') + ':' + parsed.resno + '^' + parsed.icode);
+      if (seen[key]) continue;
+      seen[key] = true;
+      out.push(parsed);
+    }
+    return out;
+  }
+
+  function formatRichHotspots(list) {
+    return list.map(function (t) { return t.raw; }).join(',');
+  }
+
   function HotspotPicker(opts) {
     this.pdbInput = document.getElementById(opts.pdbInputId);
     this.hotspotInput = document.getElementById(opts.hotspotInputId);
@@ -111,6 +192,9 @@
     // Opt-in: emit "A45" tokens and support a multi-chain target chain field
     // ("A B C"). Off by default so every existing caller is untouched.
     this.chainPrefixed = !!opts.chainPrefixed;
+    // Opt-in: preserve rich single-chain tokens (e.g. "A:L54", "LEU54", "52A")
+    // across clicks while still emitting bare ints for newly clicked residues.
+    this.preserveRichTokens = !!opts.preserveRichTokens;
 
     this.stage = null;
     this.component = null;
@@ -261,7 +345,8 @@
           if (expected.length && chain && expected.indexOf(chain) === -1) {
             return;
           }
-          self._toggleResidue(atom.resno, chain);
+          var inscode = (atom.inscode || '').trim().toUpperCase();
+          self._toggleResidue(atom.resno, chain, inscode);
         });
       }
 
@@ -294,10 +379,25 @@
 
   HotspotPicker.prototype._hotspotSel = function () {
     if (!this.chainPrefixed) {
-      var resnos = parseHotspots(this.hotspotInput.value);
-      if (!resnos.length) return null;
       var chain = this._chain();
       var chainSuffix = chain ? (' and :' + chain) : '';
+      if (this.preserveRichTokens) {
+        var rich = parseRichHotspots(this.hotspotInput.value);
+        var exprs = [];
+        var seenSel = Object.create(null);
+        for (var i = 0; i < rich.length; i++) {
+          if (rich[i].resno === null) continue;
+          if (chain && rich[i].chain && rich[i].chain !== chain) continue;
+          var expr = rich[i].icode ? (rich[i].resno + '^' + rich[i].icode) : String(rich[i].resno);
+          if (seenSel[expr]) continue;
+          seenSel[expr] = true;
+          exprs.push(expr);
+        }
+        if (!exprs.length) return null;
+        return '(' + exprs.join(' or ') + ')' + chainSuffix;
+      }
+      var resnos = parseHotspots(this.hotspotInput.value);
+      if (!resnos.length) return null;
       // NGL selection language: "(10 or 12 or 54) and :A"
       return '(' + resnos.join(' or ') + ')' + chainSuffix;
     }
@@ -345,8 +445,28 @@
     }
   };
 
-  HotspotPicker.prototype._toggleResidue = function (resno, chain) {
+  HotspotPicker.prototype._toggleResidue = function (resno, chain, inscode) {
     if (!this.chainPrefixed) {
+      if (this.preserveRichTokens) {
+        var rich = parseRichHotspots(this.hotspotInput.value);
+        var ic = (inscode || '').trim().toUpperCase();
+        var activeChain = chain || this._chain();
+        var found = -1;
+        for (var r = 0; r < rich.length; r++) {
+          if (rich[r].resno === resno && (rich[r].icode || '') === ic &&
+              (!rich[r].chain || !activeChain || rich[r].chain === activeChain)) {
+            found = r;
+            break;
+          }
+        }
+        if (found >= 0) {
+          rich.splice(found, 1);
+        } else {
+          rich.push({ raw: String(resno) + ic, chain: null, resno: resno, icode: ic });
+        }
+        this._setHotspots(rich);
+        return;
+      }
       var current = parseHotspots(this.hotspotInput.value);
       var idx = current.indexOf(resno);
       if (idx >= 0) {
@@ -379,7 +499,7 @@
   HotspotPicker.prototype._setHotspots = function (list) {
     this.hotspotInput.value = this.chainPrefixed
       ? formatHotspotTokens(list)
-      : formatHotspots(list);
+      : (this.preserveRichTokens ? formatRichHotspots(list) : formatHotspots(list));
     // Fire an input event so any other listeners stay in sync.
     var evt;
     try {
@@ -404,5 +524,7 @@
     formatHotspots: formatHotspots,
     parseHotspotTokens: parseHotspotTokens,
     formatHotspotTokens: formatHotspotTokens,
+    parseRichHotspots: parseRichHotspots,
+    formatRichHotspots: formatRichHotspots,
   };
 })();

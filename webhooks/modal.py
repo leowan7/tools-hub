@@ -549,11 +549,15 @@ def _sanitize_candidate(cand: dict) -> dict | None:
     target_numbering = (
         raw_numbering if raw_numbering in ("input", "upstream", "n/a") else None)
 
+    counter_pdb_key = cand.get("counter_pdb_key")
     return {
         "rank": rank,
         "name": str(name)[:64] if name else None,
         "pdb_key": str(pdb_key)[:256] if pdb_key else None,
+        "counter_pdb_key": str(counter_pdb_key)[:256] if counter_pdb_key else None,
         "iptm": _num(cand.get("iptm")),
+        "counter_iptm": _num(cand.get("counter_iptm")),
+        "selectivity_iptm_delta": _num(cand.get("selectivity_iptm_delta")),
         "ptm": _num(cand.get("ptm")),
         "plddt": _num(cand.get("plddt")),
         "complex_plddt": _num(cand.get("complex_plddt")),

@@ -1389,6 +1389,10 @@ def _effective_scaling_value(spec: ToolSpec, params: Mapping[str, object]) -> fl
         n_masked = _iggm_mask_count(params)
         if n_masked > 0:
             return raw * n_masked
+    if spec.slug == "mosaic" and str(params.get("preset") or "").strip().lower() == "contrastive":
+        # Mode B evaluates both target and counter-target complexes in each
+        # gradient step and final prediction (~2x compute per design).
+        return raw * 2.0
     return raw
 
 

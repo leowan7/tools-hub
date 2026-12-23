@@ -798,3 +798,254 @@ class TestLicenseAndVolumeHygiene:
         assert "escalante-bio/mosaic" in mosaic_meta.github_url
         assert "zenodo" in mosaic_meta.paper_url.lower()
         assert mosaic_meta.about["what_it_is"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Canonical candidate schema, ranking, heartbeat & uploads
+# ---------------------------------------------------------------------------
+
+
+class TestCanonicalCandidatesAndUploads:
+    def _conf(self, iptm: float, plddt: float = 0.88, bt_pae: float = 4.0, tb_pae: float = 4.4):
+        return {
+            "iptm": iptm,
+            "mean_binder_plddt": plddt,
+            "mean_complex_plddt": plddt - 0.02,
+            "mean_bt_pae": bt_pae,
+            "mean_tb_pae": tb_pae,
+            "plddt_per_residue": [0.85, 0.90, 0.88],
+        }
+
+    def test_build_candidate_record_scales_plddt_and_drops_per_residue_bloat(self):
+        cand = mp.build_candidate_record(
+            design_id="mosaic_design_000",
+            seed=42,
+            binder_length=65,
+            binder_sequence="A" * 65,
+            on_conf=self._conf(0.842, 0.913, 4.0, 4.4),
+            counter_conf=self._conf(0.145, 0.61, 24.0, 25.6),
+            pdb_key="designs/mosaic_design_000_on_target.cif",
+            counter_pdb_key="designs/mosaic_design_000_counter_target.cif",
+            pdb_download_key="designs/mosaic_design_000_on_target.pdb",
+            counter_pdb_download_key="designs/mosaic_design_000_counter_target.pdb",
+        )
+        assert cand["sequence"] == "A" * 65
+        assert cand["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert cand["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert "plddt_per_residue" not in cand
+        assert "on_target" not in cand
+        assert cand["scores"]["ipTM"] == pytest.approx(0.842)
+        assert cand["scores"]["pLDDT"] == pytest.approx(91.3)
+        assert cand["scores"]["i_pae"] == pytest.approx(4.2)
+        assert cand["scores"]["counter_ipTM"] == pytest.approx(0.145)
+        assert cand["scores"]["selectivity_iptm_delta"] == pytest.approx(0.697)
+
+        hb = mp.build_heartbeat_candidate(cand, interim_rank=1)
+        assert hb["rank"] == 1
+        assert hb["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert hb["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert hb["iptm"] == pytest.approx(0.842)
+        assert hb["plddt"] == pytest.approx(91.3)
+        assert hb["i_pae"] == pytest.approx(4.2)
+        assert hb["counter_iptm"] == pytest.approx(0.145)
+        assert hb["selectivity_iptm_delta"] == pytest.approx(0.697)
+
+    def test_rank_candidates_single_target_and_contrastive_tiered(self):
+        c1 = mp.build_candidate_record(
+            design_id="d_weak_high_delta",
+            seed=1,
+            binder_length=65,
+            binder_sequence="G" * 65,
+            on_conf=self._conf(0.40, 0.80, 9.0, 9.0),
+            counter_conf=self._conf(0.02, 0.50, 28.0, 28.0),  # delta = +0.38, but on < 0.50
+        )
+        c2 = mp.build_candidate_record(
+            design_id="d_strong_mod_delta",
+            seed=2,
+            binder_length=65,
+            binder_sequence="L" * 65,
+            on_conf=self._conf(0.85, 0.90, 4.0, 4.0),
+            counter_conf=self._conf(0.55, 0.80, 12.0, 12.0),  # delta = +0.30, on >= 0.50
+        )
+        c3 = mp.build_candidate_record(
+            design_id="d_strong_best_delta",
+            seed=3,
+            binder_length=65,
+            binder_sequence="V" * 65,
+            on_conf=self._conf(0.80, 0.89, 5.0, 5.0),
+            counter_conf=self._conf(0.15, 0.65, 22.0, 22.0),  # delta = +0.65, on >= 0.50
+        )
+
+        ranked_b = mp.rank_candidates([c1, c2, c3], mode="contrastive")
+        assert [c["name"] for c in ranked_b] == [
+            "d_strong_best_delta",
+            "d_strong_mod_delta",
+            "d_weak_high_delta",
+        ]
+        assert [c["rank"] for c in ranked_b] == [1, 2, 3]
+
+        ranked_a = mp.rank_candidates([c1, c2, c3], mode="single_target")
+        assert [c["name"] for c in ranked_a] == [
+            "d_strong_mod_delta",
+            "d_strong_best_delta",
+            "d_weak_high_delta",
+        ]
+
+    def test_validate_batch_non_degenerate_supports_canonical_candidates(self):
+        dup = [
+            mp.build_candidate_record(
+                design_id=f"d{i}",
+                seed=i,
+                binder_length=20,
+                binder_sequence="A" * 20,
+                on_conf=self._conf(0.75, 0.85),
+            )
+            for i in range(3)
+        ]
+        with pytest.raises(ValueError, match="exact same sequence"):
+            mp.validate_batch_non_degenerate(dup)
+
+    def test_upload_design_artifacts_uploads_dual_cif_and_pdb_and_tracks_failures(
+        self, tmp_path, monkeypatch
+    ):
+        design_dir = tmp_path / "mosaic_design_000"
+        design_dir.mkdir()
+        (design_dir / "on_target.cif").write_text("data_on\n", encoding="utf-8")
+        (design_dir / "on_target.pdb").write_text("ATOM on\n", encoding="utf-8")
+        (design_dir / "counter_target.cif").write_text("data_cnt\n", encoding="utf-8")
+        (design_dir / "counter_target.pdb").write_text("ATOM cnt\n", encoding="utf-8")
+
+        uploaded: list[tuple[str, str]] = []
+
+        def fake_request_urls(_endpoint, _token, filenames):
+            # Omit counter_target.pdb to verify failed_uploads tracking
+            return {f: f"https://upload.invalid/{f}" for f in filenames if not f.endswith("counter_target.pdb")}
+
+        def fake_upload_file(url, data, content_type):
+            uploaded.append((url, content_type))
+
+        monkeypatch.setattr(mp, "request_upload_urls", fake_request_urls)
+        monkeypatch.setattr(mp, "upload_file", fake_upload_file)
+
+        keys, failed = mp._upload_design_artifacts(
+            "mosaic_design_000",
+            design_dir,
+            mode="contrastive",
+            upload_endpoint="https://hub.invalid/upload",
+            job_token="tok",
+        )
+        assert keys["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert keys["pdb_download_key"] == "designs/mosaic_design_000_on_target.pdb"
+        assert keys["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert "counter_pdb_download_key" not in keys
+        assert failed == ["mosaic_design_000_counter_target.pdb"]
+        assert len(uploaded) == 3
+
+    def test_heartbeat_strips_query_and_redacts_errors(self, monkeypatch, caplog):
+        posted: list[str] = []
+
+        def fake_post(url, **_kw):
+            posted.append(url)
+            return type("R", (), {"status_code": 200})()
+
+        monkeypatch.setattr(mp.requests, "post", fake_post)
+        mp.send_heartbeat(
+            "https://hub.example/webhooks/modal/job-1/tok;p=1?secret=LEAK123#frag",
+            "job-1",
+            "running",
+        )
+        assert posted == ["https://hub.example/webhooks/heartbeat"]
+
+        def fail_post(url, **_kw):
+            raise RuntimeError(
+                "POST failed https://hub.example/webhooks/modal/job-1/SECRET_TOK?sig=SECRET_SIG Bearer TOP_SECRET"
+            )
+
+        monkeypatch.setattr(mp.requests, "post", fail_post)
+        with caplog.at_level("WARNING"):
+            mp.send_heartbeat("https://hub.example/webhooks/modal/job-1/tok", "job-1", "running")
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SECRET_TOK" not in joined
+        assert "SECRET_SIG" not in joined
+        assert "TOP_SECRET" not in joined
+
+    def test_upload_artifacts_and_fail_redact_presigned_tokens(self, tmp_path, monkeypatch, caplog):
+        design_dir = tmp_path / "mosaic_design_000"
+        design_dir.mkdir()
+        (design_dir / "on_target.cif").write_text("data_on\n", encoding="utf-8")
+
+        secret_url = "https://storage.example/upload/file.cif?token=SUPER_SECRET_UPLOAD_TOK"
+
+        monkeypatch.setattr(
+            mp,
+            "request_upload_urls",
+            lambda _ep, _tok, fnames: {f: secret_url for f in fnames},
+        )
+
+        def boom_upload(_url, _data, _ct):
+            raise RuntimeError(f"PUT failed for {secret_url} with Bearer BEARER_SECRET_XYZ")
+
+        monkeypatch.setattr(mp, "upload_file", boom_upload)
+        with caplog.at_level("WARNING"):
+            keys, failed = mp._upload_design_artifacts(
+                "mosaic_design_000",
+                design_dir,
+                mode="single_target",
+                upload_endpoint="https://hub.invalid/upload",
+                job_token="tok",
+            )
+        assert keys == {}
+        assert failed == ["mosaic_design_000_on_target.cif"]
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SUPER_SECRET_UPLOAD_TOK" not in joined
+        assert "BEARER_SECRET_XYZ" not in joined
+
+        smoke_file = tmp_path / "smoke.json"
+        monkeypatch.setattr(mp, "SMOKE_RESULTS_PATH", str(smoke_file))
+        monkeypatch.setenv("JOB_TOKEN", "ENV_JOB_SECRET_987654")
+        with pytest.raises(SystemExit):
+            mp._fail(
+                "pipeline",
+                "boom",
+                (
+                    f"line1 {secret_url}\n"
+                    "line2 https://tools.ranomics.com/webhooks/modal/job-123/PATH_WEBHOOK_SECRET\n"
+                    "line3 https://tools.ranomics.com/api/upload-urls/job-123/PATH_UPLOAD_SECRET\n"
+                    "line4 https://user:PASS_SECRET@proxy.example/path\n"
+                    "line5 ftp://storage.example/obj?token=FTP_QUERY_SECRET\n"
+                    "line6 Bearer BEARER_SECRET_XYZ env=ENV_JOB_SECRET_987654"
+                ),
+            )
+        smoke_text = smoke_file.read_text(encoding="utf-8")
+        for secret in (
+            "SUPER_SECRET_UPLOAD_TOK",
+            "PATH_WEBHOOK_SECRET",
+            "PATH_UPLOAD_SECRET",
+            "PASS_SECRET",
+            "FTP_QUERY_SECRET",
+            "BEARER_SECRET_XYZ",
+            "ENV_JOB_SECRET_987654",
+        ):
+            assert secret not in smoke_text
+
+        # Direct _redact_text edge cases: None, non-string, and detail length cap.
+        assert mp._redact_text(None) == ""
+        assert mp._redact_text(42) == "42"
+        assert "/webhooks/modal/job-1/***" in mp._redact_text(
+            "https://hub.example/webhooks/modal/job-1/SECRET_A"
+        )
+        assert "/api/upload-urls/job-1/***" in mp._redact_text(
+            "https://hub.example/api/upload-urls/job-1/SECRET_B"
+        )
+        with pytest.raises(ValueError) as excinfo:
+            mp._validate_http_url("ftp://storage.example/obj?token=RAW_FTP_TOK", "input_presigned_url")
+        assert "RAW_FTP_TOK" not in str(excinfo.value)
+
+        import json as _json
+
+        long_smoke = tmp_path / "smoke_long.json"
+        monkeypatch.setattr(mp, "SMOKE_RESULTS_PATH", str(long_smoke))
+        with pytest.raises(SystemExit):
+            mp._fail("pipeline", "boom", "X" * 5000)
+        long_data = _json.loads(long_smoke.read_text(encoding="utf-8"))
+        assert len(long_data["error"]["detail"]) <= mp._MAX_FAIL_DETAIL_LEN

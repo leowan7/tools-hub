@@ -470,7 +470,7 @@ def _meta(slug: str):
 # Staging tools that ship a tools/<slug>/meta.py + GPU pipeline before their
 # web-tier form/results templates land (mirrors UNREGISTERED_SLUGS in
 # tests/test_tool_categories.py). Drop a slug the moment its templates exist.
-_TOOLS_WITHOUT_TEMPLATES_YET: set[str] = {"mosaic"}
+_TOOLS_WITHOUT_TEMPLATES_YET: set[str] = set()
 
 
 def _tool_files(slug: str) -> list[pathlib.Path]:

@@ -698,6 +698,11 @@ _PANEL_HOTSPOT_FORMS = {
     # preset pins it to the template's 131 residues, because the CDR and
     # framework lengths must sum to exactly that.
     "germinal":    {"preset": "vhh", "num_designs": "2"},
+    # mosaic designs against ONE target chain per structure; its validate()
+    # refuses a second chain before parsing hotspots, emits bare ints for bare
+    # numbers, and preserves chain-prefixed / identity / insertion-code tokens.
+    "mosaic":      {"preset": "single_target", "binder_length_min": "65",
+                    "binder_length_max": "65", "num_designs": "2"},
 }
 
 
@@ -990,7 +995,7 @@ def test_what_each_adapter_does_with_a_chain_prefixed_hotspot(slug):
     # nothing, germinal STRIPS it to bare ints. That split is the whole reason
     # this test reads the emission rather than just the error.
     SINGLE_CHAIN_PREFIX_STRIPPERS = {"germinal": [5]}
-    SINGLE_CHAIN_PREFIX_KEEPERS = {"rfd4": ["A5"]}
+    SINGLE_CHAIN_PREFIX_KEEPERS = {"rfd4": ["A5"], "mosaic": ["A5"]}
     if slug in SINGLE_CHAIN_PREFIX_KEEPERS or slug in SINGLE_CHAIN_PREFIX_STRIPPERS:
         assert err is not None and "one target chain" in err, (
             f"{slug} accepted a two-chain target: err={err!r}"

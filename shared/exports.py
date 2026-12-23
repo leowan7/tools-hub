@@ -349,7 +349,8 @@ _UNSOURCED_METRIC_KEYS = frozenset({"cluster_id"})
 
 
 _NON_METRIC_ROOT_KEYS = frozenset({
-    "pdb_key", "name", "rank", "scores",
+    "pdb_key", "counter_pdb_key", "pdb_download_key", "counter_pdb_download_key",
+    "design_id", "name", "rank", "scores",
     "sequence", "binder_sequence", "designed_sequence",
     "pdb_content_b64", "pdb_content", "cif_content_b64",
 })
@@ -1582,6 +1583,25 @@ def candidates_to_zip(
             data = _pdb_bfactors.bfactors_on_100_bytes(data)
             zf.writestr(arcname, data)
             written.append(arcname)
+            # Pack companion structures when present (e.g. Mosaic Mode B
+            # counter-target .cif and optional .pdb downloads).
+            for comp_field in (
+                "counter_pdb_key",
+                "pdb_download_key",
+                "counter_pdb_download_key",
+            ):
+                comp_key = cand.get(comp_field)
+                if not isinstance(comp_key, str) or not comp_key.strip() or not job_id:
+                    continue
+                comp_arc = _safe_arcname(comp_key.strip(), prefix)
+                comp_bytes = fetch_bytes(job_id, comp_key.strip())
+                if comp_bytes is None:
+                    if comp_field == "counter_pdb_key":
+                        missing.append(comp_arc)
+                    continue
+                comp_bytes = _pdb_bfactors.bfactors_on_100_bytes(comp_bytes)
+                zf.writestr(comp_arc, comp_bytes)
+                written.append(comp_arc)
         # Written only for a PARTIAL archive, and BOTH halves of that are
         # load-bearing. With nothing written the route refuses the download,
         # so a note would be the archive's only member; with nothing missing

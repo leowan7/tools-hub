@@ -180,7 +180,7 @@ def test_the_sweep_covers_every_candidate_bearing_adapter(all_tools_app):
     # fourteen (templates/tools/germinal_results.html reads
     # ``output.candidates`` through the shared results_panel, so a malformed
     # row reaches the same render path).
-    assert len(_candidate_bearing(slugs)) == 15
+    assert len(_candidate_bearing(slugs)) == 16
 
 
 @pytest.mark.parametrize("bad", BAD_ROWS)

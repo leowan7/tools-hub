@@ -473,13 +473,20 @@ def test_the_share_chain_can_reach_exactly_three_renamed_columns():
         key, _direction = result_columns.primary_metric_for(tool)
         if key:
             candidates.add(key)
+    for (_tool, _preset), (key, _direction) in result_columns._PRESET_PRIMARY_METRIC.items():
+        if key:
+            candidates.add(key)
 
     tools = (set(GATE_COLUMNS) | set(MODE_GATE_COLUMNS)
              | set(result_columns._TOOL_PRIMARY_METRIC)
              | set(result_columns._TOOL_RESULT_COLUMNS))
     reachable = set()
     for tool in sorted(tools):
-        for mode in list(MODE_GATE_COLUMNS.get(tool, {})) or [None]:
+        preset_modes = [
+            p for (t, p) in result_columns._PRESET_PRIMARY_METRIC if t == tool
+        ]
+        modes = list(dict.fromkeys(list(MODE_GATE_COLUMNS.get(tool, {})) + preset_modes)) or [None]
+        for mode in modes:
             scores = {column: 7.0 for column in candidates}
             while True:
                 chosen = jobs_bp._share_headline_metric(
@@ -498,7 +505,10 @@ def test_the_share_chain_can_reach_exactly_three_renamed_columns():
         if metric_glossary.get(column).get("label") != column
     }
     assert renamed == {
-        "CDR_iPTM_proxy", "epitope_contacts", "n_hotspot_contacts",
+        "CDR_iPTM_proxy",
+        "epitope_contacts",
+        "n_hotspot_contacts",
+        "selectivity_iptm_delta",
     }, sorted(reachable)
 
 

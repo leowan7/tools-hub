@@ -17,7 +17,10 @@
     }
     if (el.type === "file") {
       if (el.files && el.files.length) return el.files[0].name;
-      return form.elements.reuse_pdb_token && form.elements.reuse_pdb_token.value
+      var reuseName = name === "counter_target_pdb"
+        ? "reuse_counter_pdb_token"
+        : "reuse_pdb_token";
+      return form.elements[reuseName] && form.elements[reuseName].value
         ? "reused structure" : "no file yet";
     }
     if (el.tagName === "SELECT" && el.selectedIndex >= 0) {

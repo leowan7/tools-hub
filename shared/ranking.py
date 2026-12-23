@@ -420,7 +420,7 @@ def annotate_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         cohorts.setdefault(cohort_key_for(row), []).append(idx)
 
     for (tool, preset), members in cohorts.items():
-        metric_key, direction = primary_metric_for(tool)
+        metric_key, direction = primary_metric_for(tool, preset)
         has_bar = tool_has_bar(tool, preset)
         values: dict[int, float] = {}
         for i in members:

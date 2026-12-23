@@ -1,4 +1,4 @@
-"""Modal app for Mosaic differentiable binder design (``ranomics-mosaic-internal``).
+"""Modal app for Mosaic differentiable binder design (``ranomics-mosaic-prod``).
 
 100% MIT model code and weights (with commercially permissive runtime deps):
 - ``escalante-bio/mosaic`` (MIT)
@@ -9,10 +9,9 @@
   with ``escalante-bio/mosaic``)
 - Zero PyRosetta, zero non-commercial weights.
 
-Initial staging uses ``ranomics-mosaic-internal``. Promote the app name to
-``ranomics-mosaic-prod`` and add ``mosaic`` to
-``.github/workflows/deploy-modal.yml`` only after explicit review and staging
-verification.
+Promoted to ``ranomics-mosaic-prod`` and wired into
+``.github/workflows/deploy-modal.yml`` after Rung 1–3 GPU verification
+(CUDA/weights check, Mode A single-target, and Mode B contrastive).
 
 Direct invocation (staging):
     PYTHONIOENCODING=utf-8 PYTHONUTF8=1 modal run tools/mosaic/modal_app.py::check
@@ -421,7 +420,7 @@ image = (
     .add_local_file(_RUN_PIPELINE_LOCAL, _RUN_PIPELINE_REMOTE, copy=True)
 )
 
-app = modal.App("ranomics-mosaic-internal")
+app = modal.App("ranomics-mosaic-prod")
 
 
 @app.function(
@@ -568,10 +567,11 @@ def run_tool(payload: Any) -> dict:
     ``payload`` accepts either a dict (hub dispatch) or a JSON string.
     """
     t0 = time.monotonic()
-    payload_dict = _normalize_payload(payload)
+    payload = _normalize_payload(payload)
     work_dir = tempfile.mkdtemp(prefix="mosaic_")
-    env = _merged_environment(payload_dict, work_dir=work_dir)
+    env = _merged_environment(payload)
     _start_beat(env)
+    env["MOSAIC_WORK_DIR"] = work_dir
     cmd = [_PYTHON, "-u", _RUN_PIPELINE_REMOTE]
 
     print(f"[run_tool] spawning: {' '.join(cmd)}", flush=True)
@@ -597,7 +597,7 @@ def run_tool(payload: Any) -> dict:
     raw_info: dict[str, str] = {}
     returncode = -1
     timed_out = False
-    job_id = str(payload_dict.get("job_id") or "")
+    job_id = str(payload.get("job_id") or "")
     try:
         popen_kwargs: dict[str, Any] = (
             {"start_new_session": True} if hasattr(os, "setsid") else {}

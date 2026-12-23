@@ -561,6 +561,32 @@
       }
     });
 
+    // Dual-complex 3D toggle (e.g. Mosaic contrastive on-target vs counter-target).
+    // Uses two lazy-initialized sibling containers because mol_viewer.js is one-shot.
+    table.addEventListener('click', function (e) {
+      var btn = e.target.closest('.complex-toggle-btn');
+      if (!btn) return;
+      var onEl = document.getElementById(btn.dataset.onViewer);
+      var counterEl = document.getElementById(btn.dataset.counterViewer);
+      if (!onEl || !counterEl) return;
+      var showCounter = btn.dataset.complex === 'counter';
+      onEl.style.display = showCounter ? 'none' : '';
+      counterEl.style.display = showCounter ? '' : 'none';
+      var bar = btn.closest('.cand-complex-bar');
+      if (bar) {
+        bar.querySelectorAll('.complex-toggle-btn').forEach(function (b) {
+          var active = b === btn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+      if (showCounter && btn.dataset.pdbUrl && window.initMolViewerFromUrl) {
+        requestAnimationFrame(function () {
+          window.initMolViewerFromUrl(btn.dataset.counterViewer, btn.dataset.pdbUrl);
+        });
+      }
+    });
+
     // Measured surface screen, fetched on click. The server returns a
     // rendered HTML fragment (components/design_quality_panel.html) rather
     // than JSON, so no user-facing wording lives in this file; see

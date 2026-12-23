@@ -8,7 +8,7 @@ Deploy:
 
 ``rfd4`` is in the deploy matrix in ``.github/workflows/deploy-modal.yml``,
 pinned by tests/test_deploy_paths_exclusions.py::
-test_deploy_matrix_is_the_eleven_known_apps. That job depends on the
+test_deploy_matrix_is_the_twelve_known_apps. That job depends on the
 ``rfd4-proteina-weights`` Volume existing, because the declaration below
 omits ``create_if_missing`` on purpose; ``modal run
 tools/rfd4/seed_volumes.py`` is what creates and seeds it. The Volume does

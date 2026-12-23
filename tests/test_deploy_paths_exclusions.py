@@ -175,13 +175,13 @@ def _deploy_matrix_apps() -> list[str]:
 _APPS = _deploy_matrix_apps()
 
 
-def test_deploy_matrix_is_the_eleven_known_apps():
+def test_deploy_matrix_is_the_twelve_known_apps():
     """Non-vacuity floor: every check below is parametrized over this list.
 
     Renamed from ``test_deploy_matrix_is_the_nine_known_apps`` when rfd4 joined
-    the matrix, and again from ``..._the_ten_known_apps`` when germinal did;
-    the old names are spelled out here so a grep for either still lands on the
-    test that replaced it.
+    the matrix, ``..._the_ten_known_apps`` when germinal did, and
+    ``..._the_eleven_known_apps`` when mosaic joined; the old names are spelled
+    out here so a grep for any of them still lands on the test that replaced it.
     """
     assert sorted(_APPS) == [
         "af2",
@@ -191,6 +191,7 @@ def test_deploy_matrix_is_the_eleven_known_apps():
         "esmfold2_design",
         "germinal",
         "iggm",
+        "mosaic",
         "mpnn",
         "opendde",
         "proteina",
@@ -449,10 +450,10 @@ def test_the_developability_package_is_outside_the_deploy_trigger():
 _DOCKERFILES = sorted((_REPO / "tools").glob("*/Dockerfile.modal"))
 
 # Slugs that have a Dockerfile.modal but are NOT in the deploy matrix: a tool
-# whose image lands before it joins deploy-modal.yml. Currently holds ``mosaic``
-# while staging (its modal_app.py self-containment is checked directly in
-# tests/test_mosaic_pipeline.py). Kept because test_dockerfiles_are_discovered
-# and test_every_discovered_dockerfile_is_the_one_its_app_uses go red on a
+# whose image lands before it joins deploy-modal.yml. Currently empty (``mosaic``
+# joined deploy-modal.yml after Rung 1–3 verification). Kept because
+# test_dockerfiles_are_discovered and
+# test_every_discovered_dockerfile_is_the_one_its_app_uses go red on a
 # Dockerfile with no matrix entry unless it is named here.
 #
 # Adding a matrix entry is not a test-side change on its own:
@@ -462,7 +463,7 @@ _DOCKERFILES = sorted((_REPO / "tools").glob("*/Dockerfile.modal"))
 # `rfd4-proteina-weights` Volume to exist already (tools/rfd4/modal_app.py
 # declares it without `create_if_missing`). Neither is enforced by a test here:
 # nothing in this repo can reach the Modal account.
-_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = {"mosaic"}
+_UNDEPLOYED_DOCKERFILE_SLUGS: set[str] = set()
 
 # EVERY tools-side __init__.py must fail to match every COPY pattern — globbed,
 # not enumerated. A Dockerfile is free to COPY a *non-deployed* slug's adapter

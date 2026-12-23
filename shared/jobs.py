@@ -439,8 +439,9 @@ def recovered_columns(rows) -> list:
         k for r in display_rows(rows)
         if isinstance(r.get("scores"), Mapping) for k in r["scores"]
     }
-    return [c for c in ("mean_pLDDT", "ranking_score", "ipTM",
-                        "pLDDT", "i_pae", "n_hotspot_contacts")
+    return [c for c in ("mean_pLDDT", "ranking_score", "selectivity_iptm_delta",
+                        "ipTM", "counter_ipTM", "pLDDT", "i_pae",
+                        "n_hotspot_contacts")
             if c in present]
 
 

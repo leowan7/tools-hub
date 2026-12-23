@@ -14,6 +14,7 @@ name: Deploy Modal apps
 #   - opendde          (tools/opendde/modal_app.py)
 #   - rfd4             (tools/rfd4/modal_app.py)
 #   - germinal         (tools/germinal/modal_app.py)
+#   - mosaic           (tools/mosaic/modal_app.py)
 #
 # Prerequisites:
 #   - Repository secrets MODAL_TOKEN_ID and MODAL_TOKEN_SECRET are set.
@@ -206,6 +207,7 @@ jobs:
           - opendde
           - rfd4
           - germinal
+          - mosaic
 
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}

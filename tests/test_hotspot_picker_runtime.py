@@ -96,7 +96,7 @@ CHAIN_PREFIXED_FORMS = ("rfdiffusion", "pxdesign", "boltzgen", "proteina", "prep
 # what the container is handed. germinal is also the first form to build its
 # picker from the shared templates/tools/_hotspot_picker.html macro rather
 # than an inline copy, so the scan below reaches it through the include.
-BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4", "germinal")
+BARE_INT_FORMS = ("rfantibody", "bindcraft", "rfd4", "germinal", "mosaic")
 # Templates that construct a picker but whose slug no route renders, because
 # the adapter is not in the registry. EMPTY today -- rfd4 was its only ever
 # entry. Everything below drives a form through its real URL (``_form_page``),
@@ -490,3 +490,48 @@ def test_the_emitted_field_parses_to_the_residues_that_were_clicked(
     assert sorted(residues) == sorted(expected), (
         f"{slug}: picker wrote {out['field']!r}, server read it as {residues!r}"
     )
+
+
+@needs_node
+def test_mosaic_picker_preserves_rich_tokens_and_highlights_them(scripts):
+    """Mosaic accepts bare ints, negative resnums, insertion codes, colon forms,
+    1-letter chain + 3-letter AA (ALEU54, ATYR52A), and 3-letter AA (LEU58).
+    Clicking in 3D must preserve typed rich tokens, respect chain and insertion
+    code boundaries, and toggle matching residues off."""
+    out = _drive(
+        scripts["mosaic"],
+        chain="A",
+        hotspots="A:L54, LEU58, ALEU70, ATYR52A, -5, B:99",
+        clicks=[
+            {"resno": 62, "chain": "A"},
+        ],
+    )
+    assert out["field"] == "A:L54,LEU58,ALEU70,ATYR52A,-5,B:99,62"
+    # Wrong-chain B:99 must not highlight on chain A; ALEU70, ATYR52A, and -5 must.
+    assert out["hotspotSel"] == "(54 or 58 or 70 or 52^A or -5 or 62) and :A"
+
+    # Clicking 70 toggles ALEU70 off (no duplicate "ALEU70,70"); clicking bare 52
+    # does NOT collide with ATYR52A; clicking 52^A toggles ATYR52A off cleanly.
+    out_toggle = _drive(
+        scripts["mosaic"],
+        chain="A",
+        hotspots="A:L54,ALEU70,ATYR52A,B:99",
+        clicks=[
+            {"resno": 70, "chain": "A"},
+            {"resno": 52, "chain": "A"},
+            {"resno": 52, "chain": "A", "inscode": "A"},
+            {"resno": 99, "chain": "A"},
+        ],
+    )
+    assert out_toggle["field"] == "A:L54,B:99,52,99"
+    assert out_toggle["hotspotSel"] == "(54 or 52 or 99) and :A"
+
+    # Clicking an unselected insertion-code residue appends "88B".
+    out_ic = _drive(
+        scripts["mosaic"],
+        chain="A",
+        hotspots="A:L54",
+        clicks=[{"resno": 88, "chain": "A", "inscode": "B"}],
+    )
+    assert out_ic["field"] == "A:L54,88B"
+    assert out_ic["hotspotSel"] == "(54 or 88^B) and :A"

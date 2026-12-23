@@ -314,7 +314,16 @@ def test_the_barless_legends_are_the_ones_declared_here():
     """
     barless = {k for k, v in SCORE_LEGENDS.items() if "good" not in v}
     assert barless == {
-        BOLTZGEN_IPTM, BINDCRAFT_SURFACE_HYDROPHOBICITY, PROTEINA_BINDER_SCRMSD,
+        BOLTZGEN_IPTM,
+        BINDCRAFT_SURFACE_HYDROPHOBICITY,
+        PROTEINA_BINDER_SCRMSD,
+        # Mosaic self-predicted Boltz-2 optimization scores are deliberately
+        # unjudged until orthogonal cofold validation.
+        ("mosaic", "ipTM"),
+        ("mosaic", "i_pae"),
+        ("mosaic", "counter_ipTM"),
+        ("mosaic", "counter_i_pae"),
+        ("mosaic", "selectivity_iptm_delta"),
     }, barless
 
 

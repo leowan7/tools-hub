@@ -39,6 +39,7 @@ SOURCE_TOOLS: frozenset[str] = frozenset({
     # (webhooks/modal.py::_sanitize_candidate), as it does for every source
     # tool here, so a cancelled or recovered run has no sequences to refold.
     "rfd4",
+    "mosaic",
 })
 
 # Destination tools that accept a single binder and produce a per-design

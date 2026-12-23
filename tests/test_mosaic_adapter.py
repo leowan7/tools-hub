@@ -1,0 +1,885 @@
+"""End-to-end offline tests for Mosaic web integration in tools-hub."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import app as app_module  # noqa: F401
+from gpu.modal_client import ModalClient, PRESET_CAPS, _interpret_pipeline_return
+from shared import email as email_mod
+from shared import exports as exports_mod
+from shared import job_recovery
+from shared import jobs as jobs_mod
+from shared import result_columns
+from shared import scale_up
+from shared import tool_chooser
+from shared.pdb_preflight import VerdictKind, preflight_for_tool
+from shared.wallet_estimates import TOOL_SPECS, _effective_scaling_value
+from shared.wallet_guard import live_charging_enabled, live_start_usd
+from tools import mosaic as mosaic_adapter
+from tools.mosaic import run_pipeline as mosaic_rp
+from webhooks.modal import _sanitize_candidate
+
+pytestmark = pytest.mark.usefixtures("isolate_supabase")
+
+
+def _make_pdb(chain: str = "A", n_res: int = 20, *, start: int = 50, icode_at: int | None = None, modres_at: int | None = None) -> bytes:
+    lines = []
+    atom_idx = 1
+    for i in range(n_res):
+        resnum = start + i
+        resname = "SEP" if modres_at == resnum else "LEU"
+        rec = "HETATM" if resname == "SEP" else "ATOM  "
+        ic = "A" if icode_at == resnum else " "
+        for aname, dx in (("N", 0.0), ("CA", 1.5), ("C", 3.0), ("O", 4.0)):
+            lines.append(
+                f"{rec}{atom_idx:5d}  {aname:<3s} {resname} {chain}{resnum:4d}{ic}   "
+                f"{10.0 + i * 3.8 + dx:8.3f}  10.000  10.000  1.00 20.00           {aname[0]:>2s}"
+            )
+            atom_idx += 1
+    lines.append("END")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _make_multichar_cif(chain: str = "AA", n_res: int = 20) -> bytes:
+    header = [
+        "data_multichar",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.pdbx_PDB_model_num",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+    ]
+    rows = []
+    idx = 1
+    for i in range(1, n_res + 1):
+        for aname, dx in (("N", 0.0), ("CA", 1.5), ("C", 3.0), ("O", 4.0)):
+            rows.append(
+                f"ATOM {idx} {aname} LEU {chain} {i} {chain} {100 + i} ? 1 "
+                f"{10.0 + i * 3.8 + dx:.3f} 10.000 10.000"
+            )
+            idx += 1
+    return ("\n".join(header + rows) + "\n").encode("utf-8")
+
+
+class TestMosaicAdapterValidation:
+    def test_single_target_defaults_and_seed_autogeneration(self):
+        inputs, err = mosaic_adapter.validate({"preset": "single_target"}, {})
+        assert err is None and inputs is not None
+        assert inputs["preset"] == "single_target"
+        assert inputs["target_chain"] == "A"
+        assert inputs["hotspot_residues"] == []
+        assert inputs["binder_length_min"] == 65
+        assert inputs["binder_length_max"] == 65
+        assert inputs["num_designs"] == 4
+        assert inputs["no_cys"] is True
+        assert inputs["use_mpnn"] is True
+        assert isinstance(inputs["seed"], int) and 0 <= inputs["seed"] <= 2**31 - 1
+        assert "counter_target_chain" not in inputs
+        assert "negative_weight" not in inputs
+
+    def test_unchecked_checkboxes_respected_via_sentinel(self):
+        inputs, err = mosaic_adapter.validate(
+            {
+                "preset": "single_target",
+                "no_cys_present": "1",
+                "use_mpnn_present": "1",
+                "seed": "7",
+            },
+            {},
+        )
+        assert err is None and inputs is not None
+        assert inputs["no_cys"] is False
+        assert inputs["use_mpnn"] is False
+        assert inputs["seed"] == 7
+
+    def test_contrastive_validation_and_single_target_counter_stripping(self):
+        # Switching back to single_target with counter fields filled strips them cleanly.
+        inputs_a, err_a = mosaic_adapter.validate(
+            {
+                "preset": "single_target",
+                "counter_target_chain": "B",
+                "negative_weight": "1.2",
+                "counter_hotspot_residues": "50,51",
+                "input_presigned_url": "https://evil.invalid/a.pdb",
+                "counter_target_presigned_url": "https://evil.invalid/b.pdb",
+            },
+            {},
+        )
+        assert err_a is None and inputs_a is not None
+        assert "counter_target_chain" not in inputs_a
+        assert "negative_weight" not in inputs_a
+        assert "input_presigned_url" not in inputs_a
+        assert "counter_target_presigned_url" not in inputs_a
+
+        # Reject NaN and infinity for negative_weight.
+        for bad_nw in ("nan", "NaN", "inf", "-inf"):
+            _, err_nw = mosaic_adapter.validate(
+                {"preset": "contrastive", "negative_weight": bad_nw}, {}
+            )
+            assert err_nw and "finite" in err_nw.lower(), bad_nw
+
+        # Contrastive mode validates counter fields and enforces cap of 8 designs.
+        _, err_cap = mosaic_adapter.validate(
+            {"preset": "contrastive", "num_designs": "12"}, {}
+        )
+        assert err_cap and "between 1 and 8" in err_cap
+
+        inputs_b, err_b = mosaic_adapter.validate(
+            {
+                "preset": "contrastive",
+                "target_chain": "AA",
+                "hotspot_residues": "AA:L101, 102",
+                "counter_target_chain": "B",
+                "counter_hotspot_residues": "B:50",
+                "negative_weight": "1.25",
+                "num_designs": "6",
+                "seed": "99",
+            },
+            {},
+        )
+        assert err_b is None and inputs_b is not None
+        spec = mosaic_adapter.build_payload(inputs_b, "https://unused.invalid")
+        assert spec["counter_target_chain"] == "B"
+        assert spec["negative_weight"] == pytest.approx(1.25)
+        assert spec["binder_length"] == 65
+        assert "input_presigned_url" not in spec
+        assert "counter_target_presigned_url" not in spec
+
+
+class TestMosaicPreflight:
+    def test_accepts_native_multichar_cif_and_identity_hotspots(self):
+        cif = _make_multichar_cif("AA", n_res=25)
+        v = preflight_for_tool(
+            "mosaic",
+            cif,
+            target_chain="AA",
+            hotspots="AA:L101, 105",
+            binder_max_aa=65,
+        )
+        assert v.kind is VerdictKind.READY
+        assert v.hotspot_status["surviving"] == ["AA:L101", "AA:L105"]
+
+    def test_rejects_identity_mismatch_multimodel_and_non_mse_modres(self):
+        pdb = _make_pdb("A", n_res=20, start=50)
+        v_mis = preflight_for_tool(
+            "mosaic", pdb, target_chain="A", hotspots="A:ALA50", binder_max_aa=65
+        )
+        assert v_mis.kind is VerdictKind.NEEDS_FIX
+        assert "identity mismatch" in (v_mis.reason or "").lower()
+
+        nmr = b"MODEL        1\n" + pdb.replace(b"END\n", b"ENDMDL\nMODEL        2\n") + pdb.replace(b"END\n", b"ENDMDL\nEND\n")
+        v_nmr = preflight_for_tool(
+            "mosaic", nmr, target_chain="A", hotspots=[], binder_max_aa=65
+        )
+        assert v_nmr.kind is VerdictKind.NEEDS_FIX
+        assert "model" in (v_nmr.reason or "").lower()
+
+        mod_pdb = _make_pdb("A", n_res=20, start=50, modres_at=55)
+        v_mod = preflight_for_tool(
+            "mosaic", mod_pdb, target_chain="A", hotspots=[], binder_max_aa=65
+        )
+        assert v_mod.kind is VerdictKind.NEEDS_FIX
+        assert "SEP 55" in (v_mod.reason or "")
+
+    def test_rejects_oversized_single_and_contrastive_targets(self):
+        big = _make_pdb("A", n_res=510, start=1)
+        v_big = preflight_for_tool("mosaic", big, target_chain="A", hotspots=[], binder_max_aa=65)
+        assert v_big.kind is VerdictKind.NEEDS_FIX
+
+        med = _make_pdb("A", n_res=400, start=1)
+        v_cnt = preflight_for_tool(
+            "mosaic",
+            med,
+            target_chain="A",
+            hotspots=[],
+            binder_max_aa=65,
+            preset="contrastive",
+            counter_pdb_bytes=med,
+            counter_target_chain="A",
+        )
+        assert v_cnt.kind is VerdictKind.NEEDS_FIX
+
+
+class TestMosaicLifecycleRankingExportsAndBilling:
+    def test_timeout_inline_return_maps_to_timeout_not_failed(self):
+        res = _interpret_pipeline_return(
+            {"exit_code": 124, "timed_out": True, "smoke_result": None}
+        )
+        assert res["status"] == "timeout"
+
+    def test_modal_client_preset_caps_and_top_level_counter_url(self):
+        assert PRESET_CAPS[("mosaic", "single_target")] == 3600
+        assert PRESET_CAPS[("mosaic", "contrastive")] == 3600
+        client = ModalClient()
+        payload = client._build_payload(
+            tool="mosaic",
+            preset="contrastive",
+            inputs={
+                "target_chain": "A",
+                "_input_presigned_url": "https://hub.invalid/t.cif",
+                "_counter_target_presigned_url": "https://hub.invalid/c.cif",
+            },
+            job_id="job-1",
+            job_token="tok-1",
+            webhook_url="https://hub.invalid/webhooks/modal",
+        )
+        assert payload["input_presigned_url"] == "https://hub.invalid/t.cif"
+        assert payload["counter_target_presigned_url"] == "https://hub.invalid/c.cif"
+
+    def test_heartbeat_recovery_dedup_and_recovered_columns(self):
+        cand = mosaic_rp.build_candidate_record(
+            design_id="mosaic_design_000",
+            seed=1,
+            binder_length=65,
+            binder_sequence="A" * 65,
+            on_conf={
+                "iptm": 0.85,
+                "mean_binder_plddt": 0.91,
+                "mean_complex_plddt": 0.89,
+                "mean_bt_pae": 4.0,
+                "mean_tb_pae": 4.2,
+            },
+            counter_conf={
+                "iptm": 0.15,
+                "mean_binder_plddt": 0.60,
+                "mean_complex_plddt": 0.62,
+                "mean_bt_pae": 22.0,
+                "mean_tb_pae": 24.0,
+            },
+            pdb_key="designs/mosaic_design_000_on_target.cif",
+            counter_pdb_key="designs/mosaic_design_000_counter_target.cif",
+        )
+        hb = mosaic_rp.build_heartbeat_candidate(cand, interim_rank=1)
+        sanitized = _sanitize_candidate(hb)
+        assert sanitized is not None
+        assert sanitized["rank"] == 1
+        assert sanitized["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert sanitized["selectivity_iptm_delta"] == pytest.approx(0.70)
+
+        rebuilt = job_recovery._candidate_from_partial(
+            sanitized,
+            present={"mosaic_design_000_on_target.cif", "mosaic_design_000_counter_target.cif"},
+        )
+        assert rebuilt["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert rebuilt["scores"]["selectivity_iptm_delta"] == pytest.approx(0.70)
+        assert rebuilt["scores"]["counter_ipTM"] == pytest.approx(0.15)
+        cols = jobs_mod.recovered_columns([rebuilt])
+        assert cols[0] == "selectivity_iptm_delta"
+        assert "counter_ipTM" in cols
+
+        # Storage-only fallback deduplicates .cif + .pdb and pairs counter_target.
+        paired = job_recovery._dedup_and_pair_design_files(
+            [
+                "mosaic_design_000_counter_target.cif",
+                "mosaic_design_000_counter_target.pdb",
+                "mosaic_design_000_on_target.cif",
+                "mosaic_design_000_on_target.pdb",
+            ]
+        )
+        assert len(paired) == 1
+        assert paired[0]["pdb_key"] == "designs/mosaic_design_000_on_target.cif"
+        assert paired[0]["counter_pdb_key"] == "designs/mosaic_design_000_counter_target.cif"
+        assert paired[0]["pdb_download_key"] == "designs/mosaic_design_000_on_target.pdb"
+
+    def test_mode_b_ranking_email_and_exports(self):
+        assert result_columns.primary_metric_for("mosaic", "single_target") == ("ipTM", "desc")
+        assert result_columns.primary_metric_for("mosaic", "contrastive") == (
+            "selectivity_iptm_delta",
+            "desc",
+        )
+
+        cand = {
+            "rank": 1,
+            "name": "mosaic_design_000",
+            "pdb_key": "designs/mosaic_design_000_on_target.cif",
+            "counter_pdb_key": "designs/mosaic_design_000_counter_target.cif",
+            "pdb_download_key": "designs/mosaic_design_000_on_target.pdb",
+            "sequence": "M" * 65,
+            "scores": {
+                "ipTM": 0.85,
+                "pLDDT": 91.2,
+                "i_pae": 4.1,
+                "counter_ipTM": 0.15,
+                "selectivity_iptm_delta": 0.70,
+            },
+        }
+        fake_job = SimpleNamespace(
+            tool="mosaic",
+            preset="contrastive",
+            inputs={"target_chain": "A"},
+            created_at="2026-12-22T00:00:00Z",
+            result={"mode": "contrastive", "candidates": [cand]},
+        )
+        label, val, caption, _pdb_key, _verdict, _pos = email_mod._top_candidate_summary(
+            job=fake_job, tone="success"
+        )
+        assert label == "selectivity_iptm_delta"
+        assert val == "0.700"
+        assert "selectivity" in caption.lower()
+
+        csv_text = exports_mod.candidates_to_csv([cand])
+        header = csv_text.splitlines()[0].split(",")
+        assert "counter_pdb_key" not in header
+        assert "pdb_download_key" not in header
+        assert "selectivity_iptm_delta" in header
+        assert "counter_ipTM" in header
+
+        fasta_text = exports_mod.candidates_to_fasta([cand])
+        assert ("M" * 65) in fasta_text
+
+        fake_files = {
+            "designs/mosaic_design_000_on_target.cif": b"data_on\n",
+            "designs/mosaic_design_000_counter_target.cif": b"data_cnt\n",
+            "designs/mosaic_design_000_on_target.pdb": b"ATOM on\n",
+        }
+        zbytes = exports_mod.candidates_to_zip(
+            [cand], lambda _jid, key: fake_files.get(key), default_job_id="job-1"
+        )
+        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+            names = set(zf.namelist())
+        assert "designs/mosaic_design_000_on_target.cif" in names
+        assert "designs/mosaic_design_000_counter_target.cif" in names
+        assert "designs/mosaic_design_000_on_target.pdb" in names
+
+    def test_billing_scale_up_and_tool_chooser_guards(self):
+        assert live_charging_enabled("mosaic", {"preset": "single_target"}) is True
+        assert live_charging_enabled("mosaic", {"preset": "contrastive"}) is True
+        assert live_start_usd("mosaic", {"preset": "single_target"}) == Decimal("3.00")
+
+        spec = TOOL_SPECS["mosaic"]
+        assert _effective_scaling_value(spec, {"preset": "single_target", "num_designs": 4}) == 4.0
+        assert _effective_scaling_value(spec, {"preset": "contrastive", "num_designs": 4}) == 8.0
+
+        assert scale_up.max_count_for("mosaic", "single_target") == 16
+        assert scale_up.max_count_for("mosaic", "contrastive") == 8
+
+        assert "mosaic" in tool_chooser._ADAPTER_SINGLE_CHAIN_TARGETS
+        assert tool_chooser.target_size_ceiling_aa("mosaic") == 500
+        assert "500 residues" in tool_chooser._size_clause("mosaic")
+
+    def test_refold_hotspot_ints_parses_mosaic_syntax(self):
+        from blueprints.jobs import _refold_hotspot_ints
+
+        parsed = _refold_hotspot_ints(["54", "A:58", "A:L62", "LEU70", "52A"])
+        assert parsed == [54, 58, 62, 70]
+
+
+class TestMosaicFlaskRoutes:
+    @pytest.fixture
+    def mosaic_app(self, monkeypatch):
+        monkeypatch.setenv("FLAG_TOOL_MOSAIC", "on")
+        monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        from app import create_app
+
+        flask_app = create_app()
+        flask_app.config["TESTING"] = True
+        return flask_app
+
+    def _login(self, client, email="u@example.com"):
+        with client.session_transaction() as sess:
+            sess["user_email"] = email
+
+    def _ctx(self, user_id="u-mosaic", balance=100):
+        return SimpleNamespace(
+            user_id=user_id, tier="free", balance=balance, email="u@example.com"
+        )
+
+    def test_get_form_anonymous_and_signed_in_and_flag_fail_closed(self, monkeypatch):
+        monkeypatch.delenv("FLAG_TOOL_MOSAIC", raising=False)
+        monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        from app import create_app
+
+        closed_app = create_app()
+        closed_app.config["TESTING"] = True
+        resp_closed = closed_app.test_client().get("/tools/mosaic")
+        assert resp_closed.status_code == 404
+
+        monkeypatch.setenv("FLAG_TOOL_MOSAIC", "on")
+        open_app = create_app()
+        open_app.config["TESTING"] = True
+        client = open_app.test_client()
+        resp_anon = client.get("/tools/mosaic")
+        assert resp_anon.status_code == 200
+        html_anon = resp_anon.get_data(as_text=True)
+        assert "Mosaic" in html_anon
+
+        self._login(client)
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 20, "wallet_frozen": False}):
+            resp_auth = client.get("/tools/mosaic")
+        assert resp_auth.status_code == 200
+        html_auth = resp_auth.get_data(as_text=True)
+        assert "Single-target minibinder design" in html_auth
+        assert "Paralog-selective contrastive design" in html_auth
+        assert "no_cys_present" in html_auth
+
+    def test_preflight_route_supports_mosaic_hotspots_and_clone_reuse(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        pdb_bytes = _make_pdb("A", n_res=20, start=50, icode_at=52)
+        prior_job = SimpleNamespace(
+            id="job-prior-1",
+            inputs={
+                "_pdb_storage_path": "u-mosaic/job-prior-1/target.pdb",
+                "_pdb_filename": "target.pdb",
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior_job), \
+                patch("blueprints.tools.download_input", return_value=pdb_bytes):
+            resp = client.post(
+                "/tools/mosaic/preflight",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L50, 52A",
+                    "binder_length_max": "65",
+                    "reuse_pdb_token": "job:job-prior-1",
+                    "counter_target_chain": "A",
+                    "counter_target_pdb": (io.BytesIO(pdb_bytes), "counter.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["kind"] == "ready", data
+        assert "A:L50" in data["hotspots"]["surviving"]
+        assert "A:L52A" in data["hotspots"]["surviving"]
+
+    def test_submit_contrastive_prefixes_counter_filename_and_dispatches_urls(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        pdb_bytes = _make_pdb("A", n_res=20, start=50)
+        uploaded: list[tuple[str, str]] = []
+        dispatched: dict = {}
+
+        def fake_upload(*, user_id, job_id, filename, data, content_type="chemical/x-pdb"):
+            uploaded.append((filename, content_type))
+            return f"{user_id}/{job_id}/{filename}"
+
+        def fake_presigned(path, expires_seconds=7200, **_kw):
+            return f"https://storage.invalid/{path}"
+
+        def fake_create_job(**kwargs):
+            dispatched["create_job"] = kwargs
+            return SimpleNamespace(
+                id="job-mosaic-1",
+                job_token="tok-1",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        def fake_submit(tool_slug, preset_slug, **kwargs):
+            dispatched["submit"] = {"tool": tool_slug, "preset": preset_slug, **kwargs}
+            return {"function_call_id": "fc-123"}
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.upload_input", side_effect=fake_upload), \
+                patch("blueprints.tools.presigned_input_url", side_effect=fake_presigned), \
+                patch("blueprints.tools.update_inputs"), \
+                patch("blueprints.tools.set_modal_call"), \
+                patch.object(mosaic_app.modal_client, "submit", side_effect=fake_submit):
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L50",
+                    "counter_target_chain": "A",
+                    "negative_weight": "1.0",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "num_designs": "2",
+                    "seed": "42",
+                    "no_cys_present": "1",
+                    "no_cys": "1",
+                    "use_mpnn_present": "1",
+                    "use_mpnn": "1",
+                    "target_pdb": (io.BytesIO(pdb_bytes), "target.pdb"),
+                    "counter_target_pdb": (io.BytesIO(pdb_bytes), "target.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        assert [fn for fn, _ in uploaded] == ["target.pdb", "counter_target.pdb"]
+        submit_inputs = dispatched["submit"]["inputs"]
+        assert submit_inputs["_input_presigned_url"].endswith("/target.pdb")
+        assert submit_inputs["_counter_target_presigned_url"].endswith("/counter_target.pdb")
+        assert "input_presigned_url" not in dispatched["create_job"]["inputs"]
+        assert "counter_target_presigned_url" not in dispatched["create_job"]["inputs"]
+
+    def test_from_job_preserves_mosaic_preset_instead_of_forcing_pilot(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        prior = SimpleNamespace(
+            id="job-prior-9",
+            tool="bindcraft",
+            preset="pilot",
+            status="succeeded",
+            inputs={
+                "preset": "pilot",
+                "target_chain": "A",
+                "hotspot_residues": [50, 54],
+                "_pdb_storage_path": "u-mosaic/job-prior-9/t.pdb",
+                "_pdb_filename": "t.pdb",
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.input_exists", return_value=True), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp = client.get("/tools/mosaic?from_job=job-prior-9")
+        import re
+
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        # Should NOT force non-existent preset="pilot"; first radio ("single_target") stays checked.
+        assert re.search(r'value="single_target"\s+checked', html)
+
+    def test_candidate_pdb_route_serves_mmcif_mime_and_results_renders_dual_toggle(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        job = SimpleNamespace(
+            id="job-m-res",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="succeeded",
+            name="Mosaic contrastive run",
+            created_at="2026-12-22T00:00:00Z",
+            started_at="2026-12-22T00:00:10Z",
+            completed_at="2026-12-22T00:05:10Z",
+            actual_credits=0,
+            gpu_seconds_used=120,
+            modal_function_call_id="fc-1",
+            campaign_label=None,
+            target_id=None,
+            inputs={
+                "preset": "contrastive",
+                "target_chain": "A",
+                "counter_target_chain": "B",
+                "negative_weight": 1.0,
+                "binder_length_min": 65,
+                "binder_length_max": 65,
+                "num_designs": 1,
+                "seed": 42,
+                "no_cys": True,
+                "use_mpnn": True,
+            },
+            result={
+                "mode": "contrastive",
+                "target_resolved_hotspots": [
+                    {"chain": "A", "resname_1": "L", "author_resseq": 50, "icode": ""}
+                ],
+                "candidates": [
+                    {
+                        "rank": 1,
+                        "name": "mosaic_design_000",
+                        "pdb_key": "designs/mosaic_design_000_on_target.cif",
+                        "counter_pdb_key": "designs/mosaic_design_000_counter_target.cif",
+                        "pdb_download_key": "designs/mosaic_design_000_on_target.pdb",
+                        "counter_pdb_download_key": "designs/mosaic_design_000_counter_target.pdb",
+                        "sequence": "M" * 65,
+                        "scores": {
+                            "ipTM": 0.84,
+                            "pLDDT": 90.5,
+                            "i_pae": 4.2,
+                            "counter_ipTM": 0.14,
+                            "selectivity_iptm_delta": 0.70,
+                        },
+                    },
+                    {
+                        "rank": 2,
+                        "name": "mosaic_design_001",
+                        "pdb_key": "designs/mosaic_design_001_on_target.cif",
+                        "sequence": "A" * 65,
+                        "scores": {
+                            "ipTM": 0.7501,
+                            "pLDDT": 88.0,
+                            "i_pae": 5.5,
+                            "counter_ipTM": 0.7503,
+                            "selectivity_iptm_delta": -0.0002,
+                        },
+                    },
+                    {
+                        "rank": 3,
+                        "name": "mosaic_design_002",
+                        "pdb_key": "designs/mosaic_design_002_on_target.cif",
+                        "sequence": "G" * 65,
+                        "scores": {
+                            "ipTM": 0.60,
+                            "pLDDT": 82.0,
+                            "i_pae": 7.0,
+                            "counter_ipTM": 0.725,
+                            "selectivity_iptm_delta": -0.125,
+                        },
+                    },
+                ],
+            },
+            error=None,
+            error_message=None,
+            progress_log=[],
+            partial_candidates=[],
+            share_token=None,
+            is_public=False,
+        )
+        with patch("blueprints.jobs.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.jobs.get_job", return_value=job), \
+                patch("blueprints.jobs.output_exists", return_value=True), \
+                patch("blueprints.jobs.download_output", return_value=b"data_on\n"):
+            resp_cif = client.get("/api/jobs/job-m-res/pdb/mosaic_design_000_on_target.cif")
+            resp_prefixed = client.get(
+                "/api/jobs/job-m-res/pdb/designs/mosaic_design_000_counter_target.cif"
+            )
+        assert resp_cif.status_code == 200
+        assert resp_cif.mimetype == "chemical/x-mmcif"
+        assert resp_prefixed.status_code == 200
+        assert resp_prefixed.mimetype == "chemical/x-mmcif"
+
+        from shared import score_legends as _sl
+
+        counter_ipae_leg = _sl.get_legend("mosaic", "counter_i_pae")
+        assert counter_ipae_leg is not None
+        assert counter_ipae_leg["direction"] == "higher_is_better"
+
+        with patch("blueprints.jobs.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.jobs.get_job", return_value=job), \
+                patch("blueprints.jobs.cofold_scores_for_source", return_value={}), \
+                patch("shared.wallet.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp_page = client.get("/jobs/job-m-res")
+        assert resp_page.status_code == 200
+        html = resp_page.get_data(as_text=True)
+        assert "On-target complex" in html
+        assert "Counter-target complex" in html
+        assert 'aria-pressed="true"' in html
+        assert 'aria-pressed="false"' in html
+        assert ".complex-toggle-btn.is-active" in html
+        assert "+0.700" in html
+        assert "-0.125" in html
+        assert ">-0.000</td>" not in html
+        assert ">+0.000</td>" not in html
+        assert ">0.000</td>" in html
+        assert "toggle between the on-target and counter-target complexes" in html
+        assert "side by side" not in html
+        assert "mol-viewer-counter-" in html
+        assert "A:L50" in html
+
+        from shared.metric_glossary import format_value
+
+        assert format_value("selectivity_iptm_delta", 0.7) == "+0.700"
+        assert format_value("selectivity_iptm_delta", -0.125) == "-0.125"
+        assert format_value("selectivity_iptm_delta", 0.0) == "0.000"
+        assert format_value("selectivity_iptm_delta", -0.0) == "0.000"
+        assert format_value("selectivity_iptm_delta", -0.0002) == "0.000"
+        assert format_value("selectivity_iptm_delta", 0.0002) == "0.000"
+
+    def test_clone_preserves_zero_seed_and_zero_sharpen_steps(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        prior = SimpleNamespace(
+            id="job-zero-vals",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="single_target",
+            status="succeeded",
+            inputs={
+                "preset": "single_target",
+                "target_chain": "A",
+                "hotspot_residues": ["A:L54"],
+                "binder_length_min": 65,
+                "binder_length_max": 65,
+                "num_designs": 4,
+                "seed": 0,
+                "n_steps": 75,
+                "sharpen_steps": 0,
+                "no_cys": False,
+                "use_mpnn": False,
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp = client.get("/tools/mosaic?clone_from=job-zero-vals")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert 'id="seed" min="0" max="2147483647" value="0"' in html
+        assert 'id="sharpen_steps" min="0" max="100" value="0"' in html
+        assert 'value="A:L54"' in html
+        # Single-target mode renders hidden contrastive fieldset disabled so
+        # browser HTML5 constraint validation never blocks single-target submits.
+        assert 'id="mosaic-contrastive-fieldset"' in html
+        assert 'id="mosaic-contrastive-fieldset" style="border:0; padding:0; margin:0; min-width:0;" disabled>' in html
+
+        prior_b = SimpleNamespace(
+            id="job-contrastive-open",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="succeeded",
+            inputs={
+                **prior.inputs,
+                "preset": "contrastive",
+                "counter_target_chain": "B",
+                "negative_weight": 1.25,
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior_b), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp_b = client.get("/tools/mosaic?clone_from=job-contrastive-open")
+        assert resp_b.status_code == 200
+        html_b = resp_b.get_data(as_text=True)
+        assert 'id="mosaic-contrastive-fieldset" style="border:0; padding:0; margin:0; min-width:0;" >' in html_b
+
+    def test_validate_route_and_error_rerender_and_filename_collision_and_bad_token(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        pdb_bytes = _make_pdb("A", n_res=20, start=50)
+
+        # 1. /tools/mosaic/validate rejects contrastive without counter-target.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()):
+            resp_val_miss = client.post(
+                "/tools/mosaic/validate",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "A",
+                    "target_pdb": (io.BytesIO(pdb_bytes), "target.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+            assert resp_val_miss.status_code == 200
+            assert resp_val_miss.get_json()["ok"] is False
+
+            resp_val_ok = client.post(
+                "/tools/mosaic/validate",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "A",
+                    "target_pdb": (io.BytesIO(pdb_bytes), "target.pdb"),
+                    "counter_target_pdb": (io.BytesIO(pdb_bytes), "counter.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+            assert resp_val_ok.status_code == 200
+            assert resp_val_ok.get_json()["ok"] is True
+
+        # 2. Malformed reuse_counter_pdb_token rejected before create_job, and
+        #    error re-render formats hotspot lists as comma-separated text (no repr).
+        create_called = False
+
+        def fail_if_called(**_kw):
+            nonlocal create_called
+            create_called = True
+            raise AssertionError("create_job must not be called on bad counter token")
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("shared.wallet_guard.wallet_release_hold"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.create_job", side_effect=fail_if_called):
+            resp_err = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "54, A:L58",
+                    "counter_target_chain": "A",
+                    "counter_hotspot_residues": "50, 52",
+                    "reuse_counter_pdb_token": "not-a-job-token",
+                    "target_pdb": (io.BytesIO(pdb_bytes), "target.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_err.status_code == 200
+        assert not create_called
+        err_html = resp_err.get_data(as_text=True)
+        assert 'value="54,A:L58"' in err_html
+        assert 'value="50,52"' in err_html
+        assert "[54," not in err_html
+
+        # 3. Colliding counter_-prefixed filenames never overwrite each other.
+        uploaded: list[str] = []
+
+        def fake_upload(*, user_id, job_id, filename, data, content_type="chemical/x-pdb"):
+            uploaded.append(filename)
+            return f"{user_id}/{job_id}/{filename}"
+
+        def fake_create(**kwargs):
+            return SimpleNamespace(
+                id="job-col-1",
+                job_token="tok-1",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.create_job", side_effect=fake_create), \
+                patch("blueprints.tools.upload_input", side_effect=fake_upload), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://s.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs"), \
+                patch("blueprints.tools.set_modal_call"), \
+                patch.object(mosaic_app.modal_client, "submit", return_value={"function_call_id": "fc-col"}):
+            resp_col = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "A",
+                    "target_pdb": (io.BytesIO(pdb_bytes), "counter_paralog.pdb"),
+                    "counter_target_pdb": (io.BytesIO(pdb_bytes), "counter_paralog.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_col.status_code in (302, 303), resp_col.get_data(as_text=True)
+        assert len(uploaded) == 2
+        assert uploaded[0] == "counter_paralog.pdb"
+        assert uploaded[1] != uploaded[0]
+        assert uploaded[1].startswith("counter_target_")

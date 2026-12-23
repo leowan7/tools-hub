@@ -37,6 +37,7 @@ import signal
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,8 @@ logger = logging.getLogger("mosaic_pipeline")
 SMOKE_RESULTS_PATH = "/tmp/smoke_results.json"
 RAW_ARCHIVE_PATH = "/tmp/raw_archive.tgz"
 DEFAULT_BOLTZ2_CKPT_PATH = "/root/.boltz/boltz2_conf.ckpt"
+KEEPALIVE_INTERVAL_S = 60
+CONTRASTIVE_ON_TARGET_FLOOR = 0.50
 
 # Provenance metadata recorded verbatim in config_used.json.
 MOSAIC_REPO_COMMIT = "42724be8d00d0e15ccefdd611142fdc4e870ab9f"
@@ -156,16 +159,41 @@ def _write_result(payload: dict[str, Any]) -> None:
         logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
+_URL_PATH_TOKEN_RE = re.compile(
+    r"(/(?:webhooks/modal|api/upload-urls)/[^/\s]+/)([^/?#\s\"'<>)]+)"
+)
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@\"'<>]+@")
+_SECRET_QUERY_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#\"'<>]+)\?[^\s\"'<>]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_MAX_FAIL_DETAIL_LEN = 2000
+
+
+def _redact_text(text: Any) -> str:
+    """Strip callback path tokens, URL userinfo/query strings, and Bearer secrets."""
+    raw = "" if text is None else str(text)
+    redacted = _URL_PATH_TOKEN_RE.sub(r"\1***", raw)
+    redacted = _URL_USERINFO_RE.sub(r"\1***@", redacted)
+    redacted = _SECRET_QUERY_RE.sub(r"\1?<redacted>", redacted)
+    redacted = _BEARER_RE.sub("Bearer <redacted>", redacted)
+    job_tok = os.environ.get("JOB_TOKEN", "").strip()
+    if len(job_tok) >= 8 and job_tok in redacted:
+        redacted = redacted.replace(job_tok, "***")
+    return redacted
+
+
 def _fail(
     bucket: str,
     check: str,
-    detail: str,
+    detail: Any,
     runtime_seconds: int | None = None,
 ) -> None:
-    logger.error("pipeline FAILED at %s/%s: %s", bucket, check, detail)
+    safe_detail = _redact_text(detail)[:_MAX_FAIL_DETAIL_LEN]
+    logger.error("pipeline FAILED at %s/%s: %s", bucket, check, safe_detail)
     payload: dict[str, Any] = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": detail},
+        "error": {"bucket": bucket, "check": check, "detail": safe_detail},
         "tier": os.environ.get("JOB_TIER", ""),
         "provider_job_id": os.environ.get("JOB_ID", ""),
     }
@@ -232,7 +260,9 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> None:
 
 def _heartbeat_url(webhook_url: str) -> str:
     parsed = urlparse(webhook_url)
-    return urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    return urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
 
 
 def send_heartbeat(
@@ -261,7 +291,7 @@ def send_heartbeat(
         resp = requests.post(_heartbeat_url(webhook_url), json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Heartbeat failed (%s): %s", stage, exc)
+        logger.warning("Heartbeat failed (%s): %s", stage, type(exc).__name__)
 
 
 def request_upload_urls(
@@ -274,9 +304,7 @@ def request_upload_urls(
         timeout=30,
     )
     if resp.status_code != 200:
-        raise RuntimeError(
-            f"upload_urls request failed: HTTP {resp.status_code} {resp.text[:200]}"
-        )
+        raise RuntimeError(f"upload_urls request failed: HTTP {resp.status_code}")
     return resp.json()["urls"]
 
 
@@ -285,9 +313,7 @@ def upload_file(url: str, data: bytes, content_type: str) -> None:
         url, data=data, headers={"Content-Type": content_type}, timeout=120
     )
     if resp.status_code not in (200, 201, 204):
-        raise RuntimeError(
-            f"upload failed: HTTP {resp.status_code} {resp.text[:200]}"
-        )
+        raise RuntimeError(f"upload failed: HTTP {resp.status_code}")
 
 
 # ===========================================================================
@@ -1010,8 +1036,9 @@ def resolve_and_verify_hotspots(
 def _validate_http_url(url: str, field_name: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        scheme = parsed.scheme or "<missing>"
         raise ValueError(
-            f"{field_name} must be an http:// or https:// URL, got {url!r}"
+            f"{field_name} must be an http:// or https:// URL with a host (got scheme {scheme!r})"
         )
     return url
 
@@ -1514,21 +1541,218 @@ def validate_batch_non_degenerate(results: list[dict[str, Any]]) -> None:
     """Reject silent-stub batches where >= 3 designs collapse to identical outputs."""
     if len(results) < 3:
         return
-    seqs = {r["binder_sequence"] for r in results}
+    seqs = {str(r.get("sequence") or r.get("binder_sequence") or "") for r in results}
     if len(seqs) == 1:
         raise ValueError(
             f"All {len(results)} designs produced the exact same sequence; "
             "rejecting as silent stub"
         )
-    score_pairs = {
-        (round(float(r["on_target"]["iptm"]), 6), round(float(r["on_target"]["mean_binder_plddt"]), 6))
-        for r in results
-    }
+    score_pairs = set()
+    for r in results:
+        scores = r.get("scores")
+        if isinstance(scores, dict) and "ipTM" in scores and "pLDDT" in scores:
+            score_pairs.add((round(float(scores["ipTM"]), 6), round(float(scores["pLDDT"]), 6)))
+        else:
+            on_t = r.get("on_target") or {}
+            score_pairs.add(
+                (round(float(on_t["iptm"]), 6), round(float(on_t["mean_binder_plddt"]), 6))
+            )
     if len(score_pairs) == 1:
         raise ValueError(
             f"All {len(results)} designs produced identical (iptm, mean_binder_plddt) "
             "scores; rejecting as silent stub"
         )
+
+
+def build_candidate_record(
+    *,
+    design_id: str,
+    seed: int,
+    binder_length: int,
+    binder_sequence: str,
+    on_conf: dict[str, Any],
+    counter_conf: dict[str, Any] | None = None,
+    pdb_key: str = "",
+    counter_pdb_key: str = "",
+    pdb_download_key: str = "",
+    counter_pdb_download_key: str = "",
+) -> dict[str, Any]:
+    """Build one canonical hub-compatible candidate dict (no inline per-residue arrays).
+
+    Expects ``on_conf`` / ``counter_conf`` to have already passed
+    ``validate_prediction_metrics`` on raw ``[0, 1]`` pLDDT values, then scales
+    pLDDT to ``[0, 100]`` for hub display and glossary alignment.
+    """
+    on_iptm = round(float(on_conf["iptm"]), 4)
+    on_plddt = round(float(on_conf["mean_binder_plddt"]) * 100.0, 2)
+    on_complex_plddt = round(float(on_conf["mean_complex_plddt"]) * 100.0, 2)
+    bt_pae = round(float(on_conf["mean_bt_pae"]), 3)
+    tb_pae = round(float(on_conf["mean_tb_pae"]), 3)
+    i_pae = round(0.5 * (float(on_conf["mean_bt_pae"]) + float(on_conf["mean_tb_pae"])), 3)
+
+    scores: dict[str, float] = {
+        "ipTM": on_iptm,
+        "pLDDT": on_plddt,
+        "complex_pLDDT": on_complex_plddt,
+        "i_pae": i_pae,
+        "bt_pae": bt_pae,
+        "tb_pae": tb_pae,
+    }
+    if counter_conf is not None:
+        c_iptm = round(float(counter_conf["iptm"]), 4)
+        c_i_pae = round(
+            0.5 * (float(counter_conf["mean_bt_pae"]) + float(counter_conf["mean_tb_pae"])),
+            3,
+        )
+        scores["counter_ipTM"] = c_iptm
+        scores["counter_i_pae"] = c_i_pae
+        scores["selectivity_iptm_delta"] = round(float(on_conf["iptm"]) - float(counter_conf["iptm"]), 4)
+
+    record: dict[str, Any] = {
+        "rank": 0,
+        "name": design_id,
+        "pdb_key": pdb_key,
+        "sequence": binder_sequence,
+        "binder_length": int(binder_length),
+        "seed": int(seed),
+        "scores": scores,
+    }
+    if counter_pdb_key:
+        record["counter_pdb_key"] = counter_pdb_key
+    if pdb_download_key:
+        record["pdb_download_key"] = pdb_download_key
+    if counter_pdb_download_key:
+        record["counter_pdb_download_key"] = counter_pdb_download_key
+    return record
+
+
+def build_heartbeat_candidate(cand: dict[str, Any], *, interim_rank: int) -> dict[str, Any]:
+    """Project a canonical candidate into the hub heartbeat ``new_candidate`` shape."""
+    scores = cand.get("scores") or {}
+    hb: dict[str, Any] = {
+        "rank": int(interim_rank),
+        "name": str(cand.get("name") or ""),
+        "pdb_key": str(cand.get("pdb_key") or ""),
+        "iptm": float(scores["ipTM"]),
+        "plddt": float(scores["pLDDT"]),
+        "i_pae": float(scores["i_pae"]),
+    }
+    if cand.get("counter_pdb_key"):
+        hb["counter_pdb_key"] = str(cand["counter_pdb_key"])
+    if "counter_ipTM" in scores:
+        hb["counter_iptm"] = float(scores["counter_ipTM"])
+    if "selectivity_iptm_delta" in scores:
+        hb["selectivity_iptm_delta"] = float(scores["selectivity_iptm_delta"])
+    return hb
+
+
+def rank_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    mode: str,
+    on_target_floor: float = CONTRASTIVE_ON_TARGET_FLOOR,
+) -> list[dict[str, Any]]:
+    """Sort candidates and stamp 1-based ``rank`` without mutating inputs.
+
+    - ``single_target``: descending ``ipTM``, ascending ``i_pae``, descending ``pLDDT``.
+    - ``contrastive``: tiered selectivity — designs with ``ipTM >= on_target_floor``
+      rank ahead of weak binders, ordered within each tier by descending
+      ``selectivity_iptm_delta``, descending ``ipTM``, ascending ``i_pae``,
+      descending ``pLDDT``.
+    """
+
+    def _key(c: dict[str, Any]) -> tuple[float, ...]:
+        s = c.get("scores") or {}
+        iptm = float(s.get("ipTM", -1e9))
+        i_pae = float(s.get("i_pae", 1e9))
+        plddt = float(s.get("pLDDT", -1e9))
+        if mode == "contrastive":
+            delta = float(s.get("selectivity_iptm_delta", -1e9))
+            tier = 1.0 if iptm >= on_target_floor else 0.0
+            return (-tier, -delta, -iptm, i_pae, -plddt)
+        return (-iptm, i_pae, -plddt)
+
+    ordered = sorted(candidates, key=_key)
+    return [{**cand, "rank": idx + 1} for idx, cand in enumerate(ordered)]
+
+
+def _upload_design_artifacts(
+    design_id: str,
+    design_dir: Path,
+    *,
+    mode: str,
+    upload_endpoint: str,
+    job_token: str,
+) -> tuple[dict[str, str], list[str]]:
+    """Upload per-design `.cif` and `.pdb` artifacts to hub Storage.
+
+    Returns ``(keys_by_slot, failed_filenames)``. Slots are ``pdb_key``,
+    ``pdb_download_key``, and (in contrastive mode) ``counter_pdb_key`` and
+    ``counter_pdb_download_key``. Never raises on transient upload failure so
+    raw archiving and remaining designs can still complete.
+    """
+    if not (upload_endpoint and job_token):
+        return {}, []
+
+    specs: list[tuple[str, str, Path, str]] = [
+        ("pdb_key", f"{design_id}_on_target.cif", design_dir / "on_target.cif", "chemical/x-mmcif"),
+        ("pdb_download_key", f"{design_id}_on_target.pdb", design_dir / "on_target.pdb", "chemical/x-pdb"),
+    ]
+    if mode == "contrastive":
+        specs.extend(
+            [
+                (
+                    "counter_pdb_key",
+                    f"{design_id}_counter_target.cif",
+                    design_dir / "counter_target.cif",
+                    "chemical/x-mmcif",
+                ),
+                (
+                    "counter_pdb_download_key",
+                    f"{design_id}_counter_target.pdb",
+                    design_dir / "counter_target.pdb",
+                    "chemical/x-pdb",
+                ),
+            ]
+        )
+
+    existing = [(slot, fname, path, ct) for slot, fname, path, ct in specs if path.is_file()]
+    if not existing:
+        return {}, []
+
+    filenames = [fname for _, fname, _, _ in existing]
+    uploaded_keys: dict[str, str] = {}
+    failed: list[str] = []
+    try:
+        urls = request_upload_urls(upload_endpoint, job_token, filenames)
+    except Exception as exc:  # noqa: BLE001
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = (
+            f"HTTP {status}"
+            if status is not None
+            else (_redact_text(str(exc)) if isinstance(exc, RuntimeError) else type(exc).__name__)
+        )
+        logger.warning("Upload URL request failed for %s: %s", design_id, reason)
+        return {}, filenames
+
+    for slot, fname, path, ct in existing:
+        url = urls.get(fname)
+        if not url:
+            failed.append(fname)
+            continue
+        try:
+            upload_file(url, path.read_bytes(), ct)
+            uploaded_keys[slot] = f"designs/{fname}"
+        except Exception as exc:  # noqa: BLE001
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = (
+                f"HTTP {status}"
+                if status is not None
+                else (_redact_text(str(exc)) if isinstance(exc, RuntimeError) else type(exc).__name__)
+            )
+            logger.warning("Upload failed for %s: %s", fname, reason)
+            failed.append(fname)
+    return uploaded_keys, failed
 
 
 # ===========================================================================
@@ -1914,6 +2138,27 @@ def main() -> None:
         config["num_designs"],
     )
 
+    progress_state: dict[str, Any] = {"stage": "starting", "completed": 0}
+    stop_keepalive = threading.Event()
+    keepalive_thread: threading.Thread | None = None
+
+    def _keepalive_loop() -> None:
+        while not stop_keepalive.wait(KEEPALIVE_INTERVAL_S):
+            send_heartbeat(
+                webhook_url,
+                job_id,
+                str(progress_state.get("stage") or "running"),
+                int(progress_state.get("completed") or 0),
+                config["num_designs"],
+                job_token=job_token,
+            )
+
+    if webhook_url and job_id:
+        keepalive_thread = threading.Thread(
+            target=_keepalive_loop, name="mosaic-keepalive", daemon=True
+        )
+        keepalive_thread.start()
+
     try:
         # 1. Download target (and optional counter-target) structures.
         target_path = _download_structure(
@@ -2025,6 +2270,7 @@ def main() -> None:
             _fail("input", "template", str(exc), int(time.monotonic() - t0))
 
         # 4. Load Boltz-2 offline from shared weights Volume (hub=False) & SolubleMPNN.
+        progress_state["stage"] = "loading_models"
         send_heartbeat(
             webhook_url, job_id, "loading_models", 0, config["num_designs"], job_token=job_token
         )
@@ -2062,6 +2308,7 @@ def main() -> None:
         # Cache features & compiled losses per binder_length to avoid recompiling.
         features_cache: dict[int, tuple[Any, Any | None, Any]] = {}
         results: list[dict[str, Any]] = []
+        failed_uploads: list[str] = []
 
         for idx in range(config["num_designs"]):
             design_seed = int(config["seed"]) + idx
@@ -2072,6 +2319,8 @@ def main() -> None:
             design_dir = designs_dir / design_id
             design_dir.mkdir(parents=True, exist_ok=True)
 
+            progress_state["stage"] = f"optimizing_{design_id}"
+            progress_state["completed"] = idx
             send_heartbeat(
                 webhook_url,
                 job_id,
@@ -2203,35 +2452,29 @@ def main() -> None:
                     design_seed=design_seed,
                 )
 
-            design_record: dict[str, Any] = {
-                "design_id": design_id,
-                "seed": design_seed,
-                "binder_length": binder_len,
-                "binder_sequence": binder_sequence,
-                "on_target": on_conf,
-                "counter_target": counter_conf,
-                "selectivity_iptm_delta": (
-                    round(on_conf["iptm"] - counter_conf["iptm"], 4)
-                    if counter_conf is not None
-                    else None
-                ),
-            }
-            results.append(design_record)
+            uploaded_keys, design_failed = _upload_design_artifacts(
+                design_id,
+                design_dir,
+                mode=config["mode"],
+                upload_endpoint=upload_endpoint,
+                job_token=job_token,
+            )
+            failed_uploads.extend(design_failed)
 
-            # Optional per-design upload if hub upload endpoint is provided.
-            if upload_endpoint and job_token:
-                try:
-                    cif_name = f"{design_id}_on_target.cif"
-                    urls = request_upload_urls(upload_endpoint, job_token, [cif_name])
-                    if cif_name in urls:
-                        upload_file(
-                            urls[cif_name],
-                            (design_dir / "on_target.cif").read_bytes(),
-                            "chemical/x-mmcif",
-                        )
-                        design_record["uploaded_cif"] = cif_name
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Upload skipped/failed for %s: %s", design_id, exc)
+            cand = build_candidate_record(
+                design_id=design_id,
+                seed=design_seed,
+                binder_length=binder_len,
+                binder_sequence=binder_sequence,
+                on_conf=on_conf,
+                counter_conf=counter_conf,
+                pdb_key=uploaded_keys.get("pdb_key", ""),
+                counter_pdb_key=uploaded_keys.get("counter_pdb_key", ""),
+                pdb_download_key=uploaded_keys.get("pdb_download_key", ""),
+                counter_pdb_download_key=uploaded_keys.get("counter_pdb_download_key", ""),
+            )
+            results.append(cand)
+            progress_state["completed"] = idx + 1
 
             send_heartbeat(
                 webhook_url,
@@ -2239,26 +2482,29 @@ def main() -> None:
                 f"completed_{design_id}",
                 idx + 1,
                 config["num_designs"],
-                new_candidate={
-                    "design_id": design_id,
-                    "binder_sequence": binder_sequence,
-                    "iptm": on_conf["iptm"],
-                    "mean_binder_plddt": on_conf["mean_binder_plddt"],
-                    "selectivity_iptm_delta": design_record["selectivity_iptm_delta"],
-                },
+                new_candidate=build_heartbeat_candidate(cand, interim_rank=idx + 1),
                 job_token=job_token,
             )
 
         validate_batch_non_degenerate(results)
+        ranked_candidates = rank_candidates(results, mode=config["mode"])
 
         runtime_s = int(time.monotonic() - t0)
+        ranking_metric = (
+            "selectivity_iptm_delta" if config["mode"] == "contrastive" else "ipTM"
+        )
         summary = {
             "status": "COMPLETED",
             "tool": "mosaic",
             "tier": job_tier,
             "provider_job_id": job_id,
             "mode": config["mode"],
-            "designs_completed": len(results),
+            "seed": config["seed"],
+            "no_cys": config["no_cys"],
+            "use_mpnn": config["use_mpnn"],
+            "negative_weight": config["negative_weight"],
+            "ranking_metric": ranking_metric,
+            "designs_completed": len(ranked_candidates),
             "designs_total": config["num_designs"],
             "runtime_seconds": runtime_s,
             "target_resolved_hotspots": [h.to_dict() for h in target_hotspots],
@@ -2267,18 +2513,30 @@ def main() -> None:
                 if config["mode"] == "contrastive"
                 else None
             ),
-            "designs": results,
+            "failed_uploads": failed_uploads,
+            "candidates": ranked_candidates,
         }
         (work_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
         )
         _write_result(summary)
-        logger.info("Mosaic run COMPLETED: %d designs in %d s", len(results), runtime_s)
+        send_heartbeat(
+            webhook_url,
+            job_id,
+            "complete",
+            len(ranked_candidates),
+            config["num_designs"],
+            job_token=job_token,
+        )
+        logger.info("Mosaic run COMPLETED: %d designs in %d s", len(ranked_candidates), runtime_s)
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001
-        _fail("runtime", type(exc).__name__, str(exc), int(time.monotonic() - t0))
+        _fail("pipeline", type(exc).__name__, str(exc), int(time.monotonic() - t0))
     finally:
+        stop_keepalive.set()
+        if keepalive_thread is not None:
+            keepalive_thread.join(timeout=5)
         # Mandatory complete raw data capture — always archives the entire work_dir.
         _ship_raw(work_dir)
         if owns_work_dir:

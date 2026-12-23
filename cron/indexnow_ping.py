@@ -36,6 +36,7 @@ _TOOL_ADAPTER_MODULES: tuple[str, ...] = (
     "tools.esmfold2_design",
     "tools.germinal",
     "tools.iggm",
+    "tools.mosaic",
     "tools.mpnn",
     "tools.opendde",
     "tools.proteina",
