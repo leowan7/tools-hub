@@ -9,7 +9,7 @@
 # - Commercially permissive runtime dependencies only (MIT / Apache-2.0 /
 #   BSD-3-Clause / MPL-2.0 / NVIDIA CUDA EULA).
 # - ZERO PyRosetta, ZERO GPL, ZERO non-commercial weights (no AF3, no ESM3,
-#   no Protenix-v2, no OpenDDE v2).
+#   no Protenix-v2).
 # - Reuses the existing ``boltz2-weights`` Modal Volume at ``/root/.boltz``
 #   (converting ``boltz2_conf.ckpt`` locally offline via ``jfold`` with
 #   ``hub=False``) rather than duplicating weights in the image.

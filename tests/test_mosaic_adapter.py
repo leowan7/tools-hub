@@ -615,7 +615,33 @@ class TestMosaicFlaskRoutes:
                             "counter_ipTM": 0.14,
                             "selectivity_iptm_delta": 0.70,
                         },
-                    }
+                    },
+                    {
+                        "rank": 2,
+                        "name": "mosaic_design_001",
+                        "pdb_key": "designs/mosaic_design_001_on_target.cif",
+                        "sequence": "A" * 65,
+                        "scores": {
+                            "ipTM": 0.7501,
+                            "pLDDT": 88.0,
+                            "i_pae": 5.5,
+                            "counter_ipTM": 0.7503,
+                            "selectivity_iptm_delta": -0.0002,
+                        },
+                    },
+                    {
+                        "rank": 3,
+                        "name": "mosaic_design_002",
+                        "pdb_key": "designs/mosaic_design_002_on_target.cif",
+                        "sequence": "G" * 65,
+                        "scores": {
+                            "ipTM": 0.60,
+                            "pLDDT": 82.0,
+                            "i_pae": 7.0,
+                            "counter_ipTM": 0.725,
+                            "selectivity_iptm_delta": -0.125,
+                        },
+                    },
                 ],
             },
             error=None,
@@ -654,8 +680,87 @@ class TestMosaicFlaskRoutes:
         html = resp_page.get_data(as_text=True)
         assert "On-target complex" in html
         assert "Counter-target complex" in html
+        assert 'aria-pressed="true"' in html
+        assert 'aria-pressed="false"' in html
+        assert ".complex-toggle-btn.is-active" in html
+        assert "+0.700" in html
+        assert "-0.125" in html
+        assert ">-0.000</td>" not in html
+        assert ">+0.000</td>" not in html
+        assert ">0.000</td>" in html
+        assert "toggle between the on-target and counter-target complexes" in html
+        assert "side by side" not in html
         assert "mol-viewer-counter-" in html
         assert "A:L50" in html
+
+        from shared.metric_glossary import format_value
+
+        assert format_value("selectivity_iptm_delta", 0.7) == "+0.700"
+        assert format_value("selectivity_iptm_delta", -0.125) == "-0.125"
+        assert format_value("selectivity_iptm_delta", 0.0) == "0.000"
+        assert format_value("selectivity_iptm_delta", -0.0) == "0.000"
+        assert format_value("selectivity_iptm_delta", -0.0002) == "0.000"
+        assert format_value("selectivity_iptm_delta", 0.0002) == "0.000"
+
+    def test_clone_preserves_zero_seed_and_zero_sharpen_steps(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        prior = SimpleNamespace(
+            id="job-zero-vals",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="single_target",
+            status="succeeded",
+            inputs={
+                "preset": "single_target",
+                "target_chain": "A",
+                "hotspot_residues": ["A:L54"],
+                "binder_length_min": 65,
+                "binder_length_max": 65,
+                "num_designs": 4,
+                "seed": 0,
+                "n_steps": 75,
+                "sharpen_steps": 0,
+                "no_cys": False,
+                "use_mpnn": False,
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp = client.get("/tools/mosaic?clone_from=job-zero-vals")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert 'id="seed" min="0" max="2147483647" value="0"' in html
+        assert 'id="sharpen_steps" min="0" max="100" value="0"' in html
+        assert 'value="A:L54"' in html
+        # Single-target mode renders hidden contrastive fieldset disabled so
+        # browser HTML5 constraint validation never blocks single-target submits.
+        assert 'id="mosaic-contrastive-fieldset"' in html
+        assert 'id="mosaic-contrastive-fieldset" style="border:0; padding:0; margin:0; min-width:0;" disabled>' in html
+
+        prior_b = SimpleNamespace(
+            id="job-contrastive-open",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="succeeded",
+            inputs={
+                **prior.inputs,
+                "preset": "contrastive",
+                "counter_target_chain": "B",
+                "negative_weight": 1.25,
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior_b), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            resp_b = client.get("/tools/mosaic?clone_from=job-contrastive-open")
+        assert resp_b.status_code == 200
+        html_b = resp_b.get_data(as_text=True)
+        assert 'id="mosaic-contrastive-fieldset" style="border:0; padding:0; margin:0; min-width:0;" >' in html_b
 
     def test_validate_route_and_error_rerender_and_filename_collision_and_bad_token(self, mosaic_app):
         client = mosaic_app.test_client()

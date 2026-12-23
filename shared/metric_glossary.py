@@ -330,7 +330,7 @@ GLOSSARY: dict[str, dict] = {
         "label": "Counter ipTM",
         "definition": (
             "Predicted interface pTM of the designed binder against the "
-            "counter-target paralog in Mosaic contrastive mode (0–1 scale). "
+            "counter-target paralog in Mosaic contrastive mode (0 to 1 scale). "
             "Lower values indicate weaker predicted off-target binding."
         ),
         "good_range": "lower is better for selectivity",
@@ -350,9 +350,9 @@ GLOSSARY: dict[str, dict] = {
         "label": "Complex pLDDT",
         "definition": (
             "Mean per-residue pLDDT across the full binder and target complex "
-            "on a 0–100 scale."
+            "on a 0 to 100 scale."
         ),
-        "good_range": "90 or more very high confidence; 70–90 confident",
+        "good_range": "90 or more very high confidence; 70 to 90 confident",
         "citation": "Jumper et al., Nature 2021 (AlphaFold2)",
     },
     "bt_pae": {
@@ -469,7 +469,15 @@ def format_value(metric_key: str, raw) -> str:
     if fmt == "str":
         return str(raw) if raw else "—"
     try:
-        return format(float(raw), fmt)
+        val = float(raw)
+        formatted = format(val, fmt)
+        if formatted.startswith(("-", "+")):
+            try:
+                if float(formatted) == 0.0:
+                    return formatted[1:]
+            except ValueError:
+                pass
+        return formatted
     except (TypeError, ValueError):
         return str(raw) if raw is not None else "—"
 

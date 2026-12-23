@@ -38,6 +38,14 @@
       border-color: var(--accent, #2B9E7E);
       background: rgba(43, 158, 126, 0.08);
     }
+    .mosaic-mode-card:has(input:focus-visible) {
+      outline: 2px solid var(--accent, #2B9E7E);
+      outline-offset: 2px;
+    }
+    .mosaic-mode-card input[type="radio"] {
+      margin-top: 0.2rem;
+      flex-shrink: 0;
+    }
     .mosaic-inline-row {
       display: flex;
       gap: 0.85rem;
@@ -91,7 +99,7 @@
           <div class="mosaic-mode-grid">
             {% for p in adapter.presets %}
               <label class="mosaic-mode-card">
-                <div style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.35rem;">
+                <div style="display:flex; align-items:flex-start; gap:0.5rem; margin-bottom:0.35rem;">
                   <input type="radio" name="preset" value="{{ p.slug }}" {{ pre_checked(pre_fill, "preset", p.slug, loop.first) }}>
                   <strong>{{ p.label }}</strong>
                 </div>
@@ -133,6 +141,7 @@
           {% endcall %}
 
           <div id="mosaic-contrastive-fields" style="{% if not is_contrastive %}display:none;{% endif %} margin-bottom: 1rem;">
+            <fieldset id="mosaic-contrastive-fieldset" style="border:0; padding:0; margin:0; min-width:0;" {% if not is_contrastive %}disabled{% endif %}>
             {% call form_section("Counter-target (contrastive negative design)", "{counter_target_pdb}, chain {counter_target_chain}", open=true) %}
             {% if counter_pdb_source %}
               <div style="margin-bottom: 1rem; padding: 0.85rem 1rem; background: rgba(74, 222, 128, 0.08); border-left: 3px solid #4ade80; border-radius: var(--radius-sm); max-width: 560px;">
@@ -175,9 +184,10 @@
               Relative weight on the off-target penalty (0.05 to 5.0, default 0.75). Higher values push counter-target binding down more strongly.
             </div>
             {% endcall %}
+            </fieldset>
           </div>
 
-          {% call form_section("Binder length and batch size", "{num_designs#design}, {binder_length_min}-{binder_length_max} aa", open=true) %}
+          {% call form_section("Binder length and batch size", "{num_designs#design}, {binder_length_min} to {binder_length_max} aa", open=true) %}
           <div class="mosaic-inline-row">
             <div>
               <label for="binder_length_min" class="label" style="display:block; margin-bottom: 0.4rem;">Min binder length (aa)</label>
@@ -211,44 +221,41 @@
           </div>
           {% endcall %}
 
-          <details style="margin-bottom: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.75rem 1rem; background: var(--bg-surface);">
-            <summary style="cursor: pointer; font-weight: 600; font-size: 0.9rem; color: var(--text-primary);">
-              Advanced settings
-            </summary>
-            <div style="margin-top: 1rem;">
-              <label for="seed" class="label" style="display:block; margin-bottom: 0.4rem;">Random seed <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
-              <input type="number" name="seed" id="seed" min="0" max="2147483647" {{ pre_value(pre_fill, "seed", "") }}
-                     class="mosaic-input" style="max-width: 200px;">
-              <div class="mosaic-help">
-                Leave blank to generate a fresh random seed automatically. Cloned runs keep the original seed so you can reproduce a batch, or clear this field to sample new binders.
-              </div>
+          {% set _seed_val = pre_fill.get("seed") if (pre_fill and pre_fill.get("seed") is not none and pre_fill.get("seed") != "") else "" %}
+          {% set _sharpen_val = pre_fill.get("sharpen_steps") if (pre_fill and pre_fill.get("sharpen_steps") is not none and pre_fill.get("sharpen_steps") != "") else "50" %}
+          {% call form_section("Advanced settings", "{n_steps} soft, {sharpen_steps} sharpen", open=false) %}
+            <label for="seed" class="label" style="display:block; margin-bottom: 0.4rem;">Random seed <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
+            <input type="number" name="seed" id="seed" min="0" max="2147483647" value="{{ _seed_val }}"
+                   class="mosaic-input" style="max-width: 200px;">
+            <div class="mosaic-help">
+              Leave blank to generate a fresh random seed automatically. Cloned runs keep the original seed so you can reproduce a batch, or clear this field to sample new binders.
+            </div>
 
-              <div class="mosaic-inline-row">
-                <div>
-                  <label for="n_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Soft optimization steps</label>
-                  <input type="number" name="n_steps" id="n_steps" min="10" max="150" {{ pre_value(pre_fill, "n_steps", "75") }}
-                         class="mosaic-input" style="max-width: 140px;">
-                </div>
-                <div>
-                  <label for="sharpen_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Sharpening steps</label>
-                  <input type="number" name="sharpen_steps" id="sharpen_steps" min="0" max="100" {{ pre_value(pre_fill, "sharpen_steps", "50") }}
-                         class="mosaic-input" style="max-width: 140px;">
-                </div>
+            <div class="mosaic-inline-row">
+              <div>
+                <label for="n_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Soft optimization steps</label>
+                <input type="number" name="n_steps" id="n_steps" min="10" max="150" {{ pre_value(pre_fill, "n_steps", "75") }}
+                       class="mosaic-input" style="max-width: 140px;">
               </div>
-              <div class="mosaic-help">
-                Controls the simplex gradient optimization schedule (default 75 soft steps followed by 50 sharpening steps).
-              </div>
-
-              <input type="hidden" name="use_mpnn_present" value="1">
-              <label style="display:inline-flex; align-items:center; gap:0.5rem; margin-bottom: 0.25rem; cursor:pointer;">
-                <input type="checkbox" name="use_mpnn" value="1" {% if use_mpnn_checked %}checked{% endif %}>
-                <span>Include SolubleMPNN inverse-folding loss (<code>use_mpnn</code>)</span>
-              </label>
-              <div class="mosaic-help" style="margin-bottom: 0;">
-                Encourages well-packed, soluble sequences during optimization.
+              <div>
+                <label for="sharpen_steps" class="label" style="display:block; margin-bottom: 0.4rem;">Sharpening steps</label>
+                <input type="number" name="sharpen_steps" id="sharpen_steps" min="0" max="100" value="{{ _sharpen_val }}"
+                       class="mosaic-input" style="max-width: 140px;">
               </div>
             </div>
-          </details>
+            <div class="mosaic-help">
+              Controls the simplex gradient optimization schedule (default 75 soft steps followed by 50 sharpening steps).
+            </div>
+
+            <input type="hidden" name="use_mpnn_present" value="1">
+            <label style="display:inline-flex; align-items:center; gap:0.5rem; margin-bottom: 0.25rem; cursor:pointer;">
+              <input type="checkbox" name="use_mpnn" value="1" {% if use_mpnn_checked %}checked{% endif %}>
+              <span>Include SolubleMPNN inverse-folding loss (<code>use_mpnn</code>)</span>
+            </label>
+            <div class="mosaic-help" style="margin-bottom: 0;">
+              Encourages well-packed, soluble sequences during optimization.
+            </div>
+          {% endcall %}
 
           {{ field_campaign(prefilled=pre_fill) }}
 
@@ -296,31 +303,39 @@
           viewerId: 'hotspot-viewer',
           emptyMessageId: 'hotspot-empty',
           surfaceToggleId: 'hotspot-surface-toggle',
-          clearBtnId: 'hotspot-clear-btn'
+          clearBtnId: 'hotspot-clear-btn',
+          preserveRichTokens: true
         });
       }
 
       var contrastiveBox = document.getElementById('mosaic-contrastive-fields');
+      var contrastiveFieldset = document.getElementById('mosaic-contrastive-fieldset');
       var counterFile = document.getElementById('counter_target_pdb');
       var numDesigns = document.getElementById('num_designs');
       var hasCounterReuse = !!document.querySelector('input[name="reuse_counter_pdb_token"]');
       var radios = document.querySelectorAll('input[type="radio"][name="preset"]');
 
-      function syncMode() {
+      function syncMode(fromEvent) {
         var sel = document.querySelector('input[type="radio"][name="preset"]:checked');
         var contrastive = sel && sel.value === 'contrastive';
         if (contrastiveBox) contrastiveBox.style.display = contrastive ? '' : 'none';
+        if (contrastiveFieldset) contrastiveFieldset.disabled = !contrastive;
         if (counterFile) counterFile.required = !!(contrastive && !hasCounterReuse);
         if (numDesigns) {
           numDesigns.max = contrastive ? '8' : '16';
           if (contrastive && parseInt(numDesigns.value, 10) > 8) {
             numDesigns.value = '8';
+            if (!fromEvent) {
+              try {
+                numDesigns.dispatchEvent(new Event('change', { bubbles: true }));
+              } catch (_) {}
+            }
           }
         }
       }
 
-      radios.forEach(function (r) { r.addEventListener('change', syncMode); });
-      syncMode();
+      radios.forEach(function (r) { r.addEventListener('change', function () { syncMode(true); }); });
+      syncMode(false);
     });
   </script>
   {{ prefill_script(pre_fill) }}

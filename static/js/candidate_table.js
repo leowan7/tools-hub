@@ -575,7 +575,9 @@
       var bar = btn.closest('.cand-complex-bar');
       if (bar) {
         bar.querySelectorAll('.complex-toggle-btn').forEach(function (b) {
-          b.classList.toggle('is-active', b === btn);
+          var active = b === btn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
       }
       if (showCounter && btn.dataset.pdbUrl && window.initMolViewerFromUrl) {

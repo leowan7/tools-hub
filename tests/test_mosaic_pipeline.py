@@ -940,3 +940,112 @@ class TestCanonicalCandidatesAndUploads:
         assert "counter_pdb_download_key" not in keys
         assert failed == ["mosaic_design_000_counter_target.pdb"]
         assert len(uploaded) == 3
+
+    def test_heartbeat_strips_query_and_redacts_errors(self, monkeypatch, caplog):
+        posted: list[str] = []
+
+        def fake_post(url, **_kw):
+            posted.append(url)
+            return type("R", (), {"status_code": 200})()
+
+        monkeypatch.setattr(mp.requests, "post", fake_post)
+        mp.send_heartbeat(
+            "https://hub.example/webhooks/modal/job-1/tok;p=1?secret=LEAK123#frag",
+            "job-1",
+            "running",
+        )
+        assert posted == ["https://hub.example/webhooks/heartbeat"]
+
+        def fail_post(url, **_kw):
+            raise RuntimeError(
+                "POST failed https://hub.example/webhooks/modal/job-1/SECRET_TOK?sig=SECRET_SIG Bearer TOP_SECRET"
+            )
+
+        monkeypatch.setattr(mp.requests, "post", fail_post)
+        with caplog.at_level("WARNING"):
+            mp.send_heartbeat("https://hub.example/webhooks/modal/job-1/tok", "job-1", "running")
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SECRET_TOK" not in joined
+        assert "SECRET_SIG" not in joined
+        assert "TOP_SECRET" not in joined
+
+    def test_upload_artifacts_and_fail_redact_presigned_tokens(self, tmp_path, monkeypatch, caplog):
+        design_dir = tmp_path / "mosaic_design_000"
+        design_dir.mkdir()
+        (design_dir / "on_target.cif").write_text("data_on\n", encoding="utf-8")
+
+        secret_url = "https://storage.example/upload/file.cif?token=SUPER_SECRET_UPLOAD_TOK"
+
+        monkeypatch.setattr(
+            mp,
+            "request_upload_urls",
+            lambda _ep, _tok, fnames: {f: secret_url for f in fnames},
+        )
+
+        def boom_upload(_url, _data, _ct):
+            raise RuntimeError(f"PUT failed for {secret_url} with Bearer BEARER_SECRET_XYZ")
+
+        monkeypatch.setattr(mp, "upload_file", boom_upload)
+        with caplog.at_level("WARNING"):
+            keys, failed = mp._upload_design_artifacts(
+                "mosaic_design_000",
+                design_dir,
+                mode="single_target",
+                upload_endpoint="https://hub.invalid/upload",
+                job_token="tok",
+            )
+        assert keys == {}
+        assert failed == ["mosaic_design_000_on_target.cif"]
+        joined = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SUPER_SECRET_UPLOAD_TOK" not in joined
+        assert "BEARER_SECRET_XYZ" not in joined
+
+        smoke_file = tmp_path / "smoke.json"
+        monkeypatch.setattr(mp, "SMOKE_RESULTS_PATH", str(smoke_file))
+        monkeypatch.setenv("JOB_TOKEN", "ENV_JOB_SECRET_987654")
+        with pytest.raises(SystemExit):
+            mp._fail(
+                "pipeline",
+                "boom",
+                (
+                    f"line1 {secret_url}\n"
+                    "line2 https://tools.ranomics.com/webhooks/modal/job-123/PATH_WEBHOOK_SECRET\n"
+                    "line3 https://tools.ranomics.com/api/upload-urls/job-123/PATH_UPLOAD_SECRET\n"
+                    "line4 https://user:PASS_SECRET@proxy.example/path\n"
+                    "line5 ftp://storage.example/obj?token=FTP_QUERY_SECRET\n"
+                    "line6 Bearer BEARER_SECRET_XYZ env=ENV_JOB_SECRET_987654"
+                ),
+            )
+        smoke_text = smoke_file.read_text(encoding="utf-8")
+        for secret in (
+            "SUPER_SECRET_UPLOAD_TOK",
+            "PATH_WEBHOOK_SECRET",
+            "PATH_UPLOAD_SECRET",
+            "PASS_SECRET",
+            "FTP_QUERY_SECRET",
+            "BEARER_SECRET_XYZ",
+            "ENV_JOB_SECRET_987654",
+        ):
+            assert secret not in smoke_text
+
+        # Direct _redact_text edge cases: None, non-string, and detail length cap.
+        assert mp._redact_text(None) == ""
+        assert mp._redact_text(42) == "42"
+        assert "/webhooks/modal/job-1/***" in mp._redact_text(
+            "https://hub.example/webhooks/modal/job-1/SECRET_A"
+        )
+        assert "/api/upload-urls/job-1/***" in mp._redact_text(
+            "https://hub.example/api/upload-urls/job-1/SECRET_B"
+        )
+        with pytest.raises(ValueError) as excinfo:
+            mp._validate_http_url("ftp://storage.example/obj?token=RAW_FTP_TOK", "input_presigned_url")
+        assert "RAW_FTP_TOK" not in str(excinfo.value)
+
+        import json as _json
+
+        long_smoke = tmp_path / "smoke_long.json"
+        monkeypatch.setattr(mp, "SMOKE_RESULTS_PATH", str(long_smoke))
+        with pytest.raises(SystemExit):
+            mp._fail("pipeline", "boom", "X" * 5000)
+        long_data = _json.loads(long_smoke.read_text(encoding="utf-8"))
+        assert len(long_data["error"]["detail"]) <= mp._MAX_FAIL_DETAIL_LEN

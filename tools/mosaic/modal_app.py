@@ -567,10 +567,11 @@ def run_tool(payload: Any) -> dict:
     ``payload`` accepts either a dict (hub dispatch) or a JSON string.
     """
     t0 = time.monotonic()
-    payload_dict = _normalize_payload(payload)
+    payload = _normalize_payload(payload)
     work_dir = tempfile.mkdtemp(prefix="mosaic_")
-    env = _merged_environment(payload_dict, work_dir=work_dir)
+    env = _merged_environment(payload)
     _start_beat(env)
+    env["MOSAIC_WORK_DIR"] = work_dir
     cmd = [_PYTHON, "-u", _RUN_PIPELINE_REMOTE]
 
     print(f"[run_tool] spawning: {' '.join(cmd)}", flush=True)
@@ -596,7 +597,7 @@ def run_tool(payload: Any) -> dict:
     raw_info: dict[str, str] = {}
     returncode = -1
     timed_out = False
-    job_id = str(payload_dict.get("job_id") or "")
+    job_id = str(payload.get("job_id") or "")
     try:
         popen_kwargs: dict[str, Any] = (
             {"start_new_session": True} if hasattr(os, "setsid") else {}

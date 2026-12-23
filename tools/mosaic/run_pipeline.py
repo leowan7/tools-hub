@@ -159,16 +159,41 @@ def _write_result(payload: dict[str, Any]) -> None:
         logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
+_URL_PATH_TOKEN_RE = re.compile(
+    r"(/(?:webhooks/modal|api/upload-urls)/[^/\s]+/)([^/?#\s\"'<>)]+)"
+)
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@\"'<>]+@")
+_SECRET_QUERY_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#\"'<>]+)\?[^\s\"'<>]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_MAX_FAIL_DETAIL_LEN = 2000
+
+
+def _redact_text(text: Any) -> str:
+    """Strip callback path tokens, URL userinfo/query strings, and Bearer secrets."""
+    raw = "" if text is None else str(text)
+    redacted = _URL_PATH_TOKEN_RE.sub(r"\1***", raw)
+    redacted = _URL_USERINFO_RE.sub(r"\1***@", redacted)
+    redacted = _SECRET_QUERY_RE.sub(r"\1?<redacted>", redacted)
+    redacted = _BEARER_RE.sub("Bearer <redacted>", redacted)
+    job_tok = os.environ.get("JOB_TOKEN", "").strip()
+    if len(job_tok) >= 8 and job_tok in redacted:
+        redacted = redacted.replace(job_tok, "***")
+    return redacted
+
+
 def _fail(
     bucket: str,
     check: str,
-    detail: str,
+    detail: Any,
     runtime_seconds: int | None = None,
 ) -> None:
-    logger.error("pipeline FAILED at %s/%s: %s", bucket, check, detail)
+    safe_detail = _redact_text(detail)[:_MAX_FAIL_DETAIL_LEN]
+    logger.error("pipeline FAILED at %s/%s: %s", bucket, check, safe_detail)
     payload: dict[str, Any] = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": detail},
+        "error": {"bucket": bucket, "check": check, "detail": safe_detail},
         "tier": os.environ.get("JOB_TIER", ""),
         "provider_job_id": os.environ.get("JOB_ID", ""),
     }
@@ -235,7 +260,9 @@ def _ship_raw(work_dir: Path, dest: str | None = None) -> None:
 
 def _heartbeat_url(webhook_url: str) -> str:
     parsed = urlparse(webhook_url)
-    return urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    return urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
 
 
 def send_heartbeat(
@@ -264,7 +291,7 @@ def send_heartbeat(
         resp = requests.post(_heartbeat_url(webhook_url), json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Heartbeat failed (%s): %s", stage, exc)
+        logger.warning("Heartbeat failed (%s): %s", stage, type(exc).__name__)
 
 
 def request_upload_urls(
@@ -277,9 +304,7 @@ def request_upload_urls(
         timeout=30,
     )
     if resp.status_code != 200:
-        raise RuntimeError(
-            f"upload_urls request failed: HTTP {resp.status_code} {resp.text[:200]}"
-        )
+        raise RuntimeError(f"upload_urls request failed: HTTP {resp.status_code}")
     return resp.json()["urls"]
 
 
@@ -288,9 +313,7 @@ def upload_file(url: str, data: bytes, content_type: str) -> None:
         url, data=data, headers={"Content-Type": content_type}, timeout=120
     )
     if resp.status_code not in (200, 201, 204):
-        raise RuntimeError(
-            f"upload failed: HTTP {resp.status_code} {resp.text[:200]}"
-        )
+        raise RuntimeError(f"upload failed: HTTP {resp.status_code}")
 
 
 # ===========================================================================
@@ -1013,8 +1036,9 @@ def resolve_and_verify_hotspots(
 def _validate_http_url(url: str, field_name: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        scheme = parsed.scheme or "<missing>"
         raise ValueError(
-            f"{field_name} must be an http:// or https:// URL, got {url!r}"
+            f"{field_name} must be an http:// or https:// URL with a host (got scheme {scheme!r})"
         )
     return url
 
@@ -1702,7 +1726,13 @@ def _upload_design_artifacts(
     try:
         urls = request_upload_urls(upload_endpoint, job_token, filenames)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Upload URL request failed for %s: %s", design_id, exc)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = (
+            f"HTTP {status}"
+            if status is not None
+            else (_redact_text(str(exc)) if isinstance(exc, RuntimeError) else type(exc).__name__)
+        )
+        logger.warning("Upload URL request failed for %s: %s", design_id, reason)
         return {}, filenames
 
     for slot, fname, path, ct in existing:
@@ -1714,7 +1744,13 @@ def _upload_design_artifacts(
             upload_file(url, path.read_bytes(), ct)
             uploaded_keys[slot] = f"designs/{fname}"
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Upload failed for %s: %s", fname, exc)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = (
+                f"HTTP {status}"
+                if status is not None
+                else (_redact_text(str(exc)) if isinstance(exc, RuntimeError) else type(exc).__name__)
+            )
+            logger.warning("Upload failed for %s: %s", fname, reason)
             failed.append(fname)
     return uploaded_keys, failed
 

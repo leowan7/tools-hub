@@ -324,7 +324,7 @@ function main() {
   for (const click of scenario.clicks || []) {
     const before = hotspotEl.value;
     const pickingProxy = {
-      atom: { resno: click.resno, chainname: click.chain },
+      atom: { resno: click.resno, chainname: click.chain, inscode: click.inscode || '' },
     };
     for (const fn of clickHandlers) fn(pickingProxy);
     if (hotspotEl.value === before) ignoredClicks.push(click);

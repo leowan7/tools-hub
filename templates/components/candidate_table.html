@@ -342,6 +342,18 @@
 .cand-table .cand-row.cand-row-top:hover {
   background: rgba(43, 158, 126, .10);
 }
+.complex-toggle-btn.is-active,
+.complex-toggle-btn.is-active:hover,
+.complex-toggle-btn.is-active:focus {
+  border-color: var(--accent, #2B9E7E);
+  background: rgba(43, 158, 126, .16);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.complex-toggle-btn:focus-visible {
+  outline: 2px solid var(--accent, #2B9E7E);
+  outline-offset: 2px;
+}
 .cand-rank-top-badge {
   display: inline-block;
   margin-left: .35rem;
@@ -1253,9 +1265,11 @@
                    number rather than an honest gap. #}
                 {% set disp = '—' %}
                 {% set fval = '' %}
+              {% elif col == 'selectivity_iptm_delta' %}
+                {% set _delta_fmt = '%+.3f' | format(fval) %}
+                {% set disp = '0.000' if _delta_fmt in ('+0.000', '-0.000') else _delta_fmt %}
               {% elif col in ('ipTM', 'pTM', 'shape_complementarity',
-                              'CDR_iPTM_proxy', 'counter_ipTM',
-                              'selectivity_iptm_delta') %}
+                              'CDR_iPTM_proxy', 'counter_ipTM') %}
                 {% set disp = '%.3f' | format(fval) %}
               {% elif col == 'pLDDT' %}
                 {% set disp = '%.1f' | format(fval) %}
@@ -1375,12 +1389,13 @@
             {% set raw_counter_pdb_dl_key = cand.get('counter_pdb_download_key', '') if cand is mapping else '' %}
             {% set counter_pdb_dl_key = (raw_counter_pdb_dl_key | string) if raw_counter_pdb_dl_key else '' %}
             {% if (counter_pdb_key or pdb_dl_key or counter_pdb_dl_key) and not is_example %}
-            <div class="cand-complex-bar" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.55rem 1.25rem; border-bottom:1px solid var(--border); background:var(--bg-elevated);">
+            <div class="cand-complex-bar" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:0.65rem 1.25rem; padding:0.55rem 1.25rem; border-bottom:1px solid var(--border); background:var(--bg-elevated);">
               {% if counter_pdb_key %}
               <div style="display:inline-flex; gap:0.35rem;" role="group" aria-label="Complex view toggle">
                 <button type="button"
                         class="btn-secondary complex-toggle-btn is-active"
                         style="padding:0.25rem 0.65rem; font-size:0.8rem;"
+                        aria-pressed="true"
                         data-complex="on"
                         data-on-viewer="mol-viewer-{{ scope }}-{{ idx }}"
                         data-counter-viewer="mol-viewer-counter-{{ scope }}-{{ idx }}">
@@ -1389,6 +1404,7 @@
                 <button type="button"
                         class="btn-secondary complex-toggle-btn"
                         style="padding:0.25rem 0.65rem; font-size:0.8rem;"
+                        aria-pressed="false"
                         data-complex="counter"
                         data-on-viewer="mol-viewer-{{ scope }}-{{ idx }}"
                         data-counter-viewer="mol-viewer-counter-{{ scope }}-{{ idx }}"
