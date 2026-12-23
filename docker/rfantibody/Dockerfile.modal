@@ -30,22 +30,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl -LsSf --retry 5 --retry-delay 10 https://astral.sh/uv/install.sh | sh && \
     ln -sf /root/.local/bin/uv /usr/local/bin/uv
 
-# ---------- Clone RFantibody (PINNED 2026-08-05) ----------
+# ---------- Clone RFantibody (PINNED 2026-12-23) ----------
 # Was `git clone --depth 1` with no ref, so the deployed image held whatever
-# `main` happened to be on its build date. Pinned to upstream main HEAD as
-# of 2026-08-05 ("Add JSON and TCR-MHC support", #89, 2026-03-05).
+# `main` happened to be on its build date. Previously pinned (2026-08-05) to
+# 8fe311415754e0276d1a39c87c57e69c88927a2d (#89), whose uv.lock pointed to
+# data.dgl.ai (expired Nov 2026, NXDOMAIN; RosettaCommons/RFantibody#108).
+# Bumped to upstream main HEAD (merge of PR #109, 2026-11-19), which moves
+# only 5 commits ahead of #89: docs site setup (#103), LICENSE clarifying MIT
+# covers both code and model weights (947fd3dd), and #109 hosting the
+# reproducibly rebuilt dgl-2.4.0+cu118 wheel (torch 2.3 / cp310) as GitHub
+# release asset `deps-dgl-2.4.0` pinned by SHA-256 in uv.lock
+# (3bcbbc6387ac67d5785353b3b067db49d131f5b455d385cfaa7f4b4a3a4d195d).
+# Zero changes to runtime Python code, CLI entry points, Quiver format, or
+# model weights.
 #
 # Editing this file busts modal.Image.from_dockerfile's content-hash cache
-# and forces a rebuild, which is what MOVES RFantibody from its unknown
-# previous commit to this one. Re-pin only after a smoke run passes.
-ARG RFANTIBODY_SHA=8fe311415754e0276d1a39c87c57e69c88927a2d
+# and forces a rebuild, moving RFantibody from 8fe31141 to efe4b904.
+# Re-pin only after a GPU smoke run passes on the rebuilt image.
+ARG RFANTIBODY_SHA=efe4b9040f051edc229e9318ead586ff76236c9b
 RUN git clone https://github.com/RosettaCommons/RFantibody.git $RFANTIBODY_DIR && \
     cd $RFANTIBODY_DIR && git checkout $RFANTIBODY_SHA && \
     echo "RFantibody pinned to $(git rev-parse HEAD)"
 
-# ---------- Install via uv sync (registers CLI entry points) ----------
+# ---------- Install via uv sync --frozen (enforces uv.lock hashes) ----------
 RUN cd $RFANTIBODY_DIR && \
-    uv sync && \
+    uv sync --frozen && \
     echo "=== Verifying CLI entry points ===" && \
     .venv/bin/rfdiffusion --help > /dev/null 2>&1 && echo "rfdiffusion OK" && \
     .venv/bin/proteinmpnn --help > /dev/null 2>&1 && echo "proteinmpnn OK" && \
@@ -99,6 +108,7 @@ RUN echo "=== Layer 1 fail-fast checks ===" && \
     which qvscorefile && qvscorefile --help > /dev/null && echo "qvscorefile CLI OK" && \
     which qvextract && qvextract --help > /dev/null && echo "qvextract CLI OK" && \
     python -c "import torch; assert torch.__version__.startswith(('2.3', '2.4')), torch.__version__; print('torch', torch.__version__)" && \
+    python -c "import dgl, os, subprocess, torch; assert dgl.__version__ == '2.4.0+cu118', dgl.__version__; assert torch.__version__.split('+')[0] == '2.3.1', torch.__version__; g = dgl.graph(([0, 1], [1, 2])); assert g.num_nodes() == 3; d = os.path.dirname(dgl.__file__); libs = [os.path.join(d, 'libdgl.so'), os.path.join(d, 'graphbolt', 'libgraphbolt_pytorch_2.3.1.so'), os.path.join(d, 'dgl_sparse', 'libdgl_sparse_pytorch_2.3.1.so')]; assert all(os.path.isfile(p) and any('(NEEDED)' in ln and '[libcudart.so.11.0]' in ln for ln in subprocess.check_output(['readelf', '-d', p], text=True).splitlines()) for p in libs); assert os.path.isfile(os.path.join(d, 'tensoradapter', 'pytorch', 'libtensoradapter_pytorch_2.3.1.so')); print('dgl', dgl.__version__, 'CUDA 11.8 ELF OK')" && \
     python -c "import rfantibody; print('rfantibody import OK')" && \
     python -c "from Bio.PDB import PDBParser; print('biopython import OK')" && \
     echo "=== All Layer 1 checks passed ==="
