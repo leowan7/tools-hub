@@ -19,11 +19,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ---------- PyTorch + DGL ----------
 # PyTorch 2.2.2+cu118 uses cuDNN 8, matching JAX 0.4.23 requirements.
+# DGL: data.dgl.ai expired in Nov 2026 (dmlc/dgl#7935, RosettaCommons/RFantibody#108),
+# causing `pip install dgl -f https://data.dgl.ai/...` to silently fall back to
+# CPU-only PyPI dgl==2.1.0 (missing libgraphbolt_pytorch_2.2.2.so). Download the
+# official DGL 2.4.0 conda package for torch 2.2 / CUDA 11.8 / cp310 from
+# anaconda.org, verify its SHA-256, repackage its site-packages tree (excluding
+# bytecode caches and .egg-info) as a wheel, and install that local wheel with pip.
+COPY docker/rfdiffusion/install_dgl_from_conda.py /tmp/install_dgl_from_conda.py
 RUN python3 -m pip install --no-cache-dir \
     torch==2.2.2 torchvision==0.17.2 \
     --index-url https://download.pytorch.org/whl/cu118 && \
     python3 -m pip install --no-cache-dir torchdata==0.7.1 && \
-    python3 -m pip install --no-cache-dir dgl -f https://data.dgl.ai/wheels/torch-2.2/cu118/repo.html
+    curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -A "ranomics-rfdiffusion-build/1.0" \
+        https://conda.anaconda.org/dglteam/label/th22_cu118/linux-64/dgl-2.4.0.th22.cu118-py310_0.tar.bz2 \
+        -o /tmp/dgl.tar.bz2 && \
+    mkdir -p /tmp/dgl_wheel && \
+    python3 /tmp/install_dgl_from_conda.py \
+        --conda-package /tmp/dgl.tar.bz2 \
+        --out-dir /tmp/dgl_wheel && \
+    python3 -m pip install --no-cache-dir \
+        /tmp/dgl_wheel/dgl-2.4.0+cu118-cp310-cp310-manylinux1_x86_64.whl && \
+    rm -rf /tmp/dgl.tar.bz2 /tmp/dgl_wheel /tmp/install_dgl_from_conda.py
 RUN find / -xdev -uid +65533 -exec chown root:root {} + 2>/dev/null || true
 
 # ---------- RFdiffusion + SE3Transformer (PINNED 2026-08-05) ----------
@@ -104,7 +121,7 @@ COPY backend/tests/fixtures/target_pdl1.pdb /opt/smoke_target.pdb
 # Fails `modal deploy` cheaply (no GPU) if any piece of the pipeline is
 # missing. See docs/SMOKE-TEST-SPEC.md section "Layer 1".
 RUN python3 -c "import torch; assert torch.__version__.startswith('2.2'), torch.__version__" && \
-    python3 -c "import dgl" && \
+    python3 -c "import dgl, os, subprocess; assert dgl.__version__ == '2.4.0+cu118', dgl.__version__; g = dgl.graph(([0, 1], [1, 2])); assert g.num_nodes() == 3; d = os.path.dirname(dgl.__file__); libs = [os.path.join(d, 'libdgl.so'), os.path.join(d, 'graphbolt', 'libgraphbolt_pytorch_2.2.2.so'), os.path.join(d, 'dgl_sparse', 'libdgl_sparse_pytorch_2.2.2.so')]; assert all(os.path.isfile(p) and any('(NEEDED)' in ln and '[libcudart.so.11.0]' in ln for ln in subprocess.check_output(['readelf', '-d', p], text=True).splitlines()) for p in libs); assert os.path.isfile(os.path.join(d, 'tensoradapter', 'pytorch', 'libtensoradapter_pytorch_2.2.2.so'))" && \
     python3 -c "import hydra, omegaconf, e3nn, opt_einsum, pyrsistent" && \
     python3 -c "import se3_transformer" && \
     python3 -c "import Bio.PDB, requests, pandas" && \
