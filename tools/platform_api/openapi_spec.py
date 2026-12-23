@@ -257,10 +257,12 @@ def build_spec() -> dict[str, Any]:
                         "Moves the experiment from 'QuoteSent' to "
                         "'WaitingForMaterials'. Returns 409 with `code: "
                         "quote_not_confirmable` if the status is not "
-                        "'QuoteSent', or `code: quote_not_finalized` if it is "
+                        "'QuoteSent', `code: quote_not_finalized` if it is "
                         "'QuoteSent' but no price has been posted yet "
-                        "(total_usd is null). Fetch GET /experiments/{id}/quote "
-                        "first and confirm only once total_usd is present."
+                        "(total_usd is null), or `code: quote_expired` if "
+                        "valid_until has passed. Fetch GET "
+                        "/experiments/{id}/quote first and confirm only once "
+                        "total_usd is present and unexpired."
                     ),
                     "parameters": [
                         {

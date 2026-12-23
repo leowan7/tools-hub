@@ -38,7 +38,7 @@
             <div class="control-group" id="upload-section">
               <span class="control-label">Structure file</span>
               <div class="upload-zone" id="upload-zone">
-                <input type="file" id="pdb-file" accept=".pdb,.cif">
+                <input type="file" id="pdb-file" accept=".pdb,.cif,.mmcif">
                 <label for="pdb-file" class="upload-label">
                   <svg class="upload-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
@@ -117,6 +117,7 @@
       {% set HANDOFF_ERRORS = {
            "not_numeric": "Hotspot residues must be numbers.",
            "no_hotspots": "No epitope residues to carry over. Pick an epitope and run the feasibility analysis first.",
+           "too_many_hotspots": "You can carry over at most 500 hotspot residues.",
            "stage_failed": "Could not stage the target for that tool. Try again, or upload the structure on the tool form.",
          } %}
       {% set handoff_error = HANDOFF_ERRORS.get(request.args.get("handoff_error")) %}

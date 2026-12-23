@@ -56,6 +56,7 @@ Environment
 from __future__ import annotations
 
 import logging
+import math
 import os
 import secrets
 import threading
@@ -636,7 +637,19 @@ class ModalClient:
 
         # GPU pipeline apps return a dict with "smoke_result" (inline payload on
         # smoke/mini_pilot tiers) + "exit_code" + "provider_job_id".
-        return _interpret_pipeline_return(raw_result)
+        try:
+            return _interpret_pipeline_return(raw_result)
+        except Exception as exc:  # pragma: no cover — defensive guard
+            logger.warning(
+                "Modal return interpretation failed for fc=%s",
+                function_call_id, exc_info=True,
+            )
+            return {
+                "status": "error",
+                "result": None,
+                "gpu_seconds_used": None,
+                "error": f"malformed Modal return: {exc}",
+            }
 
     # -- cancel -----------------------------------------------------------
 
@@ -718,6 +731,36 @@ def _import_modal():
         return None
 
 
+def _extract_gpu_seconds(*candidates: Any) -> Any:
+    """Return the first finite positive numeric runtime, falling back to 0 if present."""
+    saw_zero = False
+    for val in candidates:
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and math.isfinite(val):
+            if val > 0:
+                return val
+            if val == 0:
+                saw_zero = True
+    return 0 if saw_zero else None
+
+
+def _parse_exit_code(raw: Any) -> tuple[int, bool]:
+    """Parse ``raw`` into ``(exit_code, valid)`` without raising or coercing bool."""
+    if raw is None:
+        return 0, True
+    if isinstance(raw, bool):
+        return 1, False
+    if isinstance(raw, int):
+        return raw, True
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip()), True
+        except ValueError:
+            return 1, False
+    return 1, False
+
+
 def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
     """Translate an external Modal app function return into poll() shape.
 
@@ -746,12 +789,81 @@ def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
             "error": f"unexpected Modal return type: {type(raw_result).__name__}",
         }
 
-    exit_code = int(raw_result.get("exit_code") or 0)
+    raw_exit_code = raw_result.get("exit_code")
+    exit_code, exit_code_valid = _parse_exit_code(raw_exit_code)
+    if not exit_code_valid:
+        return {
+            "status": "error",
+            "result": None,
+            "gpu_seconds_used": None,
+            "error": f"invalid exit_code in Modal return: {raw_exit_code!r}",
+        }
     smoke = raw_result.get("smoke_result")
+    timed_out_flag = raw_result.get("timed_out") is True
+
+    if isinstance(smoke, dict):
+        expected_job_id = str(raw_result.get("provider_job_id") or "").strip()
+        smoke_job_id = str(
+            smoke.get("provider_job_id") or smoke.get("job_id") or ""
+        ).strip()
+        if expected_job_id and smoke_job_id and smoke_job_id != expected_job_id:
+            if timed_out_flag:
+                # Stale smoke_result must not hijack a genuine timeout or poison
+                # its runtime/error fields — drop it and fall into timeout handling.
+                smoke = None
+            else:
+                return {
+                    "status": "failed",
+                    "result": None,
+                    "gpu_seconds_used": None,
+                    "exit_code": exit_code,
+                    "error_bucket": "pipeline",
+                    "error": (
+                        "stale smoke_result provider_job_id mismatch "
+                        f"(expected {expected_job_id}, got {smoke_job_id})"
+                    ),
+                }
+
+    smoke_err = smoke.get("error") if isinstance(smoke, dict) else None
+    smoke_err_bucket = (
+        smoke_err.get("bucket") if isinstance(smoke_err, dict) else None
+    )
+    if timed_out_flag or (
+        exit_code == 124 and smoke_err_bucket == "modal_timeout"
+    ):
+        gpu_s = _extract_gpu_seconds(
+            smoke.get("runtime_seconds") if isinstance(smoke, dict) else None,
+            smoke.get("gpu_seconds") if isinstance(smoke, dict) else None,
+            raw_result.get("runtime_seconds"),
+        )
+        return {
+            "status": "timeout",
+            "result": None,
+            "gpu_seconds_used": gpu_s,
+            "exit_code": exit_code or 124,
+            "error_bucket": smoke_err_bucket or "modal_timeout",
+            "error": _stringify_error(smoke_err) or "subprocess timed out",
+        }
 
     if isinstance(smoke, dict):
         status_raw = str(smoke.get("status") or "").upper()
         if status_raw == "COMPLETED":
+            if exit_code != 0:
+                return {
+                    "status": "failed",
+                    "result": None,
+                    "gpu_seconds_used": _extract_gpu_seconds(
+                        smoke.get("runtime_seconds"),
+                        smoke.get("gpu_seconds"),
+                        raw_result.get("runtime_seconds"),
+                    ),
+                    "exit_code": exit_code,
+                    "error_bucket": "pipeline",
+                    "error": (
+                        "pipeline returned COMPLETED with non-zero "
+                        f"exit_code={exit_code}"
+                    ),
+                }
             # Two shapes land here:
             #   - Composite tools (mini_pilot legacy) nest results under
             #     ``smoke["output"]`` so the webhook path and the inline
@@ -780,10 +892,10 @@ def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
             return {
                 "status": "succeeded",
                 "result": output,
-                "gpu_seconds_used": (
-                    smoke.get("runtime_seconds")
-                    if smoke.get("runtime_seconds") is not None
-                    else smoke.get("gpu_seconds")
+                "gpu_seconds_used": _extract_gpu_seconds(
+                    smoke.get("runtime_seconds"),
+                    smoke.get("gpu_seconds"),
+                    raw_result.get("runtime_seconds"),
                 ),
                 "exit_code": exit_code,
                 "error": None,
@@ -793,7 +905,11 @@ def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
             return {
                 "status": "failed",
                 "result": None,
-                "gpu_seconds_used": smoke.get("runtime_seconds"),
+                "gpu_seconds_used": _extract_gpu_seconds(
+                    smoke.get("runtime_seconds"),
+                    smoke.get("gpu_seconds"),
+                    raw_result.get("runtime_seconds"),
+                ),
                 "exit_code": exit_code,
                 # The bucket travels separately from the flattened string: the
                 # poll path (blueprints/jobs.py::job_status) rebuilds an error
@@ -809,20 +925,6 @@ def _interpret_pipeline_return(raw_result: Any) -> Dict[str, Any]:
             "result": smoke,
             "gpu_seconds_used": None,
             "error": f"unexpected smoke_result.status: {status_raw!r}",
-        }
-
-    # Subprocess timeout reported inline by the Modal wrapper (e.g.
-    # tools/mosaic/modal_app.py catches TimeoutExpired with grace for raw
-    # archiving and returns timed_out=True with smoke_result=None). Route to
-    # status="timeout" so settle_from_poll invokes timeout_stuck_job and
-    # preserves streamed designs under timeout_with_delivery.
-    if raw_result.get("timed_out") is True and smoke is None:
-        return {
-            "status": "timeout",
-            "result": None,
-            "gpu_seconds_used": None,
-            "exit_code": exit_code,
-            "error": "Modal subprocess timed out before completing all designs",
         }
 
     # smoke_result missing: pipeline used the webhook path. Modal is

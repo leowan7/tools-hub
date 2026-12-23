@@ -107,6 +107,6 @@ def _viewer_is_staff() -> bool:
 
     if not has_request_context():
         return False
-    from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+    from shared.auth import is_staff_email  # noqa: PLC0415
 
-    return session.get("user_email", "") in STAFF_EMAILS
+    return is_staff_email(session.get("user_email", ""))

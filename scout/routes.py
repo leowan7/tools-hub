@@ -65,8 +65,9 @@ from scout.ratelimit import (
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_EXTENSIONS = {".pdb", ".cif"}
+ALLOWED_EXTENSIONS = {".pdb", ".cif", ".mmcif"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+_MAX_HANDOFF_HOTSPOTS = 500
 
 # ---------------------------------------------------------------------------
 # Anonymous-access policy
@@ -517,7 +518,7 @@ def _extract_structure_title(path: Path, suffix: str) -> str:
             return match.group(1).strip().title()
         return ""
 
-    if suffix == ".cif":
+    if suffix in (".cif", ".mmcif"):
         match = re.search(r"_struct\.title\s+'([^']+)'", text, re.IGNORECASE)
         if match:
             return match.group(1).strip()
@@ -533,11 +534,30 @@ def _extract_structure_title(path: Path, suffix: str) -> str:
 
 
 def _find_input_file(job_dir: Path) -> "Path | None":
-    for ext in (".pdb", ".cif"):
+    for ext in (".pdb", ".cif", ".mmcif"):
         candidate = job_dir / f"input{ext}"
         if candidate.exists():
             return candidate
     return None
+
+
+def _viewer_format(pdb_path: "Path | None") -> str:
+    """Return the 3Dmol.js format identifier for *pdb_path* ('pdb' or 'cif')."""
+    if pdb_path is None:
+        return "pdb"
+    suffix = pdb_path.suffix.lower()
+    if suffix in (".cif", ".mmcif"):
+        return "cif"
+    return suffix.lstrip(".") or "pdb"
+
+
+def _safe_display_filename(raw_name: str, fallback: str = "structure.pdb") -> str:
+    """Strip directory separators and control characters from an upload filename."""
+    name = Path(str(raw_name or "").replace("\\", "/")).name
+    name = re.sub(r"[\x00-\x1f\x7f]+", "", name).strip()
+    if not name or name in (".", ".."):
+        return fallback
+    return name[:200]
 
 
 _GENERIC_ERROR = "Analysis failed. Check that the PDB is valid and try again."
@@ -1041,7 +1061,7 @@ def upload():
         return jsonify({
             "error": (
                 f'Unsupported file type "{suffix}". '
-                "Please upload a .pdb or .cif file."
+                "Please upload a .pdb, .cif, or .mmcif file."
             )
         }), 400
 
@@ -1070,7 +1090,9 @@ def upload():
 
     return jsonify({
         "job_id": job_id,
-        "filename": uploaded_file.filename,
+        "filename": _safe_display_filename(
+            uploaded_file.filename, fallback=f"input{suffix}"
+        ),
         "chains": [
             {"id": chain.id, "residue_count": chain.residue_count, "name": chain.name}
             for chain in result.chains
@@ -1548,7 +1570,7 @@ def analyze():
         e.pop("centroid_y", None)
         e.pop("centroid_z", None)
 
-    pdb_format = pdb_path.suffix.lstrip(".") if pdb_path else "pdb"
+    pdb_format = _viewer_format(pdb_path)
 
     analyze_cache = {
         "epitopes": top3,
@@ -1725,7 +1747,7 @@ def progress():
                     "download_url": url_for("scout.download", job_id=job_id),
                     "download_url_full": url_for("scout.download", job_id=job_id) + "?full=1",
                     "pdb_url": url_for("scout.serve_pdb", job_id=job_id),
-                    "pdb_format": pdb_path.suffix.lstrip("."),
+                    "pdb_format": _viewer_format(pdb_path),
                     "chain": chain_id,
                 }})
             except Exception as exc:
@@ -1888,7 +1910,7 @@ def _feasibility_payload(
             "scout.feasibility_download", job_id=job_id, chain=chain_id
         ),
         "pdb_url": url_for("scout.serve_pdb", job_id=job_id),
-        "pdb_format": pdb_path.suffix.lstrip("."),
+        "pdb_format": _viewer_format(pdb_path),
         "chain": chain_id,
         "known_binder_overlaps": _get_binder_overlaps(job_dir, epitope_residues, chain_id),
     }
@@ -2378,12 +2400,21 @@ def handoff_to_tool():
 
     hotspots: list[int] = []
     if hotspots_raw:
+        raw_tokens = [tok.strip() for tok in hotspots_raw.split(",") if tok.strip()]
+        if len(raw_tokens) > _MAX_HANDOFF_HOTSPOTS:
+            return _handoff_failed(
+                "too_many_hotspots",
+                scout_job_id,
+                scout_epitope_id or "",
+                target_chain,
+            )
+        seen_hotspots: set[int] = set()
         try:
-            hotspots = [
-                int(tok.strip())
-                for tok in hotspots_raw.split(",")
-                if tok.strip()
-            ]
+            for tok in raw_tokens:
+                val = int(tok)
+                if val not in seen_hotspots:
+                    seen_hotspots.add(val)
+                    hotspots.append(val)
         except ValueError:
             return _handoff_failed(
                 "not_numeric", scout_job_id, scout_epitope_id or "", target_chain

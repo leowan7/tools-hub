@@ -86,13 +86,13 @@ _MAX_HOTSPOTS = 64                    # run_pipeline.MAX_HOTSPOTS
 # Sanity ceiling only -- the wallet's per-tool hard cap is what bounds spend.
 # 200 is where the container's own wall-clock runs out, not a policy pick:
 # tools/rfd4/modal_app.py::run_tool kills the subprocess at
-# ``max(60, _MAX_SESSION_S - 30)`` = 2670 s, and scope section 4.3's measured
-# fit ``65 + 12.3 x N`` seconds reaches that at N = 211 on the 115 aa target
+# ``max(60, _MAX_SESSION_S - 120)`` = 2580 s, and scope section 4.3's measured
+# fit ``65 + 12.3 x N`` seconds reaches that at N = 204 on the 115 aa target
 # it was measured on. A larger target reaches it sooner, which is what the
 # preflight runtime-ceiling gate is for (shared/pdb_preflight.py::
 # _check_size_envelope, via _RFD4.size.runtime_ceiling_s).
 #
-# CHECKED AGAINST THE OTHER FIT TOO, because N=211 comes from the eager
+# CHECKED AGAINST THE OTHER FIT TOO, because N=204 comes from the eager
 # rung-3 run. Scope section 5.8's fit over the production configuration,
 # ``128 + 4.3 x (N-1) + 20 x (B-1) + 21``, puts N=200 near 1005 s for a
 # single padded length bucket -- so rung 3 is the tighter of the two bases

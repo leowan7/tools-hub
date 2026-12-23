@@ -1823,7 +1823,12 @@ def _download_structure(url: str, dest: Path, label: str) -> Path:
                 dest.unlink()
         except OSError:
             pass
-        _fail("input", f"download_{label}", f"{label} structure download failed: {exc}")
+        if isinstance(exc, ValueError):
+            reason = str(exc)
+        else:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = f"HTTP {status}" if status is not None else type(exc).__name__
+        _fail("input", f"download_{label}", f"{label} structure download failed: {reason}")
 
     if not dest.is_file() or dest.stat().st_size < 100:
         _fail("input", f"download_{label}", f"downloaded {label} structure is empty or tiny")

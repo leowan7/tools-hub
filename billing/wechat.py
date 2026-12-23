@@ -14,6 +14,7 @@ PaymentIntent metadata; ``webhooks/stripe.py`` credits the stored ``amount_usd``
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -133,25 +134,58 @@ def create_cny_payment_intent(
     ``params`` are extra ``PaymentIntent.create`` arguments for that method.
     Returns ``(payment_intent_dict, None)`` or ``(None, error)``.
     """
-    label = _LABELS[channel]
-    if not user_id:
+    label = _LABELS.get(channel)
+    if label is None:
+        return None, "This payment method is not supported."
+    if not user_id or not isinstance(user_id, str):
         return None, "Missing user_id."
-    try:
-        amount_cny = Decimal(str(quote["amount_cny"]))
-        amount_usd, err = validate_topup_amount(quote["amount_usd"])
-        quoted_at = int(quote["quoted_at"])
-    except (KeyError, TypeError, ValueError, InvalidOperation):
+    if not isinstance(quote, dict):
         return None, "Quote is invalid. Pick an amount again."
-    if err:
-        return None, err
-    if time.time() - quoted_at > QUOTE_TTL_SECONDS:
-        return None, "That price has expired. Pick an amount again for a fresh price."
+    try:
+        raw_cny = quote["amount_cny"]
+        raw_usd = quote["amount_usd"]
+        raw_quoted_at = quote["quoted_at"]
+        raw_rate = quote["usd_cny_rate"]
+        if any(
+            isinstance(v, bool) or v is None
+            for v in (raw_cny, raw_usd, raw_quoted_at, raw_rate)
+        ):
+            raise TypeError("boolean or missing quote field")
+        amount_cny = Decimal(str(raw_cny))
+        amount_usd, err = validate_topup_amount(raw_usd)
+        rate = Decimal(str(raw_rate))
+        if isinstance(raw_quoted_at, float) and not math.isfinite(raw_quoted_at):
+            raise ValueError("non-finite quoted_at")
+        quoted_at = int(raw_quoted_at)
+        if err:
+            return None, err
+        if (
+            not amount_cny.is_finite()
+            or amount_cny <= 0
+            or amount_cny != amount_cny.quantize(Decimal("0.01"))
+            or not rate.is_finite()
+            or not (_RATE_MIN <= rate <= _RATE_MAX)
+        ):
+            return None, "Quote is invalid. Pick an amount again."
+        expected_cny = (amount_usd * rate).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        if amount_cny != expected_cny:
+            return None, "Quote is invalid. Pick an amount again."
+        now_ts = int(time.time())
+        if now_ts - quoted_at > QUOTE_TTL_SECONDS:
+            return None, "That price has expired. Pick an amount again for a fresh price."
+        if quoted_at - now_ts > 60:
+            return None, "Quote is invalid. Pick an amount again."
+        amount_fen = int((expected_cny * 100).to_integral_exact())
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
+        return None, "Quote is invalid. Pick an amount again."
+    if amount_fen <= 0:
+        return None, "Quote is invalid. Pick an amount again."
     stripe = _stripe_client()
     if stripe is None:
         return None, "Stripe is not configured."
     try:
         intent = stripe.PaymentIntent.create(
-            amount=int(amount_cny * 100),
+            amount=amount_fen,
             currency="cny",
             payment_method_types=[channel],
             payment_method_data={"type": channel},
@@ -162,8 +196,8 @@ def create_cny_payment_intent(
                 "kind": "topup",
                 "channel": channel,
                 "amount_usd": str(amount_usd),
-                "amount_cny": str(amount_cny),
-                "usd_cny_rate": str(quote.get("usd_cny_rate") or ""),
+                "amount_cny": str(expected_cny),
+                "usd_cny_rate": str(rate),
                 "rate_date": str(quote.get("rate_date") or ""),
             },
             **params,

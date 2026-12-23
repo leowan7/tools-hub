@@ -12,9 +12,6 @@ wrapped view sets ``g.wallet_hold_consumed = True``. That behaviour was
 byte-identical to the previous in-``app`` definition until a zero estimate
 stopped returning early and started skipping only the hold -- see the comment
 on ``free_run`` below for why the frozen-wallet check has to stay in the path.
-
-NOTE: this is distinct from the legacy, unused ``shared.wallet.requires_wallet``
-(a different signature, applied to no route). Do not conflate them.
 """
 
 import logging

@@ -320,12 +320,17 @@ def run_pipeline(
     # ------------------------------------------------------------------
     # Step 1: Parse structure — PDB or mmCIF depending on file extension
     # ------------------------------------------------------------------
-    if pdb_path.suffix.lower() == ".cif":
+    if pdb_path.suffix.lower() in (".cif", ".mmcif"):
         parser = MMCIFParser(QUIET=True)
     else:
         parser = PDBParser(QUIET=True)
     structure = parser.get_structure("target", str(pdb_path))
-    model = structure[0]
+    models = list(structure.get_models())
+    if not models:
+        raise ScoutInputError(
+            "No models were found in the structure. Verify that this is a valid PDB or mmCIF file."
+        )
+    model = models[0]
 
     # ------------------------------------------------------------------
     # Step 2: Validate chain exists
@@ -648,12 +653,17 @@ def run_feasibility_pipeline(
             progress_callback(stage, pct)
 
     # Step 1: Parse structure
-    if pdb_path.suffix.lower() == ".cif":
+    if pdb_path.suffix.lower() in (".cif", ".mmcif"):
         parser = MMCIFParser(QUIET=True)
     else:
         parser = PDBParser(QUIET=True)
     structure = parser.get_structure("target", str(pdb_path))
-    model = structure[0]
+    models = list(structure.get_models())
+    if not models:
+        raise ScoutInputError(
+            "No models were found in the structure. Verify that this is a valid PDB or mmCIF file."
+        )
+    model = models[0]
 
     available_chains = [c.get_id() for c in model.get_chains()]
     if chain_id not in available_chains:

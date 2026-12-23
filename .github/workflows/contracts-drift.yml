@@ -14,15 +14,19 @@ on:
       - 'contracts/**'
       - '.github/workflows/contracts-drift.yml'
 
+permissions:
+  contents: read
+
 jobs:
   verify-contracts-sha:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: Verify contracts SHA256
         run: |
           set -euo pipefail
           cd contracts
-          # Fails when rpc.py or upload_urls.py no longer matches the lock.
+          # Fails when any locked contract file no longer matches the lock.
           # Refresh CONTRACTS_SHA256.lock in the same change.
           sha256sum -c CONTRACTS_SHA256.lock

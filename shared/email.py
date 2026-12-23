@@ -2046,22 +2046,19 @@ def _resolve_user_email(user_id: str) -> Optional[str]:
     if not user_id:
         return None
     try:
+        from shared.auth import find_auth_user_by_id  # noqa: PLC0415
         from shared.credits import get_service_client  # noqa: PLC0415
 
         client = get_service_client()
         if client is None:
             return None
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
-
-        for user in list_all_auth_users(client):
-            uid = getattr(user, "id", None) or (
-                user.get("id") if isinstance(user, dict) else None
-            )
-            if uid == user_id:
-                email = getattr(user, "email", None) or (
-                    user.get("email") if isinstance(user, dict) else None
-                )
-                return email
+        user = find_auth_user_by_id(client, user_id)
+        if user is None:
+            return None
+        email = getattr(user, "email", None) or (
+            user.get("email") if isinstance(user, dict) else None
+        )
+        return email
     except Exception:
         logger.warning(
             "wallet email: could not resolve email for user %s",

@@ -66,14 +66,14 @@ def test_there_is_at_least_one_ceiling_tool():
 
     rfd4 is the third, and the first whose ceiling was read out of THIS repo
     rather than llm-proteinDesigner: tools/rfd4/modal_app.py stops the
-    subprocess at ``max(60, _MAX_SESSION_S - 30)`` = 2670s. It is also the
+    subprocess at ``max(60, _MAX_SESSION_S - 120)`` = 2580s. It is also the
     first ceiling tool whose hard_cap_target_aa sits BELOW the largest sizes
     this file parametrizes, which is what the branch in
     test_a_run_that_cannot_finish_is_refused now accounts for.
     """
-    # germinal is the fourth. Its ceiling is 21570 s, read off the 21600 s
-    # session its container requests less the 30 s subprocess margin, the same
-    # way rfd4's 2670 s is read off its 2700 s session
+    # germinal is the fourth. Its ceiling is 21480 s, read off the 21600 s
+    # session its container requests less the 120 s subprocess teardown margin,
+    # the same way rfd4's 2580 s is read off its 2700 s session
     # (shared/pdb_preflight_rules.py::_GERMINAL, and the derivation is
     # commented at tools/germinal/__init__.py's _MAX_TRAJECTORIES).
     assert CEILING_TOOLS == ["bindcraft", "boltzgen", "germinal", "rfd4"]

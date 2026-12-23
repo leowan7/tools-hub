@@ -49,6 +49,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from glob import glob
 from pathlib import Path
@@ -319,11 +320,15 @@ def send_heartbeat(
             tools-hub gates it server-side via JOB_TOKEN and projects it to
             a fixed schema, so a malformed candidate is dropped silently.
     """
+    if not webhook_url:
+        return
     # Derive heartbeat URL safely using urllib rather than brittle string replace
     from urllib.parse import urlparse, urlunparse
     parsed = urlparse(webhook_url)
     heartbeat_path = "/webhooks/heartbeat"
-    heartbeat_url = urlunparse(parsed._replace(path=heartbeat_path))
+    heartbeat_url = urlunparse(
+        parsed._replace(path=heartbeat_path, params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -340,7 +345,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 def download_input(url: str, dest_path: str) -> None:
@@ -497,6 +502,38 @@ def run_command(cmd: list[str], timeout: int = 14400, cwd: str | None = None) ->
     return combined_output
 
 
+_WEBHOOK_OUTCOME_PATH = "/tmp/webhook_outcome.json"
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit  # noqa: PLC0415
+
+        parts = urlsplit(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _redact_text(text: str) -> str:
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
+def _record_webhook_outcome(delivered: bool, detail: str) -> None:
+    try:
+        with open(_WEBHOOK_OUTCOME_PATH, "w") as fh:
+            json.dump({"delivered": delivered, "detail": detail}, fh)
+    except OSError as exc:
+        logger.error("Failed to write webhook outcome file: %s", exc)
+
+
 def post_webhook(webhook_url: str, job_id: str, pod_id: str, payload: dict) -> None:
     """POST results to the Kendrew backend webhook.
 
@@ -506,6 +543,11 @@ def post_webhook(webhook_url: str, job_id: str, pod_id: str, payload: dict) -> N
         pod_id: RunPod pod ID (for backend to terminate).
         payload: Results dict (candidates, counts, etc.).
     """
+    if not webhook_url:
+        logger.error("post_webhook: empty webhook_url for job %s", job_id)
+        _record_webhook_outcome(False, "empty webhook_url")
+        return
+
     body = {
         "id": job_id,
         "pod_id": pod_id,
@@ -516,12 +558,16 @@ def post_webhook(webhook_url: str, job_id: str, pod_id: str, payload: dict) -> N
     if "error" in payload:
         body["error"] = {"category": "Pipeline error", "message": payload["error"]}
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, json=body, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
+        resp.raise_for_status()
+        _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 # ===========================================================================
@@ -917,21 +963,34 @@ def write_smoke_results(payload: dict) -> None:
     indistinguishable from a crash — which is precisely the failure this tier
     exists to eliminate.
     """
+    out = dict(payload)
+    out.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
     try:
         with open(SMOKE_RESULTS_PATH, "w") as fh:
-            json.dump(payload, fh)
+            json.dump(out, fh)
     except (OSError, TypeError, ValueError) as exc:
         logger.error("Failed to write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
-def _smoke_failure(bucket: str, check: str, detail: str, tier: str = "") -> dict:
+def _smoke_failure(
+    bucket: str,
+    check: str,
+    detail: str,
+    tier: str = "",
+    runtime_seconds: int | None = None,
+) -> dict:
     """Build a Layer 2 / Layer 3 structured failure dict."""
-    return {
+    out: dict = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": str(detail)[:2000]},
+        "error": {"bucket": bucket, "check": check, "detail": _redact_text(str(detail))[:2000]},
         "output": {"candidates": []},
         "tier": tier,
+        "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is not None:
+        out["runtime_seconds"] = int(runtime_seconds)
+        out["gpu_seconds"] = int(runtime_seconds)
+    return out
 
 
 def _normalize_target_chains(value) -> str:
@@ -1399,7 +1458,7 @@ def run_smoke_tier(
     except Exception as exc:  # noqa: BLE001 — network/HTTP failure is a clean report
         return _finish("FAILED", error={
             "bucket": "preflight", "check": "target_download",
-            "detail": str(exc)[:2000]})
+            "detail": _redact_text(str(exc))[:2000]})
     diagnostics["target_bytes"] = os.path.getsize(target_pdb)
 
     # ----- Settings -----
@@ -1644,6 +1703,7 @@ def main():
     tier = job_payload.get("tier", "")
     if tier in SMOKE_TIERS:
         preflight(job_payload)
+        smoke_start = time.time()
         smoke_work_dir = tempfile.mkdtemp(prefix="bindcraft_smoke_")
         try:
             result = run_smoke_tier(
@@ -1654,10 +1714,19 @@ def main():
                            or job_payload.get("input_presigned_url") or ""),
             )
         except Exception as exc:  # noqa: BLE001 — the report is the deliverable
-            logger.exception("Smoke tier raised")
+            safe_exc = _redact_text(str(exc))
+            logger.error(
+                "Smoke tier raised: %s\n%s",
+                safe_exc,
+                _redact_text(traceback.format_exc()),
+            )
             result = _smoke_failure(
-                "tool-invocation", "unhandled_exception",
-                f"{type(exc).__name__}: {exc}", tier)
+                "tool-invocation",
+                "unhandled_exception",
+                f"{type(exc).__name__}: {safe_exc}",
+                tier,
+                runtime_seconds=int(time.time() - smoke_start),
+            )
         finally:
             # Archive before the rmtree, same contract as the legacy path: the
             # tree of a run that accepted nothing is the tree you most need.
@@ -1679,7 +1748,10 @@ def main():
     upload_endpoint = job_payload.get("upload_urls_endpoint", "")
 
     num_designs = job_spec.get("parameters", {}).get("num_designs", 10)
-    job_tier = job_spec.get("job_tier", "pilot")
+    # Read JOB_TIER from the server-controlled container environment (never
+    # user-controlled job_spec), defaulting empty/missing to "pilot" so the
+    # pilot max_trajectories=10 cap cannot be bypassed by an empty string.
+    job_tier = (os.environ.get("JOB_TIER") or "pilot").strip().lower()
     pipeline_start = time.time()
 
     work_dir = tempfile.mkdtemp(prefix="bindcraft_job_")
@@ -1937,9 +2009,13 @@ def main():
         # Catch-all: guarantee a FAILED webhook for ANY unhandled error
         # (bad payload JSON, download failure, upload failure, etc.)
         # Without this, the backend never learns the job died — zombie jobs.
-        logger.error("Pipeline failed: %s", exc)
+        safe_exc = _redact_text(str(exc))
+        logger.error("Pipeline failed: %s", safe_exc)
+        elapsed_s = int(time.time() - pipeline_start)
         post_webhook(webhook_url, job_id, pod_id, {
-            "error": f"Pipeline failed: {exc}",
+            "error": f"Pipeline failed: {safe_exc}",
+            "runtime_seconds": elapsed_s,
+            "runtime_minutes": round(elapsed_s / 60.0, 2),
         })
 
     finally:

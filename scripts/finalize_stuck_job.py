@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -36,10 +37,12 @@ try:
 except ImportError:
     pass
 
-from shared.jobs import complete_job, get_job
+from shared.jobs import _MAX_GPU_SECONDS, complete_job, get_job
 # The Storage reconstruction lives in shared.job_recovery so the stuck-job
 # sweeper and this manual tool share one proven implementation.
 from shared.job_recovery import reconstruct, run_level_keys
+
+_MAX_RUNTIME_MINUTES = _MAX_GPU_SECONDS / 60.0
 
 
 def main() -> int:
@@ -56,6 +59,19 @@ def main() -> int:
         help="Persist the finalize (default: dry run).",
     )
     args = ap.parse_args()
+
+    if args.runtime_minutes is not None:
+        if (
+            not math.isfinite(args.runtime_minutes)
+            or args.runtime_minutes <= 0
+            or args.runtime_minutes > _MAX_RUNTIME_MINUTES
+        ):
+            print(
+                f"Invalid --runtime-minutes {args.runtime_minutes!r}: "
+                f"must be a finite number in (0, {_MAX_RUNTIME_MINUTES:g}].",
+                file=sys.stderr,
+            )
+            return 1
 
     job = get_job(args.job_id)
     if job is None:
@@ -79,8 +95,12 @@ def main() -> int:
         "backfilled": True,
         **run_level_keys(job, candidates),
     }
+    gpu_seconds_used: int | None = None
     if args.runtime_minutes is not None:
         result["runtime_minutes"] = args.runtime_minutes
+        gpu_seconds_used = max(1, int(round(args.runtime_minutes * 60)))
+    elif getattr(job, "gpu_seconds_used", None) and job.gpu_seconds_used > 0:
+        gpu_seconds_used = job.gpu_seconds_used
 
     print(json.dumps(result, indent=2))
     print(
@@ -97,7 +117,12 @@ def main() -> int:
         print("\nDry run — re-run with --commit to persist.")
         return 0
 
-    fresh = complete_job(job.id, terminal_status="succeeded", result=result)
+    fresh = complete_job(
+        job.id,
+        terminal_status="succeeded",
+        result=result,
+        gpu_seconds_used=gpu_seconds_used,
+    )
     if fresh is None or fresh.status != "succeeded":
         print(
             f"complete_job did not finalize (status={getattr(fresh, 'status', None)}).",

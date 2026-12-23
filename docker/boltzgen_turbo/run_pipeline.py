@@ -32,6 +32,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -276,16 +278,35 @@ def startup_check() -> dict:
 # Smoke/mini_pilot — Layer 2 preflight + result serialization
 # ===========================================================================
 
-def _write_smoke_failure(bucket: str, check: str, detail: str) -> None:
+_URL_TOKEN_RE = re.compile(r"(/webhooks/modal/[^/\s]+/)([^/?#\s]+)")
+
+
+def _redact_text(text: str) -> str:
+    """Strip presigned query strings, Bearer tokens, and webhook tokens from error text."""
+    cleaned = _URL_TOKEN_RE.sub(r"\1***", str(text or ""))
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", cleaned)
+    return re.sub(r"(https?://[^\s?]+)\?[^\s\"']+", r"\1?<redacted>", cleaned)
+
+
+def _write_smoke_failure(
+    bucket: str,
+    check: str,
+    detail: str,
+    runtime_seconds: int | None = None,
+) -> None:
     """Write a structured preflight/compute failure to SMOKE_RESULTS_PATH.
 
     See docs/SMOKE-TEST-SPEC.md Layer 2 — the orchestrator reads this file
     after the subprocess exits to classify the failure.
     """
-    payload = {
+    payload: dict = {
         "status": "FAILED",
-        "error": {"bucket": bucket, "check": check, "detail": detail[:2000]},
+        "error": {"bucket": bucket, "check": check, "detail": _redact_text(detail)[:2000]},
+        "provider_job_id": os.environ.get("JOB_ID", ""),
     }
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = int(runtime_seconds)
+        payload["gpu_seconds"] = int(runtime_seconds)
     try:
         with open(SMOKE_RESULTS_PATH, "w") as fh:
             json.dump(payload, fh)
@@ -498,11 +519,13 @@ def run_smoke_tier(
 
     # ---- Stage 1: resolve target + re-index to CIF ----
     # A caller-supplied URL wins; otherwise the baked single-chain fixture.
-    target_input = os.path.join(work_dir, "target_input.pdb")
     if input_url:
+        _ext = ".cif" if urlparse(input_url).path.lower().endswith((".cif", ".mmcif")) else ".pdb"
+        target_input = os.path.join(work_dir, f"target_input{_ext}")
         download_input(input_url, target_input)
-        logger.info("Smoke target from payload URL: %s", input_url)
+        logger.info("Smoke target from payload URL: %s", _redact_url(input_url))
     else:
+        target_input = os.path.join(work_dir, "target_input.pdb")
         shutil.copy(SMOKE_TARGET_PDB, target_input)
         logger.info("Smoke target from baked fixture: %s", SMOKE_TARGET_PDB)
 
@@ -691,8 +714,12 @@ def send_heartbeat(
     streaming. tools-hub gates it server-side via JOB_TOKEN and projects
     it to a fixed schema, so a malformed candidate is dropped silently.
     """
+    if not webhook_url:
+        return
     parsed = urlparse(webhook_url)
-    heartbeat_url = urlunparse(parsed._replace(path="/webhooks/heartbeat"))
+    heartbeat_url = urlunparse(
+        parsed._replace(path="/webhooks/heartbeat", params="", query="", fragment="")
+    )
     body = {
         "job_id": job_id,
         "stage": stage,
@@ -709,7 +736,7 @@ def send_heartbeat(
         resp = requests.post(heartbeat_url, json=body, timeout=10)
         logger.debug("Heartbeat sent: %s (HTTP %d)", stage, resp.status_code)
     except Exception as exc:
-        logger.warning("Heartbeat failed: %s", exc)
+        logger.warning("Heartbeat failed: %s", _redact_text(str(exc)))
 
 
 def download_input(url: str, dest_path: str) -> None:
@@ -798,6 +825,18 @@ def _record_webhook_outcome(delivered: bool, detail: str) -> None:
         logger.error("Failed to write webhook outcome file: %s", exc)
 
 
+def _redact_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlparse(raw)
+        path = _URL_TOKEN_RE.sub(r"\1***", parts.path or "")
+        return urlunparse((parts.scheme, parts.netloc, path, "", "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
 def post_webhook(
     webhook_url: str, job_id: str, pod_id: str, payload: dict,
 ) -> None:
@@ -823,15 +862,16 @@ def post_webhook(
             "message": payload["error"],
         }
 
-    logger.info("Posting webhook to %s", webhook_url)
+    logger.info("Posting webhook to %s", _redact_url(webhook_url))
     try:
         resp = requests.post(webhook_url, json=body, timeout=30)
         logger.info("Webhook response: %d", resp.status_code)
         resp.raise_for_status()
         _record_webhook_outcome(True, f"http {resp.status_code}")
     except Exception as exc:
-        logger.error("Webhook POST failed: %s", exc)
-        _record_webhook_outcome(False, f"{type(exc).__name__}: {exc}")
+        safe_exc = _redact_text(str(exc))
+        logger.error("Webhook POST failed: %s: %s", type(exc).__name__, safe_exc)
+        _record_webhook_outcome(False, f"{type(exc).__name__}: {safe_exc}")
 
 
 # ===========================================================================
@@ -2015,6 +2055,7 @@ def main():
     tier = job_payload.get("tier", "")
     if tier in ("smoke", "mini_pilot"):
         preflight(job_payload)
+        smoke_start = time.time()
         work_dir = tempfile.mkdtemp(prefix="boltzgen_smoke_")
         try:
             result = run_smoke_tier(
@@ -2022,6 +2063,9 @@ def main():
                 job_spec_override=job_payload.get("job_spec") or {},
                 input_url=(job_payload.get("input_pdb_url") or ""),
             )
+            if isinstance(result, dict):
+                result.setdefault("provider_job_id", os.environ.get("JOB_ID", ""))
+                result.setdefault("runtime_seconds", int(time.time() - smoke_start))
             with open(SMOKE_RESULTS_PATH, "w") as fh:
                 json.dump(result, fh)
             logger.info(
@@ -2032,8 +2076,18 @@ def main():
                 sys.exit(1)
             return
         except Exception as exc:
-            logger.exception("smoke tier crashed")
-            _write_smoke_failure("unhandled", "run_smoke_tier", str(exc))
+            safe_exc = _redact_text(str(exc))
+            logger.error(
+                "smoke tier crashed: %s\n%s",
+                safe_exc,
+                _redact_text(traceback.format_exc()),
+            )
+            _write_smoke_failure(
+                "unhandled",
+                "run_smoke_tier",
+                safe_exc,
+                runtime_seconds=int(time.time() - smoke_start),
+            )
             sys.exit(1)
         finally:
             # Archive BEFORE the rmtree destroys the tree. Covers the clean
@@ -2085,8 +2139,8 @@ def main():
 
     # Determine input file extension from URL or default to .pdb
     input_ext = ".pdb"
-    input_url_path = urlparse(input_url).path
-    if input_url_path.endswith(".cif"):
+    input_url_path = urlparse(input_url).path.lower()
+    if input_url_path.endswith((".cif", ".mmcif")):
         input_ext = ".cif"
     target_input = os.path.join(work_dir, f"target_input{input_ext}")
 
@@ -2103,9 +2157,13 @@ def main():
                 target_input, work_dir, target_chain=target_chain,
             )
         except Exception as exc:
-            logger.error("CIF conversion failed: %s", exc)
+            safe_exc = _redact_text(str(exc))
+            logger.error("CIF conversion failed: %s", safe_exc)
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
-                "error": f"CIF conversion failed: {exc}",
+                "error": f"CIF conversion failed: {safe_exc}",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -2126,8 +2184,11 @@ def main():
 
         if not yaml_spec.get("entities"):
             logger.error("yaml_spec must contain at least one entity")
+            elapsed_s = int(time.time() - pipeline_start)
             post_webhook(webhook_url, job_id, pod_id, {
                 "error": "Invalid yaml_spec: no entities defined",
+                "runtime_seconds": elapsed_s,
+                "runtime_minutes": round(elapsed_s / 60.0, 2),
             })
             return
 
@@ -2192,9 +2253,13 @@ def main():
         metrics_csv_path = find_metrics_csv(output_dir)
         if not metrics_csv_path:
             logger.error("No metrics CSV found in BoltzGen output")
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": "BoltzGen produced no metrics CSV",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         logger.info("Found metrics CSV: %s", metrics_csv_path)
@@ -2202,9 +2267,13 @@ def main():
 
         if not all_designs:
             logger.error("Metrics CSV contained no designs")
-            post_webhook(webhook_url, job_id, pod_id, early_failure or {
+            elapsed_s = int(time.time() - pipeline_start)
+            fail_payload = dict(early_failure) if early_failure else {
                 "error": "BoltzGen metrics CSV was empty",
-            })
+            }
+            fail_payload.setdefault("runtime_seconds", elapsed_s)
+            fail_payload.setdefault("runtime_minutes", round(elapsed_s / 60.0, 2))
+            post_webhook(webhook_url, job_id, pod_id, fail_payload)
             return
 
         # ----- Build structure file map. BoltzGen only writes CIFs for its
@@ -2458,6 +2527,9 @@ def main():
             # Pinned by
             # test_a_boltzgen_timeout_still_fails_but_uploads_its_designs.
             result_payload = dict(early_failure)
+            elapsed_s = int(time.time() - pipeline_start)
+            result_payload["runtime_seconds"] = elapsed_s
+            result_payload["runtime_minutes"] = round(elapsed_s / 60.0, 2)
             if candidates:
                 result_payload["partial"] = True
                 result_payload["candidate_count"] = len(candidates)
@@ -2469,13 +2541,24 @@ def main():
 
     except KeyError as exc:
         logger.error("Missing required key in job payload: %s", exc)
+        elapsed_s = int(time.time() - pipeline_start)
         post_webhook(webhook_url, job_id, pod_id, {
             "error": f"Missing required key in job payload: {exc}",
+            "runtime_seconds": elapsed_s,
+            "runtime_minutes": round(elapsed_s / 60.0, 2),
         })
     except Exception as exc:
-        logger.exception("Unhandled pipeline error: %s", exc)
+        safe_exc = _redact_text(str(exc))
+        logger.error(
+            "Unhandled pipeline error: %s\n%s",
+            safe_exc,
+            _redact_text(traceback.format_exc()),
+        )
+        elapsed_s = int(time.time() - pipeline_start)
         post_webhook(webhook_url, job_id, pod_id, {
-            "error": f"Unhandled error: {exc}",
+            "error": f"Unhandled error: {safe_exc}",
+            "runtime_seconds": elapsed_s,
+            "runtime_minutes": round(elapsed_s / 60.0, 2),
         })
     finally:
         # Archive BEFORE the rmtree destroys the tree. This finally is the only

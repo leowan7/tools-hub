@@ -20,6 +20,7 @@ through the self-read policy from migration 0005.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import secrets
 from collections.abc import Mapping
@@ -2929,6 +2930,61 @@ def billed_gpu_seconds(job: "ToolJob", wall_seconds: float) -> int:
     return int(sum(done) + (seeds - len(done)) * wall)
 
 
+def persist_timeout_gpu_seconds(
+    job_id: str,
+    *,
+    current_gpu_seconds: object,
+    poll_gpu_seconds: object,
+    client: object | None = None,
+) -> bool:
+    """Best-effort monotonic persist of timeout-reported GPU seconds before settlement.
+
+    Only writes when ``poll_gpu_seconds`` is a finite positive number exceeding
+    ``max(0, current_gpu_seconds)``. Never raises, so malformed row state or
+    transient DB errors cannot abort ``timeout_stuck_job``.
+    """
+    if (
+        poll_gpu_seconds is None
+        or isinstance(poll_gpu_seconds, bool)
+        or not isinstance(poll_gpu_seconds, (int, float))
+        or not math.isfinite(poll_gpu_seconds)
+    ):
+        return False
+    poll_int = int(round(poll_gpu_seconds))
+    if poll_int <= 0:
+        return False
+
+    curr_int = 0
+    if current_gpu_seconds is not None and not isinstance(current_gpu_seconds, bool):
+        try:
+            curr_val = float(current_gpu_seconds)
+            if math.isfinite(curr_val) and curr_val > 0:
+                curr_int = int(round(curr_val))
+        except (TypeError, ValueError, OverflowError):
+            curr_int = 0
+    if poll_int <= curr_int:
+        return False
+
+    try:
+        db = client if client is not None else get_service_client()
+        if db is None:
+            return False
+        (
+            db.table("tool_jobs")
+            .update({"gpu_seconds_used": poll_int})
+            .eq("id", job_id)
+            .in_("status", ["pending", "running"])
+            .execute()
+        )
+        return True
+    except Exception:
+        logger.warning(
+            "persist_timeout_gpu_seconds: update failed for job %s",
+            job_id, exc_info=True,
+        )
+        return False
+
+
 def mid_run_monitor_check(job_id: str, cumulative_gpu_seconds: float) -> None:
     """Persist a running job's heartbeat GPU seconds to the row.
 
@@ -3001,32 +3057,28 @@ def _resolve_email_for_user(user_id: str) -> Optional[str]:
 def resolve_user_email_and_meta(
     user_id: str,
 ) -> tuple[Optional[str], dict]:
-    """Return ``(email, user_metadata)`` for ``user_id`` in one round-trip.
+    """Return ``(email, user_metadata)`` for ``user_id`` in one O(1) round-trip.
 
-    Used by the completion-email path so the opt-out check does not cost
-    a second ``admin.list_users()`` call after the email lookup. Returns
-    ``(None, {})`` when the user cannot be found or the service client
-    is unavailable.
+    Uses :func:`shared.auth.find_auth_user_by_id` (``get_user_by_id``) rather
+    than paging every auth user. Returns ``(None, {})`` when the user cannot be
+    found or the service client is unavailable.
     """
     client = get_service_client()
     if client is None:
         return None, {}
     try:
-        from shared.credits import list_all_auth_users  # noqa: PLC0415
+        from shared.auth import find_auth_user_by_id  # noqa: PLC0415
 
-        for u in list_all_auth_users(client):
-            uid = getattr(u, "id", None) or (
-                u.get("id") if isinstance(u, dict) else None
-            )
-            if uid != user_id:
-                continue
-            email = getattr(u, "email", None) or (
-                u.get("email") if isinstance(u, dict) else None
-            )
-            meta = getattr(u, "user_metadata", None)
-            if meta is None and isinstance(u, dict):
-                meta = u.get("user_metadata")
-            return email, meta if isinstance(meta, dict) else {}
+        user = find_auth_user_by_id(client, user_id)
+        if user is None:
+            return None, {}
+        email = getattr(user, "email", None) or (
+            user.get("email") if isinstance(user, dict) else None
+        )
+        meta = getattr(user, "user_metadata", None)
+        if meta is None and isinstance(user, dict):
+            meta = user.get("user_metadata")
+        return email, meta if isinstance(meta, dict) else {}
     except Exception:
         logger.warning("Could not resolve email for user %s", user_id, exc_info=True)
     return None, {}

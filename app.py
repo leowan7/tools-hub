@@ -762,14 +762,14 @@ def create_app() -> Flask:
     @flask_app.context_processor
     def inject_workspace_context():
         from datetime import datetime, timezone  # noqa: PLC0415
-        from shared.auth import STAFF_EMAILS  # noqa: PLC0415
+        from shared.auth import is_staff_email  # noqa: PLC0415
         from shared.credits import get_service_client  # noqa: PLC0415
 
         email = session.get("user_email") or ""
         base = {
             "now": datetime.now(timezone.utc),
             "ranomics_user_id": None,
-            "is_staff": email in STAFF_EMAILS,
+            "is_staff": is_staff_email(email),
             "nav_wallet_usd": None,
             "support_email": (
                 os.environ.get("SUPPORT_EMAIL", "info@ranomics.com").strip()

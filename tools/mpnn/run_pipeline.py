@@ -435,17 +435,29 @@ def _write_result(payload: dict[str, Any]) -> None:
         logger.error("Could not write %s: %s", SMOKE_RESULTS_PATH, exc)
 
 
-def _fail(bucket: str, check: str, detail: str) -> None:
+_RUN_START_TS: float | None = None
+
+
+def _fail(
+    bucket: str,
+    check: str,
+    detail: str,
+    *,
+    runtime_seconds: int | None = None,
+) -> None:
     """Write a FAILED result and exit 1. Matches the Kendrew shape."""
     logger.error("pipeline FAILED at %s/%s: %s", bucket, check, detail)
-    _write_result(
-        {
-            "status": "FAILED",
-            "error": {"bucket": bucket, "check": check, "detail": detail},
-            "tier": os.environ.get("JOB_TIER", ""),
-            "provider_job_id": os.environ.get("JOB_ID", ""),
-        }
-    )
+    payload: dict[str, Any] = {
+        "status": "FAILED",
+        "error": {"bucket": bucket, "check": check, "detail": detail},
+        "tier": os.environ.get("JOB_TIER", ""),
+        "provider_job_id": os.environ.get("JOB_ID", ""),
+    }
+    if runtime_seconds is None and _RUN_START_TS is not None and bucket != "preflight":
+        runtime_seconds = int(time.time() - _RUN_START_TS)
+    if runtime_seconds is not None:
+        payload["runtime_seconds"] = int(runtime_seconds)
+    _write_result(payload)
     sys.exit(1)
 
 
@@ -570,7 +582,9 @@ def resolve_input_pdb(payload: dict[str, Any], workdir: Path) -> Path:
                     if chunk:
                         fh.write(chunk)
     except Exception as exc:
-        _fail("input", "download", f"PDB download failed: {exc}")
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP {status}" if status is not None else type(exc).__name__
+        _fail("input", "download", f"PDB download failed: {reason}")
     if not dest.is_file() or dest.stat().st_size < 100:
         _fail("input", "download", "downloaded PDB is empty or tiny")
     return dest
@@ -579,6 +593,30 @@ def resolve_input_pdb(payload: dict[str, Any], workdir: Path) -> Path:
 # ===========================================================================
 # MPNN invocation
 # ===========================================================================
+
+
+_MPNN_CHAIN_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{1,4}$")
+_MPNN_SECRET_ENV_KEYS = frozenset(
+    {"JOB_TOKEN", "WEBHOOK_URL", "JOB_PAYLOAD", "WEBHOOK_HMAC_SECRET"}
+)
+
+
+def _validate_chains_to_design(raw: str) -> str:
+    """Normalize and validate MPNN target chain tokens (blocks CLI flag injection)."""
+    tokens = [tok.strip() for tok in (raw or "").replace(",", " ").split() if tok.strip()]
+    if not tokens:
+        _fail("input", "target_chain", "target_chain must contain at least one chain ID")
+    normalized = " ".join(tokens)
+    if len(normalized) > 24:
+        _fail("input", "target_chain", "target_chain too long (max 24 characters)")
+    for tok in tokens:
+        if not _MPNN_CHAIN_TOKEN_RE.fullmatch(tok):
+            _fail(
+                "input",
+                "target_chain",
+                f"invalid chain ID {tok!r}: must match [A-Za-z0-9]{{1,4}}",
+            )
+    return normalized
 
 
 def run_mpnn(
@@ -618,11 +656,12 @@ def run_mpnn(
             "written here",
         )
 
+    chains_to_design = _validate_chains_to_design(chains_to_design)
     cmd = [
         "python3",
         PROTEINMPNN_SCRIPT,
         "--pdb_path", str(staged),
-        "--pdb_path_chains", chains_to_design,
+        f"--pdb_path_chains={chains_to_design}",
         "--out_folder", str(out_dir),
         "--num_seq_per_target", str(num_seq_per_target),
         "--sampling_temp", str(sampling_temp),
@@ -653,6 +692,8 @@ def run_mpnn(
             payload,
         )
     logger.info("mpnn cmd: %s", " ".join(cmd))
+    sub_env = {k: v for k, v in os.environ.items() if k not in _MPNN_SECRET_ENV_KEYS}
+    mpnn_start = time.time()
     try:
         result = subprocess.run(
             cmd,
@@ -660,17 +701,26 @@ def run_mpnn(
             capture_output=True,
             text=True,
             timeout=540,  # 9 min; ATOMIC spec caps runtime at 10 min
+            env=sub_env,
         )
     except subprocess.TimeoutExpired as exc:
-        _fail("tool-invocation", "timeout", f"MPNN exceeded 9 min: {exc}")
+        elapsed_s = int(time.time() - (_RUN_START_TS if _RUN_START_TS is not None else mpnn_start))
+        _fail(
+            "tool-invocation",
+            "timeout",
+            f"MPNN exceeded 9 min: {exc}",
+            runtime_seconds=elapsed_s,
+        )
         return out_dir  # unreachable
 
     if result.returncode != 0:
         tail = (result.stderr or "")[-1500:]
+        elapsed_s = int(time.time() - (_RUN_START_TS if _RUN_START_TS is not None else mpnn_start))
         _fail(
             "tool-invocation",
             "exit",
             f"MPNN exited {result.returncode}: ...{tail}",
+            runtime_seconds=elapsed_s,
         )
 
     logger.info("mpnn exit 0")
@@ -1201,14 +1251,18 @@ def _archive_raw(work_dir: Path) -> None:
 
 
 def main() -> None:
+    global _RUN_START_TS
     start = time.time()
+    _RUN_START_TS = start
     payload = parse_payload()
     preflight(payload)
 
     job_spec = payload.get("job_spec") or {}
     tier = str(payload.get("tier") or "").lower() or "standalone"
 
-    chains_to_design = str(job_spec.get("target_chain") or "A").strip()
+    chains_to_design = _validate_chains_to_design(
+        str(job_spec.get("target_chain") or "A").strip()
+    )
     # A non-dict `parameters` (null, a string, a list) used to raise AttributeError
     # here — outside the TypeError/ValueError catch, so the run died with no FAILED
     # result written at all.

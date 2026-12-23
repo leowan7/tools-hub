@@ -321,22 +321,42 @@ def fetch(url: str, token: str, timeout: float = HTTP_TIMEOUT_S) -> tuple[int, s
         return exc.code, exc.read().decode("utf-8", "replace")
 
 
-def _float_env(name: str, default: float) -> float:
+def _float_env(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         print(f"warning: {name}={raw!r} is not a number; using {default}")
         return default
+    if not math.isfinite(value):
+        print(f"warning: {name}={raw!r} must be finite; using {default}")
+        return default
+    if min_value is not None and value < min_value:
+        print(f"warning: {name}={raw!r} must be >= {min_value}; using {default}")
+        return default
+    if max_value is not None and value > max_value:
+        print(f"warning: {name}={raw!r} must be <= {max_value}; using {default}")
+        return default
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
     url = os.environ.get("METRICS_URL", "").strip() or DEFAULT_METRICS_URL
     token = os.environ.get("METRICS_TOKEN", "").strip()
-    threshold = _float_env("REFUSAL_RATE_THRESHOLD", DEFAULT_THRESHOLD)
-    min_samples = _float_env("REFUSAL_RATE_MIN_SAMPLES", DEFAULT_MIN_SAMPLES)
+    threshold = _float_env(
+        "REFUSAL_RATE_THRESHOLD", DEFAULT_THRESHOLD, min_value=0.0, max_value=1.0
+    )
+    min_samples = _float_env(
+        "REFUSAL_RATE_MIN_SAMPLES", DEFAULT_MIN_SAMPLES, min_value=1.0
+    )
 
     if not token:
         print(

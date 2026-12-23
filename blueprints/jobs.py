@@ -1164,6 +1164,22 @@ def _progress_one_count(progress) -> dict:
     return out
 
 
+def _persist_timeout_gpu_seconds(
+    job_id: str,
+    *,
+    current_gpu_seconds: object,
+    poll_gpu_seconds: object,
+) -> None:
+    """Best-effort monotonic persist of timeout-reported GPU seconds before settlement."""
+    from shared.jobs import persist_timeout_gpu_seconds  # noqa: PLC0415
+
+    persist_timeout_gpu_seconds(
+        job_id,
+        current_gpu_seconds=current_gpu_seconds,
+        poll_gpu_seconds=poll_gpu_seconds,
+    )
+
+
 def settle_from_poll(job, poll: dict, *, inline_only: bool = False) -> bool:
     """Apply one Modal poll to a pending or running job.
 
@@ -1235,6 +1251,11 @@ def settle_from_poll(job, poll: dict, *, inline_only: bool = False) -> bool:
         # hops is 180 s, past gunicorn's 120 s worker watchdog
         # (gunicorn.conf.py::timeout). Pinned by
         # tests/test_modal_function_timeout.py.
+        _persist_timeout_gpu_seconds(
+            job.id,
+            current_gpu_seconds=getattr(job, "gpu_seconds_used", None),
+            poll_gpu_seconds=poll.get("gpu_seconds_used"),
+        )
         timeout_stuck_job(job.id, probe_modal=False)
         return True
     elif poll["status"] == "running" and job.status == "pending":
