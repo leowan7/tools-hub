@@ -1961,6 +1961,7 @@ def tool_preflight(tool: str):
     counter_pdb_bytes_pf: Optional[bytes] = None
     counter_chain_pf: Optional[str] = None
     counter_hotspots_pf: Optional[str] = None
+    counter_source_label_pf: Optional[str] = None
     preset_pf = (request.form.get("preset") or "").strip() or None
     if adapter.slug == "mosaic" and preset_pf == "contrastive":
         counter_chain_pf = (request.form.get("counter_target_chain") or "A").strip()
@@ -1969,6 +1970,7 @@ def tool_preflight(tool: str):
         c_reuse = (request.form.get("reuse_counter_pdb_token") or "").strip()
         if c_up and c_up.filename:
             counter_pdb_bytes_pf = c_up.read()
+            counter_source_label_pf = c_up.filename
         elif c_reuse.startswith("job:"):
             ctx_pf_c = load_user_context()
             c_prior_id = c_reuse.split(":", 1)[1].strip()
@@ -1982,9 +1984,15 @@ def tool_preflight(tool: str):
                 if c_prior
                 else None
             )
+            c_src_name = (
+                (c_prior.inputs or {}).get("_counter_pdb_filename")
+                if c_prior
+                else None
+            )
             if c_src_path:
                 try:
                     counter_pdb_bytes_pf = download_input(c_src_path)
+                    counter_source_label_pf = c_src_name or None
                 except StorageError:
                     counter_pdb_bytes_pf = None
 
@@ -1998,6 +2006,7 @@ def tool_preflight(tool: str):
         counter_pdb_bytes=counter_pdb_bytes_pf,
         counter_target_chain=counter_chain_pf,
         counter_hotspots=counter_hotspots_pf,
+        counter_source_label=counter_source_label_pf,
     )
     return (_verdict_to_json(verdict, source_label), 200)
 
@@ -2316,10 +2325,12 @@ def tool_submit(tool: str):
     # below so we don't need to seek the file pointer back.
     pdb_bytes: bytes | None = None
     counter_pdb_bytes: bytes | None = None
+    counter_source_label: str | None = None
     inspection = None
     converted_filename: str | None = None
     if needs_counter_pdb and counter_uploaded is not None and counter_uploaded.filename:
         counter_pdb_bytes = counter_uploaded.read()
+        counter_source_label = counter_uploaded.filename
         c_insp = inspect_pdb_bytes(
             counter_pdb_bytes, filename=counter_uploaded.filename
         )
@@ -2342,6 +2353,48 @@ def tool_submit(tool: str):
                     pre_fill=inputs,
                     pdb_source=None,
                 )
+    elif needs_counter_pdb and reuse_counter_token.startswith("job:"):
+        c_prior_id = reuse_counter_token.split(":", 1)[1].strip()
+        c_prior = (
+            get_job(c_prior_id, user_id=ctx.user_id)
+            if c_prior_id
+            else None
+        )
+        src_c_path = (
+            (c_prior.inputs or {}).get("_counter_pdb_storage_path")
+            if c_prior
+            else None
+        )
+        src_c_name = (
+            (c_prior.inputs or {}).get("_counter_pdb_filename")
+            if c_prior
+            else None
+        )
+        if not (src_c_path and src_c_name):
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=(
+                    "Could not find the reused counter-target structure. "
+                    "Upload a counter-target file."
+                ),
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        try:
+            counter_pdb_bytes = download_input(src_c_path)
+        except StorageError:
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=(
+                    "Could not load the reused counter-target structure from storage. "
+                    "Upload the file again."
+                ),
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        counter_source_label = src_c_name
     if needs_pdb and uploaded is not None and uploaded.filename:
         pdb_bytes = uploaded.read()
         inspection = inspect_pdb_bytes(pdb_bytes, filename=uploaded.filename)
@@ -2499,6 +2552,7 @@ def tool_submit(tool: str):
                 counter_pdb_bytes=counter_pdb_bytes,
                 counter_target_chain=inputs.get("counter_target_chain"),
                 counter_hotspots=inputs.get("counter_hotspot_residues"),
+                counter_source_label=counter_source_label,
             )
         except Exception:
             # Defensive: a preflight crash must not block submit on

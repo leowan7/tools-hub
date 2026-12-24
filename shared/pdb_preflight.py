@@ -159,6 +159,15 @@ class GapAnalysis:
 
 
 @dataclass
+class CounterTargetSummary:
+    """Validated counter-target structure metadata (Mosaic contrastive mode)."""
+    chain: str
+    residue_count: int
+    hotspots_surviving: list = field(default_factory=list)
+    source_label: Optional[str] = None
+
+
+@dataclass
 class SizeEnvelopeStatus:
     """Per-tool size check result for the target chain (+ combined budget).
 
@@ -203,6 +212,10 @@ class SizeEnvelopeStatus:
     # is a refusal they will work around by hand-trimming their PDB.
     size_basis: str = "chains"
     selection_label: Optional[str] = None           # e.g. "A236-300,B236-300"
+    contrastive_max_complex_aa: Optional[int] = None
+    contrastive_hard_cap_complex_aa: Optional[int] = None
+    contrastive_total_aa: Optional[int] = None
+    contrastive_hard_cap_total_aa: Optional[int] = None
     # NOTE: runtime_hard_cap_min + over_runtime_cap were retired by the
     # tier-collapse PR. Wall-clock is no longer a preflight block; long
     # campaigns are a legitimate user choice. The estimate above stays
@@ -227,6 +240,7 @@ class PreflightVerdict:
     gap_analysis: Optional[GapAnalysis] = None
     size_envelope: Optional[SizeEnvelopeStatus] = None
     remap: Optional[InputRemap] = None
+    counter_target: Optional[CounterTargetSummary] = None
 
     @property
     def ok(self) -> bool:
@@ -638,6 +652,7 @@ def _preflight_mosaic(
     counter_pdb_bytes: Optional[bytes] = None,
     counter_target_chain: Optional[str] = None,
     counter_hotspots=None,
+    counter_source_label: Optional[str] = None,
 ) -> PreflightVerdict:
     """Dedicated structural preflight for Mosaic (Mode A and Mode B). Never raises."""
     chain = (target_chain or "A").strip() or "A"
@@ -740,15 +755,17 @@ def _preflight_mosaic(
             "epitope domain reduces GPU memory pressure and speeds up optimization."
         )
 
+    counter_target: Optional[CounterTargetSummary] = None
+    contrastive_envelope_fields: dict = {}
     if is_contrastive and counter_pdb_bytes is not None:
         c_chain = (counter_target_chain or "A").strip() or "A"
-        c_res, _c_resolved, c_reason, c_fix = _mosaic_check_one_structure(
+        c_res, c_resolved, c_reason, c_fix = _mosaic_check_one_structure(
             counter_pdb_bytes,
             chain_id=c_chain,
             raw_hotspots=counter_hotspots,
             label="Counter-target",
         )
-        if c_reason is not None or c_res is None:
+        if c_reason is not None or c_res is None or c_resolved is None:
             return _verdict(
                 VerdictKind.NEEDS_FIX,
                 cleanup=cleanup,
@@ -757,26 +774,44 @@ def _preflight_mosaic(
                 suggested_fix=c_fix,
             )
         n_counter = len(c_res)
+        c_surviving = [
+            f"{h.chain}:{h.resname_1}{h.author_resseq}{h.icode}"
+            for h in c_resolved
+        ]
+        counter_target = CounterTargetSummary(
+            chain=c_chain,
+            residue_count=n_counter,
+            hotspots_surviving=c_surviving,
+            source_label=(counter_source_label or "").strip() or None,
+        )
         max_complex = max(n_target, n_counter) + binder_aa
         total_dual = n_target + n_counter + 2 * binder_aa
+        contrastive_envelope_fields = {
+            "contrastive_max_complex_aa": max_complex,
+            "contrastive_hard_cap_complex_aa": MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA,
+            "contrastive_total_aa": total_dual,
+            "contrastive_hard_cap_total_aa": MOSAIC_CONTRASTIVE_TOTAL_CAP_AA,
+        }
         if (
             max_complex > MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA
             or total_dual > MOSAIC_CONTRASTIVE_TOTAL_CAP_AA
         ):
             size = SizeEnvelopeStatus(
-                residue_count=max(n_target, n_counter),
+                residue_count=n_target,
                 soft_warn_target_aa=MOSAIC_TARGET_SOFT_WARN_AA,
-                hard_cap_target_aa=MOSAIC_CONTRASTIVE_COMPLEX_CAP_AA,
-                hard_cap_combined_aa=MOSAIC_CONTRASTIVE_TOTAL_CAP_AA,
+                hard_cap_target_aa=MOSAIC_TARGET_HARD_CAP_AA,
+                hard_cap_combined_aa=MOSAIC_COMBINED_HARD_CAP_AA,
                 binder_max_aa=binder_aa,
-                combined_aa=total_dual,
+                combined_aa=combined_aa,
                 over_combined_cap=True,
+                **contrastive_envelope_fields,
             )
             return _verdict(
                 VerdictKind.NEEDS_FIX,
                 cleanup=cleanup,
                 hotspot_status={"surviving": surviving, "dropped": []},
                 size_envelope=size,
+                counter_target=counter_target,
                 reason=(
                     f"Contrastive mode evaluates both target ({n_target} aa) and "
                     f"counter-target ({n_counter} aa) with the binder ({binder_aa} aa) "
@@ -799,12 +834,14 @@ def _preflight_mosaic(
         combined_aa=combined_aa,
         over_soft_warn=over_soft,
         warn_message=warn_msg,
+        **contrastive_envelope_fields,
     )
     return _verdict(
         VerdictKind.READY,
         cleanup=cleanup,
         hotspot_status={"surviving": surviving, "dropped": []},
         size_envelope=size,
+        counter_target=counter_target,
     )
 
 
@@ -822,6 +859,7 @@ def preflight_for_tool(
     counter_pdb_bytes: Optional[bytes] = None,
     counter_target_chain: Optional[str] = None,
     counter_hotspots=None,
+    counter_source_label: Optional[str] = None,
 ) -> PreflightVerdict:
     """Top-level entry. Returns a PreflightVerdict for the named binder tool.
 
@@ -874,6 +912,7 @@ def preflight_for_tool(
             counter_pdb_bytes=counter_pdb_bytes,
             counter_target_chain=counter_target_chain,
             counter_hotspots=counter_hotspots,
+            counter_source_label=counter_source_label,
         )
     if tool_slug not in BINDER_DESIGN_TOOLS:
         # Defensive: if a caller asks us to gate a tool not in the list,

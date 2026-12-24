@@ -214,6 +214,239 @@ class TestMosaicPreflight:
             counter_target_chain="A",
         )
         assert v_cnt.kind is VerdictKind.NEEDS_FIX
+        assert v_cnt.counter_target is not None
+        assert v_cnt.counter_target.chain == "A"
+        assert v_cnt.counter_target.residue_count == 400
+        assert v_cnt.size_envelope is not None
+        assert v_cnt.size_envelope.hard_cap_target_aa == 500
+        assert v_cnt.size_envelope.combined_aa == 465
+        assert v_cnt.size_envelope.hard_cap_combined_aa == 600
+        assert v_cnt.size_envelope.contrastive_max_complex_aa == 465
+        assert v_cnt.size_envelope.contrastive_hard_cap_complex_aa == 450
+        assert v_cnt.size_envelope.contrastive_total_aa == 930
+        assert v_cnt.size_envelope.contrastive_hard_cap_total_aa == 800
+
+    def test_contrastive_verdict_json_template_and_js_parity(self):
+        import pathlib
+
+        from flask import render_template_string
+
+        from app import create_app
+        from shared.pdb_intake import _verdict_to_json, job_preflight_for_display
+        from tests.test_candidate_table_js_contract import _lex
+
+        target_pdb = _make_pdb("A", n_res=25, start=50)
+        counter_pdb = _make_pdb("B", n_res=22, start=60)
+
+        v_single = preflight_for_tool(
+            "mosaic",
+            target_pdb,
+            target_chain="A",
+            hotspots="A:L50",
+            binder_max_aa=65,
+            preset="single_target",
+        )
+        assert v_single.kind is VerdictKind.READY
+        assert v_single.counter_target is None
+        assert v_single.size_envelope is not None
+        assert v_single.size_envelope.contrastive_max_complex_aa is None
+        single_json = _verdict_to_json(v_single, "target.pdb")
+        assert "counter_target" not in single_json
+        assert "contrastive_max_complex_aa" not in single_json["size_envelope"]
+
+        v = preflight_for_tool(
+            "mosaic",
+            target_pdb,
+            target_chain="A",
+            hotspots="A:L50, A:L52",
+            binder_max_aa=65,
+            preset="contrastive",
+            counter_pdb_bytes=counter_pdb,
+            counter_target_chain="B",
+            counter_hotspots="B:L60, B:L64",
+            counter_source_label="1NDD.pdb",
+        )
+        assert v.kind is VerdictKind.READY
+        assert v.counter_target is not None
+        assert v.counter_target.source_label == "1NDD.pdb"
+        assert v.counter_target.chain == "B"
+        assert v.counter_target.residue_count == 22
+        assert v.counter_target.hotspots_surviving == ["B:L60", "B:L64"]
+
+        payload = _verdict_to_json(v, "1UBQ.pdb")
+        assert payload["counter_target"] == {
+            "source_label": "1NDD.pdb",
+            "chain": "B",
+            "residue_count": 22,
+            "hotspots": {"surviving": ["B:L60", "B:L64"], "dropped": []},
+        }
+        assert payload["size_envelope"]["combined_aa"] == 90
+        assert payload["size_envelope"]["hard_cap_combined_aa"] == 600
+        assert payload["size_envelope"]["contrastive_max_complex_aa"] == 90
+        assert payload["size_envelope"]["contrastive_hard_cap_complex_aa"] == 450
+        assert payload["size_envelope"]["contrastive_total_aa"] == 177
+        assert payload["size_envelope"]["contrastive_hard_cap_total_aa"] == 800
+
+        # job_preflight_for_display preserves all contrastive metadata for /jobs/<id>.
+        display = job_preflight_for_display({"_preflight": payload})
+        assert display == payload
+
+        flask_app = create_app()
+        with flask_app.test_request_context("/"):
+            html_ready = " ".join(
+                render_template_string(
+                    '{% from "components/preflight_panel.html" import preflight_panel %}'
+                    "{{ preflight_panel(v, tool_slug='mosaic', summary=True) }}",
+                    v=display,
+                ).split()
+            )
+            assert "1UBQ.pdb" in html_ready
+            assert "Counter-target: <code>1NDD.pdb</code>, chain B, 22 residues." in html_ready
+            assert "Counter-target hotspots B:L60, B:L64 are all preserved." in html_ready
+            assert "Combined with binder: 90 aa (cap 600 aa)." in html_ready
+            assert (
+                "Contrastive envelope: max single complex 90 aa (cap 450 aa), "
+                "dual total 177 aa (cap 800 aa)."
+            ) in html_ready
+
+            # Single counter-target hotspot uses singular phrasing.
+            v_one = preflight_for_tool(
+                "mosaic",
+                target_pdb,
+                target_chain="A",
+                hotspots="A:L50",
+                binder_max_aa=65,
+                preset="contrastive",
+                counter_pdb_bytes=counter_pdb,
+                counter_target_chain="B",
+                counter_hotspots="B:L60",
+            )
+            html_one = " ".join(
+                render_template_string(
+                    '{% from "components/preflight_panel.html" import preflight_panel %}'
+                    "{{ preflight_panel(v, tool_slug='mosaic') }}",
+                    v=_verdict_to_json(v_one, "1UBQ.pdb"),
+                ).split()
+            )
+            assert "Counter-target: chain B, 22 residues." in html_one
+            assert "Counter-target hotspot B:L60 is preserved." in html_one
+
+            # Blank counter-target hotspots keep the counter-target structure line only.
+            v_none = preflight_for_tool(
+                "mosaic",
+                target_pdb,
+                target_chain="A",
+                hotspots="A:L50",
+                binder_max_aa=65,
+                preset="contrastive",
+                counter_pdb_bytes=counter_pdb,
+                counter_target_chain="B",
+                counter_hotspots="",
+                counter_source_label="1NDD.pdb",
+            )
+            html_none = " ".join(
+                render_template_string(
+                    '{% from "components/preflight_panel.html" import preflight_panel %}'
+                    "{{ preflight_panel(v, tool_slug='mosaic') }}",
+                    v=_verdict_to_json(v_none, "1UBQ.pdb"),
+                ).split()
+            )
+            assert "Counter-target: <code>1NDD.pdb</code>, chain B, 22 residues." in html_none
+            assert "Counter-target hotspot" not in html_none
+
+            # Missing counter_target.hotspots key does not crash Jinja.
+            html_no_hs_key = " ".join(
+                render_template_string(
+                    '{% from "components/preflight_panel.html" import preflight_panel %}'
+                    "{{ preflight_panel(v, tool_slug='mosaic') }}",
+                    v={
+                        **display,
+                        "counter_target": {
+                            "source_label": "1NDD.pdb",
+                            "chain": "B",
+                            "residue_count": 22,
+                        },
+                    },
+                ).split()
+            )
+            assert "Counter-target: <code>1NDD.pdb</code>, chain B, 22 residues." in html_no_hs_key
+            assert "Counter-target hotspot" not in html_no_hs_key
+
+            # Contrastive NEEDS_FIX shows accurate single and contrastive envelopes.
+            med = _make_pdb("A", n_res=400, start=1)
+            v_fail = preflight_for_tool(
+                "mosaic",
+                med,
+                target_chain="A",
+                hotspots=[],
+                binder_max_aa=65,
+                preset="contrastive",
+                counter_pdb_bytes=med,
+                counter_target_chain="A",
+                counter_source_label="big_counter.pdb",
+            )
+            html_fail = " ".join(
+                render_template_string(
+                    '{% from "components/preflight_panel.html" import preflight_panel %}'
+                    "{{ preflight_panel(v, tool_slug='mosaic') }}",
+                    v=_verdict_to_json(v_fail, "big_target.pdb"),
+                ).split()
+            )
+            assert "Size envelope: 400 aa target (cap 500 aa)." in html_fail
+            assert "Combined with binder: 465 aa (cap 600 aa)." in html_fail
+            assert (
+                "Contrastive envelope: max single complex 465 aa (cap 450 aa), "
+                "dual total 930 aa (cap 800 aa)."
+            ) in html_fail
+
+            # Non-contrastive panel omits counter-target and contrastive copy.
+            html_single = render_template_string(
+                '{% from "components/preflight_panel.html" import preflight_panel %}'
+                "{{ preflight_panel(v, tool_slug='mosaic', summary=True) }}",
+                v=single_json,
+            )
+            assert "Counter-target" not in html_single
+            assert "Contrastive envelope" not in html_single
+
+        js_src = (
+            pathlib.Path(__file__).resolve().parents[1]
+            / "static" / "js" / "preflight.js"
+        ).read_text(encoding="utf-8")
+        js, _ = _lex(js_src)
+        ready_start = js.index('if (v.kind === "ready"')
+        ready_end = js.index('} else if (v.kind === "needs_fix")', ready_start)
+        ready_arm = js[ready_start:ready_end]
+        for token in (
+            "v.counter_target",
+            "escapeHtml(ct.source_label)",
+            "escapeHtml(ct.chain",
+            "escapeHtml(ct.residue_count)",
+            "counter_target.hotspots.surviving",
+            "ctHs.map(escapeHtml)",
+            "is preserved.",
+            "are all preserved.",
+            "capPhrase(env2)",
+        ):
+            assert token in ready_arm, token
+
+        cap_start = js.index("function capPhrase(")
+        cap_end = js.index("function maxBinderLen(", cap_start)
+        cap_body = js[cap_start:cap_end]
+        for token in (
+            "env.combined_aa",
+            "env.hard_cap_combined_aa",
+            "Combined with binder:",
+            "env.contrastive_max_complex_aa",
+            "env.contrastive_hard_cap_complex_aa",
+            "env.contrastive_total_aa",
+            "env.contrastive_hard_cap_total_aa",
+            "Contrastive envelope: max single complex",
+        ):
+            assert token in cap_body, token
+
+        fail_end = js.index("if (!html) {", ready_end)
+        fail_arm = js[ready_end:fail_end]
+        assert "capPhrase(envFail)" in fail_arm
 
 
 class TestMosaicLifecycleRankingExportsAndBilling:
@@ -462,6 +695,49 @@ class TestMosaicFlaskRoutes:
         assert data["kind"] == "ready", data
         assert "A:L50" in data["hotspots"]["surviving"]
         assert "A:L52A" in data["hotspots"]["surviving"]
+        assert data["counter_target"]["source_label"] == "counter.pdb"
+        assert data["counter_target"]["chain"] == "A"
+        assert data["counter_target"]["residue_count"] == 20
+        assert data["size_envelope"]["combined_aa"] == 85
+        assert data["size_envelope"]["contrastive_max_complex_aa"] == 85
+        assert data["size_envelope"]["contrastive_total_aa"] == 170
+
+        # Reusing a counter-target from a prior job forwards _counter_pdb_filename.
+        prior_counter_job = SimpleNamespace(
+            id="job-prior-c",
+            inputs={
+                "_pdb_storage_path": "u-mosaic/job-prior-c/target.pdb",
+                "_pdb_filename": "1UBQ.pdb",
+                "_counter_pdb_storage_path": "u-mosaic/job-prior-c/counter_1NDD.pdb",
+                "_counter_pdb_filename": "counter_1NDD.pdb",
+            },
+        )
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=prior_counter_job), \
+                patch("blueprints.tools.download_input", return_value=pdb_bytes):
+            resp_reuse = client.post(
+                "/tools/mosaic/preflight",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L50",
+                    "binder_length_max": "65",
+                    "reuse_pdb_token": "job:job-prior-c",
+                    "counter_target_chain": "A",
+                    "counter_hotspot_residues": "A:L52A",
+                    "reuse_counter_pdb_token": "job:job-prior-c",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_reuse.status_code == 200
+        reuse_data = resp_reuse.get_json()
+        assert reuse_data["kind"] == "ready", reuse_data
+        assert reuse_data["counter_target"] == {
+            "source_label": "counter_1NDD.pdb",
+            "chain": "A",
+            "residue_count": 20,
+            "hotspots": {"surviving": ["A:L52A"], "dropped": []},
+        }
 
     def test_submit_contrastive_prefixes_counter_filename_and_dispatches_urls(self, mosaic_app):
         client = mosaic_app.test_client()
@@ -534,6 +810,15 @@ class TestMosaicFlaskRoutes:
         assert submit_inputs["_counter_target_presigned_url"].endswith("/counter_target.pdb")
         assert "input_presigned_url" not in dispatched["create_job"]["inputs"]
         assert "counter_target_presigned_url" not in dispatched["create_job"]["inputs"]
+        stored_pf = dispatched["create_job"]["inputs"]["_preflight"]
+        assert stored_pf["counter_target"] == {
+            "source_label": "target.pdb",
+            "chain": "A",
+            "residue_count": 20,
+            "hotspots": {"surviving": [], "dropped": []},
+        }
+        assert stored_pf["size_envelope"]["contrastive_max_complex_aa"] == 85
+        assert stored_pf["size_envelope"]["contrastive_total_aa"] == 170
 
     def test_from_job_preserves_mosaic_preset_instead_of_forcing_pilot(self, mosaic_app):
         client = mosaic_app.test_client()
@@ -883,3 +1168,298 @@ class TestMosaicFlaskRoutes:
         assert uploaded[0] == "counter_paralog.pdb"
         assert uploaded[1] != uploaded[0]
         assert uploaded[1].startswith("counter_target_")
+
+    def test_submit_and_job_detail_render_contrastive_preflight_summary(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        target_bytes = _make_pdb("A", n_res=22, start=40)
+        counter_bytes = _make_pdb("B", n_res=19, start=50)
+        captured: dict = {}
+
+        def fake_create_job(**kwargs):
+            captured["inputs"] = kwargs["inputs"]
+            return SimpleNamespace(
+                id="job-m-cnt",
+                job_token="tok-cnt",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.upload_input", side_effect=lambda **kw: f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs"), \
+                patch("blueprints.tools.set_modal_call"), \
+                patch.object(mosaic_app.modal_client, "submit", return_value={"function_call_id": "fc-cnt"}):
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L40, A:L44",
+                    "counter_target_chain": "B",
+                    "counter_hotspot_residues": "B:L50, B:L55",
+                    "negative_weight": "0.75",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "num_designs": "2",
+                    "seed": "7",
+                    "no_cys_present": "1",
+                    "no_cys": "1",
+                    "use_mpnn_present": "1",
+                    "use_mpnn": "1",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "counter_target_pdb": (io.BytesIO(counter_bytes), "1NDD.pdb"),
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        pf = captured["inputs"]["_preflight"]
+        assert pf["counter_target"] == {
+            "source_label": "1NDD.pdb",
+            "chain": "B",
+            "residue_count": 19,
+            "hotspots": {"surviving": ["B:L50", "B:L55"], "dropped": []},
+        }
+
+        job = SimpleNamespace(
+            id="job-m-cnt",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="running",
+            name="Mosaic contrastive",
+            created_at="2026-12-24T00:00:00Z",
+            started_at="2026-12-24T00:00:05Z",
+            completed_at=None,
+            actual_credits=0,
+            gpu_seconds_used=0,
+            modal_function_call_id="fc-cnt",
+            campaign_label=None,
+            target_id=None,
+            inputs=captured["inputs"],
+            result=None,
+            error=None,
+            error_message=None,
+            progress_log=[],
+            partial_candidates=[],
+            share_token=None,
+            is_public=False,
+        )
+        with patch("blueprints.jobs.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.jobs.get_job", return_value=job), \
+                patch("blueprints.jobs.cofold_scores_for_source", return_value={}), \
+                patch("shared.wallet.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            page = client.get("/jobs/job-m-cnt")
+        assert page.status_code == 200
+        body = " ".join(page.get_data(as_text=True).split())
+        assert "PDB ready" in body
+        assert "1UBQ.pdb" in body
+        assert "Counter-target: <code>1NDD.pdb</code>, chain B, 19 residues." in body
+        assert "Counter-target hotspots B:L50, B:L55 are all preserved." in body
+        assert "Combined with binder: 87 aa (cap 600 aa)." in body
+        assert (
+            "Contrastive envelope: max single complex 87 aa (cap 450 aa), "
+            "dual total 171 aa (cap 800 aa)."
+        ) in body
+
+    def test_submit_fresh_target_with_reused_counter_target_persists_preflight_and_gates(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        target_bytes = _make_pdb("A", n_res=22, start=40)
+        counter_bytes = _make_pdb("B", n_res=19, start=50)
+        big_counter_bytes = _make_pdb("B", n_res=400, start=1)
+        prior = SimpleNamespace(
+            id="job-prior-cnt",
+            user_id="u-mosaic",
+            inputs={
+                "_counter_pdb_storage_path": "u-mosaic/job-prior-cnt/counter_1NDD.pdb",
+                "_counter_pdb_filename": "counter_1NDD.pdb",
+            },
+        )
+        captured: dict = {}
+
+        def fake_create_job(**kwargs):
+            captured["inputs"] = kwargs["inputs"]
+            return SimpleNamespace(
+                id="job-m-mix",
+                job_token="tok-mix",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.download_input", return_value=counter_bytes) as mock_dl, \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.upload_input", side_effect=lambda **kw: f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"), \
+                patch("blueprints.tools.copy_input", side_effect=lambda **kw: f"{kw['dest_user_id']}/{kw['dest_job_id']}/{kw['filename']}"), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs"), \
+                patch("blueprints.tools.set_modal_call"), \
+                patch.object(mosaic_app.modal_client, "submit", return_value={"function_call_id": "fc-mix"}):
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L40",
+                    "counter_target_chain": "B",
+                    "counter_hotspot_residues": "B:L50",
+                    "negative_weight": "0.75",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "num_designs": "2",
+                    "seed": "11",
+                    "no_cys_present": "1",
+                    "no_cys": "1",
+                    "use_mpnn_present": "1",
+                    "use_mpnn": "1",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-prior-cnt",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        assert mock_dl.call_count == 1
+        pf = captured["inputs"]["_preflight"]
+        assert pf["counter_target"] == {
+            "source_label": "counter_1NDD.pdb",
+            "chain": "B",
+            "residue_count": 19,
+            "hotspots": {"surviving": ["B:L50"], "dropped": []},
+        }
+        assert pf["size_envelope"]["contrastive_max_complex_aa"] == 87
+        assert pf["size_envelope"]["contrastive_total_aa"] == 171
+
+        job = SimpleNamespace(
+            id="job-m-mix",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="running",
+            name="Mosaic mixed reuse",
+            created_at="2026-12-24T00:00:00Z",
+            started_at="2026-12-24T00:00:05Z",
+            completed_at=None,
+            actual_credits=0,
+            gpu_seconds_used=0,
+            modal_function_call_id="fc-mix",
+            campaign_label=None,
+            target_id=None,
+            inputs=captured["inputs"],
+            result=None,
+            error=None,
+            error_message=None,
+            progress_log=[],
+            partial_candidates=[],
+            share_token=None,
+            is_public=False,
+        )
+        with patch("blueprints.jobs.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.jobs.get_job", return_value=job), \
+                patch("blueprints.jobs.cofold_scores_for_source", return_value={}), \
+                patch("shared.wallet.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            page = client.get("/jobs/job-m-mix")
+        assert page.status_code == 200
+        body = " ".join(page.get_data(as_text=True).split())
+        assert "Counter-target: <code>counter_1NDD.pdb</code>, chain B, 19 residues." in body
+        assert "Counter-target hotspot B:L50 is preserved." in body
+        assert (
+            "Contrastive envelope: max single complex 87 aa (cap 450 aa), "
+            "dual total 171 aa (cap 800 aa)."
+        ) in body
+
+        # Oversized reused counter-target is rejected BEFORE create_job.
+        create_called = False
+
+        def fail_create(**_kw):
+            nonlocal create_called
+            create_called = True
+            raise AssertionError("create_job must not run for oversized reused counter-target")
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("shared.wallet_guard.wallet_release_hold"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.download_input", return_value=big_counter_bytes), \
+                patch("blueprints.tools.create_job", side_effect=fail_create):
+            resp_big = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "B",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-prior-cnt",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_big.status_code == 200
+        assert not create_called
+        big_body = " ".join(resp_big.get_data(as_text=True).split())
+        assert "Can&#39;t run this target as-is" in big_body or "Can't run this target as-is" in big_body
+        assert (
+            "Contrastive envelope: max single complex 465 aa (cap 450 aa), "
+            "dual total 552 aa (cap 800 aa)."
+        ) in big_body
+
+        # Missing reused counter-target job is rejected BEFORE create_job.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("shared.wallet_guard.wallet_release_hold"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=None), \
+                patch("blueprints.tools.create_job", side_effect=fail_create):
+            resp_miss = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "B",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-missing",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_miss.status_code == 200
+        assert not create_called
+        assert "Could not find the reused counter-target structure." in resp_miss.get_data(as_text=True)
