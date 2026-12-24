@@ -189,6 +189,16 @@
                — ${v.residues_kept_on_target_chain} residues`}
         </div>`;
       }
+      if (v.counter_target) {
+        const ct = v.counter_target;
+        const ctLabel = ct.source_label
+          ? `<code>${escapeHtml(ct.source_label)}</code>, `
+          : "";
+        html += `<div class="preflight-meta">
+          Counter-target: ${ctLabel}chain ${escapeHtml(ct.chain || "")},
+          ${escapeHtml(ct.residue_count)} residues.
+        </div>`;
+      }
       // The envelope itself, mirroring the server-rendered twin in
       // templates/components/preflight_panel.html so the two panels cannot
       // describe the same verdict differently. The cap belongs on screen next
@@ -197,14 +207,14 @@
       if (v.size_envelope) {
         const env2 = v.size_envelope;
         // Mirrors the READY block of the server twin
-        // (templates/components/preflight_panel.html:73-97): highlight keyed
+        // (templates/components/preflight_panel.html): highlight keyed
         // on over_soft_warn alone.
         // The other three flags are absent from this condition deliberately --
         // shared/pdb_preflight.py::preflight_for_tool returns NEEDS_FIX whenever any of
         // them is set, so none of them can be true on a verdict that reaches
         // this branch. The ceiling refusal renders in the needs_fix branch
-        // below. Neither JS block prints the combined-with-binder figures the
-        // twin does (preflight_panel.html:89-92).
+        // below. capPhrase appends the combined-with-binder and contrastive
+        // envelope figures to match templates/components/preflight_panel.html.
         html += `<div class="preflight-meta${
           env2.over_soft_warn ? " preflight-meta--warn" : ""
         }">
@@ -220,6 +230,20 @@
       if (v.hotspots && v.hotspots.surviving && v.hotspots.surviving.length) {
         html += `<div class="preflight-meta">
           Hotspots ${v.hotspots.surviving.join(", ")} — all preserved
+        </div>`;
+      }
+      if (
+        v.counter_target &&
+        v.counter_target.hotspots &&
+        v.counter_target.hotspots.surviving &&
+        v.counter_target.hotspots.surviving.length
+      ) {
+        const ctHs = v.counter_target.hotspots.surviving;
+        const escapedCtHs = ctHs.map(escapeHtml).join(", ");
+        html += `<div class="preflight-meta">
+          ${ctHs.length === 1
+            ? `Counter-target hotspot ${escapedCtHs} is preserved.`
+            : `Counter-target hotspots ${escapedCtHs} are all preserved.`}
         </div>`;
       }
       // Mirrors the same block in templates/components/preflight_panel.html.
@@ -291,7 +315,7 @@
       // only under `kind === "ready"` showed no envelope and no highlight on
       // that verdict. Mirrors the
       // needs_fix block of the server twin
-      // (templates/components/preflight_panel.html:171-200): the same four
+      // (templates/components/preflight_panel.html): the same four
       // flags, always highlighted.
       // over_runtime_ceiling has to be in the set because
       // shared/pdb_preflight.py::_check_size_envelope CLEARS over_soft_warn
@@ -380,12 +404,31 @@
   // one screen. Mirrors the Jinja twin's branch in
   // templates/components/preflight_panel.html.
   function capPhrase(env) {
-    if (env.runtime_cap_target_aa) {
-      return `(cap ${env.runtime_cap_target_aa} aa at ${
-        escapeHtml(env.runtime_basis || "")
-      }).`;
+    let phrase = env.runtime_cap_target_aa
+      ? `(cap ${env.runtime_cap_target_aa} aa at ${escapeHtml(
+          env.runtime_basis || ""
+        )}).`
+      : `(cap ${env.hard_cap_target_aa} aa).`;
+    if (env.combined_aa && env.hard_cap_combined_aa != null) {
+      phrase += ` Combined with binder: ${escapeHtml(
+        env.combined_aa
+      )} aa (cap ${escapeHtml(env.hard_cap_combined_aa)} aa).`;
     }
-    return `(cap ${env.hard_cap_target_aa} aa).`;
+    if (
+      env.contrastive_max_complex_aa != null &&
+      env.contrastive_hard_cap_complex_aa != null &&
+      env.contrastive_total_aa != null &&
+      env.contrastive_hard_cap_total_aa != null
+    ) {
+      phrase += ` Contrastive envelope: max single complex ${escapeHtml(
+        env.contrastive_max_complex_aa
+      )} aa (cap ${escapeHtml(
+        env.contrastive_hard_cap_complex_aa
+      )} aa), dual total ${escapeHtml(
+        env.contrastive_total_aa
+      )} aa (cap ${escapeHtml(env.contrastive_hard_cap_total_aa)} aa).`;
+    }
+    return phrase;
   }
 
   function maxBinderLen() {

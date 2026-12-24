@@ -63,11 +63,35 @@
             — {{ verdict.residues_kept_on_target_chain }} residues
           </div>
         {% endif %}
+        {%- if verdict.counter_target %}
+          <div class="preflight-meta">
+            Counter-target:
+            {% if verdict.counter_target.source_label %}<code>{{ verdict.counter_target.source_label }}</code>,{% endif %}
+            chain {{ verdict.counter_target.chain }},
+            {{ verdict.counter_target.residue_count }} residues.
+          </div>
+        {% endif %}
         {% if verdict.hotspots.surviving %}
           <div class="preflight-meta">
             Hotspots
             {{ verdict.hotspots.surviving | join(', ') }}
             — all preserved
+          </div>
+        {% endif %}
+        {%- if verdict.counter_target
+              and verdict.counter_target.hotspots is defined
+              and verdict.counter_target.hotspots
+              and verdict.counter_target.hotspots.surviving %}
+          <div class="preflight-meta">
+            {% if verdict.counter_target.hotspots.surviving | length == 1 %}
+              Counter-target hotspot
+              {{ verdict.counter_target.hotspots.surviving[0] }}
+              is preserved.
+            {% else %}
+              Counter-target hotspots
+              {{ verdict.counter_target.hotspots.surviving | join(', ') }}
+              are all preserved.
+            {% endif %}
           </div>
         {% endif %}
         {% if verdict.size_envelope %}
@@ -87,6 +111,19 @@
             {% if verdict.size_envelope.combined_aa %}
               Combined with binder: {{ verdict.size_envelope.combined_aa }} aa
               (cap {{ verdict.size_envelope.hard_cap_combined_aa }} aa).
+            {% endif %}
+            {%- if verdict.size_envelope.contrastive_max_complex_aa is defined
+                  and verdict.size_envelope.contrastive_max_complex_aa is not none
+                  and verdict.size_envelope.contrastive_hard_cap_complex_aa is defined
+                  and verdict.size_envelope.contrastive_hard_cap_complex_aa is not none
+                  and verdict.size_envelope.contrastive_total_aa is defined
+                  and verdict.size_envelope.contrastive_total_aa is not none
+                  and verdict.size_envelope.contrastive_hard_cap_total_aa is defined
+                  and verdict.size_envelope.contrastive_hard_cap_total_aa is not none %}
+              Contrastive envelope: max single complex {{ verdict.size_envelope.contrastive_max_complex_aa }} aa
+              (cap {{ verdict.size_envelope.contrastive_hard_cap_complex_aa }} aa),
+              dual total {{ verdict.size_envelope.contrastive_total_aa }} aa
+              (cap {{ verdict.size_envelope.contrastive_hard_cap_total_aa }} aa).
             {% endif %}
           </div>
           {% if verdict.size_envelope.warn_message %}
@@ -191,6 +228,19 @@
             {% if verdict.size_envelope.combined_aa %}
               Combined with binder: {{ verdict.size_envelope.combined_aa }} aa
               (cap {{ verdict.size_envelope.hard_cap_combined_aa }} aa).
+            {% endif %}
+            {%- if verdict.size_envelope.contrastive_max_complex_aa is defined
+                  and verdict.size_envelope.contrastive_max_complex_aa is not none
+                  and verdict.size_envelope.contrastive_hard_cap_complex_aa is defined
+                  and verdict.size_envelope.contrastive_hard_cap_complex_aa is not none
+                  and verdict.size_envelope.contrastive_total_aa is defined
+                  and verdict.size_envelope.contrastive_total_aa is not none
+                  and verdict.size_envelope.contrastive_hard_cap_total_aa is defined
+                  and verdict.size_envelope.contrastive_hard_cap_total_aa is not none %}
+              Contrastive envelope: max single complex {{ verdict.size_envelope.contrastive_max_complex_aa }} aa
+              (cap {{ verdict.size_envelope.contrastive_hard_cap_complex_aa }} aa),
+              dual total {{ verdict.size_envelope.contrastive_total_aa }} aa
+              (cap {{ verdict.size_envelope.contrastive_hard_cap_total_aa }} aa).
             {% endif %}
           </div>
         {% endif %}

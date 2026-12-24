@@ -359,8 +359,8 @@ def _verdict_to_json(verdict: PreflightVerdict, source_label: str) -> dict:
             # runtime. ``shared/pdb_preflight.py::_check_size_envelope`` clears
             # over_soft_warn when it fires, so a panel keyed on
             # over_soft_warn alone renders a ceiling refusal unhighlighted and
-            # with no runtime line. The server-rendered twin reads it at
-            # templates/components/preflight_panel.html:172 and :186;
+            # with no runtime line. The server-rendered twin reads it in the
+            # needs_fix branch of templates/components/preflight_panel.html;
             # static/js/preflight.js reads it for the same two decisions.
             "over_runtime_ceiling": verdict.size_envelope.over_runtime_ceiling,
             "runtime_estimate_min": (
@@ -381,13 +381,28 @@ def _verdict_to_json(verdict: PreflightVerdict, source_label: str) -> dict:
             "size_basis": verdict.size_envelope.size_basis,
             "selection_label": verdict.size_envelope.selection_label,
         }
+        if verdict.size_envelope.contrastive_max_complex_aa is not None:
+            size_block.update({
+                "contrastive_max_complex_aa": (
+                    verdict.size_envelope.contrastive_max_complex_aa
+                ),
+                "contrastive_hard_cap_complex_aa": (
+                    verdict.size_envelope.contrastive_hard_cap_complex_aa
+                ),
+                "contrastive_total_aa": (
+                    verdict.size_envelope.contrastive_total_aa
+                ),
+                "contrastive_hard_cap_total_aa": (
+                    verdict.size_envelope.contrastive_hard_cap_total_aa
+                ),
+            })
     remap_block = None
     if verdict.remap is not None and verdict.remap.any:
         remap_block = {
             "notes": list(verdict.remap.notes),
             "hotspots": [dict(h) for h in verdict.remap.hotspots],
         }
-    return {
+    payload = {
         "kind": verdict.kind.value,
         "ok": verdict.ok,
         "tool_slug": verdict.tool_slug,
@@ -410,6 +425,18 @@ def _verdict_to_json(verdict: PreflightVerdict, source_label: str) -> dict:
         # and preflight.js can gate the whole block on its presence.
         "remap": remap_block,
     }
+    if verdict.counter_target is not None:
+        ct = verdict.counter_target
+        payload["counter_target"] = {
+            "source_label": ct.source_label or "",
+            "chain": ct.chain,
+            "residue_count": ct.residue_count,
+            "hotspots": {
+                "surviving": list(ct.hotspots_surviving),
+                "dropped": [],
+            },
+        }
+    return payload
 
 
 def _parse_preflight_size_params(source) -> tuple[Optional[int], Optional[int]]:
