@@ -951,7 +951,11 @@ class TestHostedHydraConfigAndWarmContainerHygiene:
         assert data["structure_model"] == "chai"
         assert data["ablm_model"] == "none"
         assert data["multi_relax"] is False
-        assert data["pregenerate_seeds"] is True
+        assert data["pregenerate_seeds"] is False, (
+            "pregenerate_seeds must stay False so repeat jobs on the same "
+            "target draw fresh time_ns seeds instead of replaying upstream's "
+            "hardcoded np.random.seed(1) sequence (run_germinal.py:42-53)"
+        )
         assert data["save_design_trajectory_plots"] is True
         assert data["save_design_animations"] is False
 
