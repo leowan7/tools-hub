@@ -385,14 +385,23 @@ def _top_candidate_summary(
     if not isinstance(top, dict):
         return ("", "", "", "", "", "")
 
-    scores = top.get("scores")
+    from shared import result_columns as _result_columns  # noqa: PLC0415
+
+    # Lift declared root-level metric aliases (e.g. germinal's flat lowercase
+    # ``iptm``/``plddt``/``pae`` -> ``scores["ipTM"]``/``["pLDDT"]``/``["pAE"]``)
+    # into a separate dict so primary_metric_for and score_legends_for resolve
+    # on exact display keys while ``top`` keeps its object identity for the
+    # ``rec is top`` position lookup below.
+    norm_top = _result_columns.normalize_candidate(top, tool_slug)
+
+    scores = norm_top.get("scores")
     if not isinstance(scores, dict) or not scores:
         # Some adapters inline the score at the candidate root instead of
         # under .scores. Fall back to a small allowlist of known keys.
         flat = {
-            k: top.get(k)
-            for k in ("iptm", "ipTM", "plddt", "pLDDT", "ptm", "i_pae")
-            if isinstance(top.get(k), (int, float))
+            k: norm_top.get(k)
+            for k in ("iptm", "ipTM", "plddt", "pLDDT", "ptm", "pae", "pAE", "i_pae")
+            if isinstance(norm_top.get(k), (int, float))
         }
         scores = flat or {}
     if not scores:
@@ -412,8 +421,6 @@ def _top_candidate_summary(
     # Prefer the tool/mode's declared primary metric when present with a
     # legend (prevents Postgres jsonb key ordering from putting shorter keys
     # like "ipTM" ahead of "selectivity_iptm_delta" in Mosaic contrastive mode).
-    from shared import result_columns as _result_columns  # noqa: PLC0415
-
     chosen_col = None
     primary_key, _primary_dir = _result_columns.primary_metric_for(tool_slug, mode)
     if (

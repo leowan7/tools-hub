@@ -525,7 +525,7 @@ def size_depends_on_design_count(slug: str) -> bool:
 # tests/test_tool_chooser.py::
 # test_the_budget_clause_is_withheld_where_no_binder_length_is_sent, which
 # drives that real helper.
-_NO_BINDER_LENGTH_FIELD: frozenset[str] = frozenset({"rfantibody"})
+_NO_BINDER_LENGTH_FIELD: frozenset[str] = frozenset({"rfantibody", "germinal"})
 
 
 def _size_clause(slug: str) -> str:

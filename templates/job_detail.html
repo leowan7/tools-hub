@@ -409,7 +409,7 @@
      stays the one button for "more of this". #}
   {% if job.status in ('succeeded', 'failed', 'timeout') %}
     {% set _utm = '?utm_source=tools-hub&utm_medium=reverse-funnel&utm_campaign=' ~ job.tool %}
-    {% set _binder_tools = ['mpnn', 'rfdiffusion', 'bindcraft', 'rfantibody', 'pxdesign', 'boltzgen'] %}
+    {% set _binder_tools = ['mpnn', 'rfdiffusion', 'bindcraft', 'rfantibody', 'pxdesign', 'boltzgen', 'germinal'] %}
     {% if job.tool == 'mpnn' %}
       {% set _blog_path = '/resource-hub/proteinmpnn-sequence-design-explained' %}
       {% set _blog_label = 'ProteinMPNN sequence design explained' %}

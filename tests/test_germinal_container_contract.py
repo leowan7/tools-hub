@@ -86,13 +86,31 @@ class TestStreamedCandidateSurvivesTheAllowlist:
         pdb = tmp_path / "design_0001.pdb"
         pdb.write_text("ATOM\nEND\n", encoding="utf-8")
         row = {
+            # Real upstream TRAJECTORY_METRICS_TO_SAVE (germinal/utils/io.py:42-52,
+            # ColabDesign pae/i_pae normalized by /31.0 onto [0, 1]).
+            "plddt": "0.84",
+            "ptm": "0.79",
+            "i_ptm": "0.72",
+            "i_pae": "0.21",
+            "pae": "0.24",
+            "loss": "1.15",
+            "helix": "0.05",
+            "beta_strand": "0.58",
+            # Chai-1 final complex scores (external_pae is Angstroms).
             "external_iptm": "0.81",
             "external_plddt": "0.91",
-            "external_i_pae": "6.2",
+            "external_pae": "6.2",
+            # Normalized [0, 1] higher-is-better score from upstream pDockQ;
+            # must NEVER be renamed onto the lower-is-better Angstrom i_pae.
+            "external_i_pae": "0.85",
             "external_ptm": "0.88",
+            "trajectory_sequence": "QVQLVESGGGLVQAGGSLRLSCAAS",
             "interface_shape_comp": "0.67",
-            # A synthetic one, which must not survive at all.
+            # Synthetic FreeBindCraft constant + non-measured upstream
+            # placeholders, none of which may survive build_candidate.
             "interface_hbonds": "5",
+            "lm_ll": "-100",
+            "external_chain_ptm": "1",
         }
         return pipeline.build_candidate(pdb, row, "design_0001.pdb", rank=rank)
 
@@ -105,7 +123,12 @@ class TestStreamedCandidateSurvivesTheAllowlist:
             "returns None when rank is absent or not an int")
         assert kept["iptm"] == pytest.approx(0.81)
         assert kept["plddt"] == pytest.approx(0.91)
-        assert kept["i_pae"] == pytest.approx(6.2)
+        assert kept["pae"] == pytest.approx(6.2)
+        assert kept.get("i_pae") is None, (
+            "external_i_pae is a [0, 1] higher-is-better score and must never "
+            "populate the lower-is-better Angstrom i_pae field")
+        assert "sequence" not in kept, (
+            "mid-run webhook sanitization strips sequence by design")
 
     def test_a_candidate_without_rank_is_dropped(self, pipeline, tmp_path):
         """The failure mode the rank fix prevents, stated as a fact about the
@@ -122,6 +145,87 @@ class TestStreamedCandidateSurvivesTheAllowlist:
             assert key not in candidate, (
                 f"{key} is a constant FreeBindCraft returns to pass a filter, "
                 "not a measurement; it must not reach the hub")
+        for key in pipeline.NON_MEASURED_UPSTREAM_COLUMNS:
+            assert key not in candidate, (
+                f"{key} is a non-measured upstream placeholder and must not "
+                "reach the hub")
+
+    def test_external_i_pae_is_not_aliased_to_angstrom_i_pae(
+            self, pipeline, tmp_path):
+        candidate = self._candidate(pipeline, tmp_path)
+        assert "i_pae" not in candidate
+        assert candidate["pae"] == pytest.approx(6.2)
+        assert candidate["trajectory_i_pae"] == pytest.approx(0.21)
+        assert candidate["trajectory_pae"] == pytest.approx(0.24)
+        assert candidate["trajectory_plddt"] == pytest.approx(0.84)
+        assert candidate["trajectory_ptm"] == pytest.approx(0.79)
+        assert candidate["trajectory_iptm"] == pytest.approx(0.72)
+
+    def test_af2_trajectory_columns_never_collide_regardless_of_order_or_blanks(
+            self, pipeline, tmp_path):
+        from webhooks.modal import _sanitize_candidate
+
+        pdb = tmp_path / "design_rev.pdb"
+        pdb.write_text("ATOM\nEND\n", encoding="utf-8")
+        # Reverse order: external_* BEFORE AF2 trajectory metrics, plus blank
+        # external_pae. Chai-1 values must survive untouched and AF2 [0, 1]
+        # pae/i_pae must NEVER fall back into pae or i_pae.
+        row = {
+            "external_iptm": "0.83",
+            "external_plddt": "0.92",
+            "external_pae": "",
+            "external_ptm": "0.89",
+            "external_i_pae": "0.88",
+            "plddt": "0.75",
+            "ptm": "0.71",
+            "i_ptm": "0.66",
+            "pae": "0.22",
+            "i_pae": "0.19",
+        }
+        cand = pipeline.build_candidate(pdb, row, "design_rev.pdb", rank=1)
+        assert cand["iptm"] == pytest.approx(0.83)
+        assert cand["plddt"] == pytest.approx(0.92)
+        assert cand["ptm"] == pytest.approx(0.89)
+        assert "pae" not in cand
+        assert "i_pae" not in cand
+        assert cand["trajectory_pae"] == pytest.approx(0.22)
+        assert cand["trajectory_i_pae"] == pytest.approx(0.19)
+        kept = _sanitize_candidate(cand)
+        assert kept is not None
+        assert kept["iptm"] == pytest.approx(0.83)
+        assert kept["plddt"] == pytest.approx(0.92)
+        assert kept.get("pae") is None
+        assert kept.get("i_pae") is None
+
+    def test_trajectory_sequence_maps_to_sequence_and_feeds_hub_consumers(
+            self, pipeline, tmp_path):
+        from shared.design_quality import designed_chains
+        from shared.exports import _candidate_sequence as export_candidate_seq
+        from shared.refold import extract_top_n_sequences
+
+        candidate = self._candidate(pipeline, tmp_path)
+        seq = "QVQLVESGGGLVQAGGSLRLSCAAS"
+        assert candidate["sequence"] == seq
+        assert "trajectory_sequence" not in candidate
+        assert export_candidate_seq(candidate) == seq
+        assert designed_chains(
+            candidate, 0, "germinal", {"candidates": [candidate]},
+            {"target_chain": "A"}, [("A", "MKTAYIAKQR"), ("B", seq)],
+        ) == ["B"]
+        extracted = extract_top_n_sequences({"candidates": [candidate]}, 5)
+        assert len(extracted) == 1
+        assert extracted[0].sequence == seq
+
+    def test_job_recovery_preserves_pae_from_streamed_partial(
+            self, pipeline, tmp_path):
+        from shared.job_recovery import _candidate_from_partial
+        from webhooks.modal import _sanitize_candidate
+
+        kept = _sanitize_candidate(self._candidate(pipeline, tmp_path))
+        recovered = _candidate_from_partial(kept)
+        assert recovered["scores"]["ipTM"] == pytest.approx(0.81)
+        assert recovered["scores"]["pLDDT"] == pytest.approx(0.91)
+        assert recovered["scores"]["pAE"] == pytest.approx(6.2)
 
     def test_measured_interface_geometry_is_kept_in_the_final_result(
             self, pipeline, tmp_path):
@@ -140,12 +244,13 @@ class TestDeclaredColumnsAreFillable:
         the table matches it -- case-insensitively."""
         from shared.result_columns import columns_for
 
+        assert columns_for("germinal") == ["ipTM", "pLDDT", "pAE"]
         pdb = tmp_path / "d.pdb"
         pdb.write_text("ATOM\nEND\n", encoding="utf-8")
         emitted = pipeline.build_candidate(
             pdb,
             {"external_iptm": "0.8", "external_plddt": "0.9",
-             "external_i_pae": "6.0"},
+             "external_pae": "6.0"},
             "d.pdb", rank=1,
         )
         lowered = {k.lower() for k in emitted}
@@ -951,7 +1056,11 @@ class TestHostedHydraConfigAndWarmContainerHygiene:
         assert data["structure_model"] == "chai"
         assert data["ablm_model"] == "none"
         assert data["multi_relax"] is False
-        assert data["pregenerate_seeds"] is True
+        assert data["pregenerate_seeds"] is False, (
+            "pregenerate_seeds must stay False so repeat jobs on the same "
+            "target draw fresh time_ns seeds instead of replaying upstream's "
+            "hardcoded np.random.seed(1) sequence (run_germinal.py:42-53)"
+        )
         assert data["save_design_trajectory_plots"] is True
         assert data["save_design_animations"] is False
 
@@ -1086,3 +1195,227 @@ class TestReadFailureCountsWideCsv:
         self._write_csv(tmp_path, "empty", "")
         assert pipeline.read_failure_counts("empty", work_dir=tmp_path) == {}
         assert pipeline.read_failure_counts("missing", work_dir=tmp_path) == {}
+
+
+class TestBackfillDeliveredMetrics:
+    """When the 60 s watcher sweeps a freshly copied accepted PDB before
+    upstream appends its row to ``accepted/designs.csv``, ``delivered`` keeps
+    a bare candidate entry. ``backfill_delivered_metrics`` must populate full
+    metrics and ``sequence`` before ``smoke_results.json`` is written."""
+
+    def test_backfill_populates_metrics_and_sequence_after_early_sweep(
+            self, pipeline, tmp_path, monkeypatch):
+        monkeypatch.setattr(pipeline, "WORK_DIR", tmp_path)
+        exp = "exp_race"
+        acc = tmp_path / "results" / exp / "accepted"
+        (acc / "structures").mkdir(parents=True)
+        pdb = acc / "structures" / "design_0001.pdb"
+        pdb.write_text("ATOM\nEND\n", encoding="utf-8")
+
+        # Initial sweep happened before designs.csv had the row.
+        delivered = [pipeline.build_candidate(pdb, {}, "design_0001.pdb", rank=1)]
+        assert "iptm" not in delivered[0]
+        assert "sequence" not in delivered[0]
+
+        # Upstream then appends the full row (including TRAJECTORY_METRICS_TO_SAVE
+        # plus a non-finite NaN cell) to accepted/designs.csv.
+        (acc / "designs.csv").write_text(
+            "design_name,plddt,ptm,i_ptm,i_pae,pae,loss,lm_ll,helix,beta_strand,"
+            "external_iptm,external_plddt,external_pae,"
+            "external_i_pae,trajectory_sequence,interface_shape_comp,"
+            "interface_hbonds,external_chain_ptm,sc_rmsd\n"
+            "design_0001,0.84,0.79,0.72,0.21,0.24,1.1,-100,0.05,0.58,"
+            "0.82,0.92,5.8,0.87,QVQLVESGGGLVQAGGSLRL,0.69,5,1,nan\n",
+            encoding="utf-8",
+        )
+
+        updated = pipeline.backfill_delivered_metrics(exp, delivered)
+        assert updated == 1
+        cand = delivered[0]
+        assert cand["rank"] == 1
+        assert cand["name"] == "design_0001"
+        assert cand["pdb_key"] == "design_0001.pdb"
+        assert cand["iptm"] == pytest.approx(0.82)
+        assert cand["plddt"] == pytest.approx(0.92)
+        assert cand["pae"] == pytest.approx(5.8)
+        assert cand["trajectory_i_pae"] == pytest.approx(0.21)
+        assert cand["trajectory_pae"] == pytest.approx(0.24)
+        assert cand["sequence"] == "QVQLVESGGGLVQAGGSLRL"
+        assert cand["interface_shape_comp"] == pytest.approx(0.69)
+        assert "i_pae" not in cand
+        assert "interface_hbonds" not in cand
+        assert "lm_ll" not in cand
+        assert "external_chain_ptm" not in cand
+        assert "sc_rmsd" not in cand  # non-finite NaN dropped cleanly
+
+        # Second call is idempotent even when CSV contains a NaN cell.
+        assert pipeline.backfill_delivered_metrics(exp, delivered) == 0
+
+    def test_main_calls_backfill_on_both_exit_paths(self):
+        source = (_REPO / "tools" / "germinal" / "run_pipeline.py").read_text(
+            encoding="utf-8"
+        )
+        main_body = source.split("def main(", 1)[1]
+        assert main_body.count("backfill_delivered_metrics(experiment, delivered)") >= 2
+        assert main_body.count("rank_delivered_candidates(delivered)") >= 2
+
+    def test_rank_delivered_candidates_orders_by_descending_iptm_and_reranks(
+            self, pipeline):
+        delivered = [
+            {"rank": 1, "name": "d_low", "iptm": 0.76, "plddt": 0.90, "pae": 6.5},
+            {"rank": 2, "name": "d_missing"},
+            {"rank": 3, "name": "d_top", "iptm": 0.89, "plddt": 0.92, "pae": 5.1},
+            {"rank": 4, "name": "d_tie_better_pae", "iptm": 0.81, "plddt": 0.91, "pae": 5.2},
+            {"rank": 5, "name": "d_tie_worse_pae", "iptm": 0.81, "plddt": 0.91, "pae": 6.8},
+            {"rank": 6, "name": "d_nan", "iptm": float("nan"), "plddt": 0.95, "pae": 4.0},
+        ]
+        pipeline.rank_delivered_candidates(delivered)
+        assert [c["name"] for c in delivered] == [
+            "d_top",
+            "d_tie_better_pae",
+            "d_tie_worse_pae",
+            "d_low",
+            "d_nan",
+            "d_missing",
+        ]
+        assert [c["rank"] for c in delivered] == [1, 2, 3, 4, 5, 6]
+
+
+class TestGerminalHubIntegrationAndCopy:
+    """Pins Germinal's ranking, legends, completion email, 5 hub hooks, and
+    customer-facing copy rules."""
+
+    def test_ranking_normalization_legends_and_email_caption(self):
+        from shared.email import _top_candidate_summary
+        from shared.ranking import resolve_metric
+        from shared.result_columns import normalize_candidate, primary_metric_for
+        from shared.score_legends import get_legend
+
+        raw = {
+            "rank": 1,
+            "name": "design_0001",
+            "pdb_key": "design_0001.pdb",
+            "iptm": 0.81,
+            "plddt": 0.91,
+            "pae": 6.2,
+            "ptm": 0.88,
+            "sequence": "QVQLVESGGGLVQAGGSLRLSCAAS",
+        }
+        norm = normalize_candidate(raw, "germinal")
+        assert norm["scores"]["ipTM"] == pytest.approx(0.81)
+        assert norm["scores"]["pLDDT"] == pytest.approx(0.91)
+        assert norm["scores"]["pAE"] == pytest.approx(6.2)
+        assert norm["scores"]["pTM"] == pytest.approx(0.88)
+
+        assert primary_metric_for("germinal") == ("ipTM", "desc")
+        assert resolve_metric(raw, "germinal", "ipTM") == pytest.approx(0.81)
+
+        for col in ("ipTM", "pLDDT", "pAE"):
+            leg = get_legend("germinal", col)
+            assert leg is not None, col
+            assert "chai-1" in leg["explanation"].lower()
+
+        from types import SimpleNamespace
+
+        job = SimpleNamespace(
+            tool="germinal",
+            preset="vhh",
+            status="succeeded",
+            inputs={"target_chain": "A"},
+            result={"candidates": [raw]},
+            created_at="2026-12-24T00:00:00Z",
+        )
+        label, value, caption, pdb_key, _verdict, pos_note = _top_candidate_summary(
+            job=job, tone="success",
+        )
+        assert label == "ipTM"
+        assert value == "0.810"
+        assert "chai-1" in caption.lower()
+        assert pdb_key == "design_0001.pdb"
+        assert pos_note == ""
+
+        # When headline_candidate picks index > 0 (e.g. skipping a malformed
+        # first element), normalize_candidate returning a copy must NOT break
+        # the ``rec is top`` identity check for position_note.
+        job_second = SimpleNamespace(
+            tool="germinal",
+            preset="vhh",
+            status="succeeded",
+            inputs={"target_chain": "A"},
+            result={"candidates": ["malformed_row", raw]},
+            created_at="2026-12-24T00:00:00Z",
+        )
+        label2, value2, _cap2, pdb2, _v2, pos_note2 = _top_candidate_summary(
+            job=job_second, tone="success",
+        )
+        assert label2 == "ipTM"
+        assert value2 == "0.810"
+        assert pdb2 == "design_0001.pdb"
+        assert pos_note2 == "not the first design listed"
+
+    def test_all_five_hub_hooks_include_germinal(self):
+        from blueprints.tools import _HOTSPOT_TOOLS, _RELATED_TOOLS
+        from scout.handoff import VALID_HANDOFF_TOOLS
+        from shared.refold import SOURCE_TOOLS
+        from shared.scale_up import SCALE_UP, SINGLE_JOB_TOOLS
+        from shared.tool_chooser import _NO_BINDER_LENGTH_FIELD
+
+        assert "germinal" in VALID_HANDOFF_TOOLS
+        feas_html = (_REPO / "templates" / "scout" / "feasibility.html").read_text(
+            encoding="utf-8"
+        )
+        assert 'value="germinal"' in feas_html
+        assert "germinal" in _HOTSPOT_TOOLS
+        assert "germinal" in SOURCE_TOOLS
+        assert "germinal" in _NO_BINDER_LENGTH_FIELD
+        assert "germinal" in SINGLE_JOB_TOOLS
+        assert SCALE_UP["germinal"] == ("num_designs", 40)
+        assert "germinal" in _RELATED_TOOLS
+        job_detail_html = (_REPO / "templates" / "job_detail.html").read_text(
+            encoding="utf-8"
+        )
+        assert "'germinal'" in job_detail_html
+
+    def test_customer_facing_copy_has_no_banned_patterns(self):
+        import re
+
+        from tools.germinal import meta as germinal_meta
+
+        def _strip_jinja_comments(text: str) -> str:
+            return re.sub(r"\{#.*?#\}", "", text, flags=re.S)
+
+        form_html = _strip_jinja_comments(
+            (_REPO / "templates" / "tools" / "germinal_form.html").read_text(
+                encoding="utf-8"
+            )
+        )
+        # Drop the shared page <title> suffix ("— Ranomics Tools").
+        form_body = form_html.split("{% block content %}", 1)[1]
+        results_html = _strip_jinja_comments(
+            (_REPO / "templates" / "tools" / "germinal_results.html").read_text(
+                encoding="utf-8"
+            )
+        )
+        meta_texts = [
+            germinal_meta.about["what_it_is"],
+            germinal_meta.about["output_summary"],
+            *germinal_meta.about["when_to_use"],
+            germinal_meta.PILOT["goal"],
+            germinal_meta.PILOT["you_need"],
+            germinal_meta.PILOT["next_step"],
+        ]
+        surfaces = {
+            "germinal_form.html": form_body,
+            "germinal_results.html": results_html,
+            "germinal/meta.py": "\n".join(meta_texts),
+        }
+        for name, text in surfaces.items():
+            assert "\u2014" not in text, f"{name} contains an em-dash"
+            assert "&mdash;" not in text, f"{name} contains &mdash;"
+            assert "per gpu hour" not in text.lower(), (
+                f"{name} quotes a GPU-hour rate")
+            assert "hybridoma" not in text.lower(), (
+                f"{name} mentions hybridoma for a VHH nanobody")
+            # Bare "GPU time" without "cloud " in front.
+            assert re.search(r"(?<!cloud )gpu time", text, re.I) is None, (
+                f"{name} uses bare 'GPU time' instead of 'cloud GPU time'")

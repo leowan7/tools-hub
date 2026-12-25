@@ -1094,6 +1094,39 @@ SCORE_LEGENDS: dict[tuple[str, str], Legend] = {
             "predicted target selectivity."
         ),
     },
+    # ── Germinal (epitope-targeted VHH design, Chai-1 cofold scoring) ─────
+    # Omitted from GATE_COLUMNS: Germinal ships only candidates that already
+    # passed its container filter cascade, and its Chai-1 interface thresholds
+    # have not yet been calibrated on our hardware
+    # (docs/scoping/GERMINAL-SCOPE-2026-12-16.md section 3A). ipTM and pAE stay
+    # barless until calibration runs land; pLDDT carries the site-wide 80/90
+    # confidence bands (matching mosaic above and TestTheGlobalPlddtBand).
+    ("germinal", "ipTM"): {
+        "direction": "higher_is_better",
+        "explanation": (
+            "Interface pTM from the Chai-1 complex prediction of the "
+            "designed nanobody and target. Higher values indicate stronger "
+            "predicted binding confidence."
+        ),
+    },
+    ("germinal", "pLDDT"): {
+        "good": 80,
+        "excellent": 90,
+        "direction": "higher_is_better",
+        "explanation": (
+            "Mean complex pLDDT on a 0 to 100 scale from the Chai-1 "
+            "prediction. 80 or more is confidently folded; 90 or more is "
+            "high confidence."
+        ),
+    },
+    ("germinal", "pAE"): {
+        "direction": "lower_is_better",
+        "explanation": (
+            "Mean predicted aligned error in angstroms across the Chai-1 "
+            "complex prediction. Lower values indicate tighter predicted "
+            "structural geometry."
+        ),
+    },
 }
 
 

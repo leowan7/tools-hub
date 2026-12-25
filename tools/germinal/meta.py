@@ -37,19 +37,20 @@ example_output_id: Optional[str] = None
 # components/about_panel.html macro on the form page.
 about: dict = {
     "what_it_is": (
-        "Designs nanobodies — single-domain antibodies, the VHH format — "
-        "against the residues you name on your target. Each attempt is built "
-        "in three steps: a nanobody is hallucinated against the epitope "
-        "through AlphaFold2, its binding loops are redesigned with an "
+        "Designs nanobodies (single-domain VHH antibodies) against the "
+        "residues you name on your target. Each attempt is built in three "
+        "steps: a nanobody is hallucinated against the epitope through "
+        "AlphaFold2, its binding loops are redesigned with an "
         "antibody-specific sequence model, and the resulting complex is "
         "folded again and scored. Only candidates that clear this build's "
         "filter set are reported as accepted. That set is not the published "
         "one. The paper measures the interface with software that cannot be "
         "licensed for a hosted service, so the interface here is measured "
-        "with a permissively licensed replacement, and the two published "
-        "gates that replacement cannot compute are removed rather than left "
-        "in place passing every design. Germinal, Mille-Fragoso et al., "
-        "bioRxiv 2025."
+        "with a permissively licensed replacement. Two published gates are "
+        "omitted: interface hydrogen bonds because the replacement returns a "
+        "constant rather than a measurement, and pDockQ2 because the Chai-1 "
+        "structure backend does not compute it. Germinal, Mille-Fragoso et "
+        "al., bioRxiv 2025."
     ),
     "when_to_use": [
         (
@@ -57,8 +58,9 @@ about: dict = {
             "the design aimed there from the start."
         ),
         (
-            "You want nanobodies, the format that carries most easily into "
-            "yeast display, mammalian display and hybridoma workflows."
+            "You want nanobodies, the single-domain antibody format that "
+            "carries easily into yeast display, phage display, and mammalian "
+            "expression workflows."
         ),
         (
             "You would rather see a small number of candidates that were "

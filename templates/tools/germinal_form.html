@@ -101,7 +101,7 @@
             (e.g. <code>37,39,41,96,98</code>), in your uploaded file's own
             numbering. Click residues in the viewer below to toggle them.
             <strong>This field is what makes Germinal different from a general
-            binder designer</strong> — the epitope steers the design itself
+            binder designer.</strong> The epitope steers the design itself
             rather than being used to filter afterwards, so it is required.
           </div>
           {% include "tools/_hotspot_scout_hint.html" %}
@@ -117,14 +117,14 @@
             A trajectory is one attempt: design a nanobody against your
             epitope, redesign its binding loops, then fold the complex and
             score it. Trajectories run one after another, and this is the
-            unit of GPU time you pay for.
+            unit of cloud GPU time you pay for.
           </div>
           <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1.25rem;">
             <strong>Not every trajectory produces a candidate, and a run can
             finish with none.</strong> That is normal for this method rather
-            than a failure, and you still pay for the GPU time the attempts
-            used. First time on a target, start at 10 to confirm the epitope
-            is reachable before buying more.
+            than a failure, and you still pay for the cloud GPU time the
+            attempts used. First time on a target, start at 10 to confirm the
+            epitope is reachable before buying more.
           </div>
 
           <label for="max_passing_designs" class="label" style="display:block; margin-bottom: 0.4rem;">Stop early after this many candidates <span style="color: var(--text-tertiary); font-weight: 400;">(optional)</span></label>
@@ -139,8 +139,9 @@
           {% endcall %}
 
           <div style="color: var(--text-secondary); font-size: 0.85rem; max-width: 58ch; margin-bottom: 1rem;">
-            Runs against your own target. Upload a structure, name the
-            epitope. Results emailed when the run completes.
+            This tool runs against your uploaded target structure and named
+            epitope residues. Results are emailed to you when the run
+            completes.
           </div>
 
           {{ field_campaign(prefilled=pre_fill) }}

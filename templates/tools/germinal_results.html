@@ -11,19 +11,20 @@
    published cascade did.
 
    The keys named here must exist in webhooks/modal.py::_sanitize_candidate's
-   allowlist; iptm, plddt and i_pae already do, which is why this needs no
-   schema change -- and it is why run_pipeline.py renames germinal's own
-   ``external_iptm``/``external_plddt``/``external_i_pae`` onto them
+   allowlist; iptm, plddt and pae all do, and run_pipeline.py renames
+   germinal's ``external_iptm``/``external_plddt``/``external_pae`` onto them
    (_METRIC_RENAMES) rather than sending germinal's spellings, which that
-   allowlist would drop. The columns are also declared in
-   shared/result_columns.py so the campaign table matches this one. Columns are added as the hub-side scorers land, not ahead
-   of them -- an empty column reads as a missing number, not as a pending
-   feature. #}
+   allowlist would drop. (Upstream ``external_i_pae`` is a [0, 1] normalized
+   higher-is-better score, not Angstrom PAE, so it is deliberately not shown
+   under i_pAE.) The columns are also declared in shared/result_columns.py so
+   the pooled and campaign tables match this one. Columns are added as the
+   hub-side scorers land, not ahead of them -- an empty column reads as a
+   missing number, not as a pending feature. #}
 {% from "components/results_shell.html" import results_panel %}
 
 {% set output     = job.result or {} %}
 {% set candidates = output.get('candidates', []) %}
-{% set columns    = ['ipTM', 'pLDDT', 'i_pae'] %}
+{% set columns    = ['ipTM', 'pLDDT', 'pAE'] %}
 {% set clone_url  = url_for('tools.tool_form', tool='germinal', clone_from=job.id) %}
 {% set stopped_at = output.get('failure_counts') or {} %}
 
@@ -92,11 +93,11 @@
     ranked=(not output.get('backfilled'))) %}
   <p class="subtitle">
     No candidates passed. Germinal designs one attempt at a time and most
-    attempts are discarded, so a run finishing with nothing is a normal
-    outcome rather than an error — the published method reports roughly one
-    passing design per GPU hour. The GPU time the attempts used is still
-    charged. If several runs on the same epitope come back empty, the patch
-    may not be reachable for a nanobody; the epitope scout can rank
-    alternatives on the same structure before you buy more trajectories.
+    attempts are discarded by its filters, so a run finishing with no accepted
+    designs is a normal outcome rather than an error. The cloud GPU time the
+    attempts used is still charged. If several runs on the same epitope come
+    back empty, the patch may not be reachable for a nanobody. Epitope Scout
+    can rank alternative patches on the same structure before you buy more
+    trajectories.
   </p>
 {% endcall %}
