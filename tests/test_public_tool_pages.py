@@ -495,7 +495,7 @@ class TestEpitopeScoutPrerequisite:
 
     HOTSPOT_TOOLS = (
         "rfdiffusion", "bindcraft", "pxdesign", "rfantibody",
-        "boltzgen", "proteina", "iggm", "mosaic",
+        "boltzgen", "proteina", "iggm", "mosaic", "germinal",
     )
 
     def test_prerequisite_panel_on_every_hotspot_tool(self, all_tools_app):

@@ -324,6 +324,10 @@ def test_the_barless_legends_are_the_ones_declared_here():
         ("mosaic", "counter_ipTM"),
         ("mosaic", "counter_i_pae"),
         ("mosaic", "selectivity_iptm_delta"),
+        # Germinal Chai-1 complex ipTM and whole-complex pAE are deliberately
+        # barless until hardware calibration runs land (scope section 3A).
+        ("germinal", "ipTM"),
+        ("germinal", "pAE"),
     }, barless
 
 

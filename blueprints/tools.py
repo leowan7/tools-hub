@@ -672,6 +672,7 @@ _RELATED_TOOLS: dict[str, tuple[str, ...]] = {
     "colabfold":   ("af2", "esmfold", "mpnn"),
     "esmfold":     ("af2", "colabfold", "mpnn"),
     "boltz2":      ("af2", "colabfold", "boltzgen"),
+    "germinal":    ("rfantibody", "iggm", "boltzgen"),
     "mosaic":      ("bindcraft", "boltzgen", "rfd4"),
 }
 
@@ -693,7 +694,7 @@ _RELATED_TOOLS: dict[str, tuple[str, ...]] = {
 # them well is not a precondition for the run being worth paying for.
 _HOTSPOT_TOOLS: frozenset[str] = frozenset({
     "rfdiffusion", "bindcraft", "pxdesign", "rfantibody",
-    "boltzgen", "proteina", "iggm", "mosaic",
+    "boltzgen", "proteina", "iggm", "germinal", "mosaic",
 })
 
 def _prerequisite_tool(slug: str) -> dict | None:
@@ -1546,7 +1547,23 @@ def tool_form(tool: str):
             if scale_to.isdigit() and adapter.slug in SCALE_UP:
                 key, _default_max = SCALE_UP[adapter.slug]
                 max_count = max_count_for(adapter.slug, pre_fill.get("preset"))
+                prior_count = pre_fill.get(key)
                 pre_fill[key] = str(max(1, min(int(scale_to), max_count)))
+                if adapter.slug == "germinal":
+                    # tools/germinal/__init__.py::validate persists
+                    # max_passing_designs = max_trajectories when the user left
+                    # the stop-early box blank. Clear it on scale-up when it
+                    # matched the prior trajectory count (no stricter early
+                    # stop requested) so scaling up runs all scaled trajectories.
+                    try:
+                        prior_traj = int(
+                            pre_fill.get("max_trajectories") or prior_count or 0
+                        )
+                        prior_stop = int(pre_fill.get("max_passing_designs") or 0)
+                    except (TypeError, ValueError):
+                        prior_traj = prior_stop = 0
+                    if prior_stop and prior_traj and prior_stop == prior_traj:
+                        pre_fill["max_passing_designs"] = ""
 
     from_job = request.args.get("from_job", "").strip()
     if from_job and not pre_fill:
