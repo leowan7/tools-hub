@@ -26,10 +26,11 @@ nothing. The subject here is the SEAM: that the key the browser appends is the
 key the server parses, that the field the browser looks for is the field the
 form renders, and that a contig typed after the upload re-runs the panel.
 
-HOW THE JS HALF IS SEARCHED. Nothing here executes the JS, and
-.github/workflows installs no node -- though a hosted runner image may still put
-one on PATH, so "CI has none" is not established -- so the file is read as
-source — under the
+HOW THE JS HALF IS SEARCHED. ``test_live_js_and_jinja_ready_panels_match_row_order``
+executes ``static/js/preflight.js`` under Node.js when ``node`` is on ``PATH``
+(and skips otherwise). Because .github/workflows installs no node -- though a
+hosted runner image may still put one on PATH, so "CI has none" is not
+established -- every other JS check in this file reads it as source — under the
 discipline tests/test_candidate_table_js_contract.py arrived at over its rounds
 20 and 21. Its ``_lex`` is imported rather than copied: a second lexer would
 drift, and this file needs it more than that one does, because the fix ships
@@ -641,6 +642,244 @@ def test_the_two_panels_agree_on_what_they_show():
         assert token in twin, f"the server-rendered twin no longer shows {token}"
     branch = _ready_branch()
     assert "residue_count" in branch and "hard_cap_target_aa" in branch
+
+
+_READY_ROW_MARKERS = (
+    "Target:",
+    "Counter-target:",
+    "Hotspots ",
+    "Counter-target hotspots ",
+    "Size envelope:",
+    "preflight-warn",
+    "Numbering in this run:",
+    "Cleanup applied:",
+    "preflight-af--soft",
+)
+
+
+def _sample_ready_verdict() -> dict:
+    """A ready_with_fallback verdict populating every shared ready-panel row."""
+    return {
+        "kind": "ready_with_fallback",
+        "ok": True,
+        "tool_slug": "mosaic",
+        "source_label": "1UBQ.pdb",
+        "target_chain": "A",
+        "residues_kept_on_target_chain": 22,
+        "counter_target": {
+            "source_label": "1NDD.pdb",
+            "chain": "B",
+            "residue_count": 19,
+            "hotspots": {"surviving": ["B:L50", "B:L55"], "dropped": []},
+        },
+        "hotspots": {"surviving": ["A:L40", "A:L44"], "dropped": []},
+        "size_envelope": {
+            "residue_count": 22,
+            "size_basis": "chains",
+            "selection_label": None,
+            "hard_cap_target_aa": 500,
+            "soft_warn_target_aa": 10,
+            "over_soft_warn": True,
+            "over_hard_cap": False,
+            "over_combined_cap": False,
+            "over_runtime_ceiling": False,
+            "combined_aa": 87,
+            "hard_cap_combined_aa": 600,
+            "contrastive_max_complex_aa": 87,
+            "contrastive_hard_cap_complex_aa": 450,
+            "contrastive_total_aa": 171,
+            "contrastive_hard_cap_total_aa": 800,
+            "runtime_cap_target_aa": None,
+            "runtime_basis": None,
+            "warn_message": "Target is near the soft warning threshold.",
+        },
+        "remap": {
+            "notes": ["Chains renumbered sequentially."],
+            "hotspots": [{"typed": "40", "means": "A:L40", "why": "chain A"}],
+        },
+        "cleanup_items": ["Removed water molecules."],
+        "alphafold": {
+            "accession": "P0CG48",
+            "display_id": "AF-P0CG48",
+            "reuse_token": "alphafold:P0CG48",
+        },
+    }
+
+
+def _assert_marker_order(
+    rendered: str, markers: tuple[str, ...], label: str
+) -> None:
+    positions = []
+    for marker in markers:
+        count = rendered.count(marker)
+        assert count == 1, (
+            f"{label}: expected marker {marker!r} once, found {count}"
+        )
+        positions.append(rendered.index(marker))
+    assert all(a < b for a, b in zip(positions, positions[1:])), (
+        f"{label}: ready-panel rows out of order: "
+        f"{list(zip(markers, positions))}"
+    )
+
+
+def _render_jinja_ready_panel(app, verdict: dict, *, summary: bool) -> str:
+    with app.app_context():
+        rendered = app.jinja_env.from_string(
+            '{% from "components/preflight_panel.html" import preflight_panel %}'
+            "{{ preflight_panel(verdict, tool_slug='mosaic', summary=summary) }}"
+        ).render(verdict=verdict, summary=summary)
+    return _squash(rendered)
+
+
+def test_both_panels_render_ready_rows_in_the_same_order(app):
+    """The live AJAX panel and server-rendered twin keep identical row order."""
+    branch = _ready_branch()
+    _assert_marker_order(branch, _READY_ROW_MARKERS, "static/js/preflight.js")
+
+    verdict = _sample_ready_verdict()
+    jinja_live = _render_jinja_ready_panel(app, verdict, summary=False)
+    _assert_marker_order(
+        jinja_live, _READY_ROW_MARKERS, "preflight_panel.html (summary=False)"
+    )
+
+    jinja_summary = _render_jinja_ready_panel(app, verdict, summary=True)
+    _assert_marker_order(
+        jinja_summary,
+        _READY_ROW_MARKERS[:-1],
+        "preflight_panel.html (summary=True)",
+    )
+    assert "preflight-af--soft" not in jinja_summary
+
+
+def test_live_js_and_jinja_ready_panels_match_row_order(app):
+    """Execute preflight.js under Node.js and compare row order with Jinja."""
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not on PATH")
+
+    verdict = _sample_ready_verdict()
+    harness = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const listeners = {};
+const panel = {
+  dataset: { tool: "mosaic" },
+  className: "",
+  innerHTML: "",
+  textContent: "",
+  setAttribute() {},
+  querySelectorAll() { return []; },
+  closest() { return form; },
+};
+const fileInput = {
+  files: [{ name: payload.source_label || "target.pdb" }],
+  value: "target.pdb",
+  addEventListener(ev, fn) { listeners[ev] = fn; },
+  dispatchEvent() {},
+};
+const reuseTokenInput = { value: "" };
+const submitBtn = { dataset: {}, disabled: false, setAttribute() {} };
+const form = {
+  querySelector(sel) {
+    if (sel === 'input[type="file"][name="target_pdb"]') return fileInput;
+    if (sel === 'input[name="reuse_pdb_token"]') return reuseTokenInput;
+    return null;
+  },
+  querySelectorAll() { return []; },
+};
+global.console = { warn(...a) { process.stderr.write(a.join(" ")); } };
+global.document = {
+  getElementById(id) {
+    if (id === "preflight-panel") return panel;
+    if (id === "tool-submit-btn") return submitBtn;
+    return null;
+  },
+  createElement() { return { type: "", name: "", value: "" }; },
+};
+global.FormData = class { append() {} set() {} };
+global.Event = class { constructor(t) { this.type = t; } };
+global.fetch = () => Promise.resolve({ json: () => Promise.resolve(payload) });
+eval(src);
+listeners.change();
+setImmediate(() => {
+  if (!panel.innerHTML) process.exit(2);
+  process.stdout.write(panel.innerHTML);
+});
+"""
+    single_verdict = {
+        **verdict,
+        "kind": "ready",
+        "counter_target": {
+            **verdict["counter_target"],
+            "hotspots": {"surviving": ["B:L50"], "dropped": []},
+        },
+        "cleanup_items": [],
+        "alphafold": None,
+    }
+    no_counter_verdict = {
+        **single_verdict,
+        "counter_target": None,
+    }
+    cases = [
+        (verdict, _READY_ROW_MARKERS, ()),
+        (
+            single_verdict,
+            (
+                "Target:",
+                "Counter-target:",
+                "Hotspots ",
+                "Counter-target hotspot ",
+                "Size envelope:",
+                "preflight-warn",
+                "Numbering in this run:",
+                "Nothing to clean.",
+            ),
+            ("Counter-target hotspots", "Cleanup applied:", "preflight-af--soft"),
+        ),
+        (
+            no_counter_verdict,
+            (
+                "Target:",
+                "Hotspots ",
+                "Size envelope:",
+                "preflight-warn",
+                "Numbering in this run:",
+                "Nothing to clean.",
+            ),
+            (
+                "Counter-target:",
+                "Counter-target hotspot",
+                "Cleanup applied:",
+                "preflight-af--soft",
+            ),
+        ),
+    ]
+    for case_verdict, markers, forbidden in cases:
+        out = subprocess.run(
+            [node, "-e", harness, str(_JS_PATH)],
+            input=json.dumps(case_verdict),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        js_html = _squash(out.stdout)
+        jinja_html = _render_jinja_ready_panel(app, case_verdict, summary=False)
+        _assert_marker_order(js_html, markers, "live preflight.js")
+        _assert_marker_order(jinja_html, markers, "live preflight_panel.html")
+        for marker in forbidden:
+            assert marker not in js_html, (
+                f"live preflight.js unexpectedly rendered {marker!r}"
+            )
+            assert marker not in jinja_html, (
+                f"live preflight_panel.html unexpectedly rendered {marker!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1367,8 +1606,8 @@ def test_the_route_inspects_what_it_holds_and_converts_before_the_gate(client):
 # estimate then re-enabled it -- a red refusal above a live Submit button.
 # It broke the other way too, a ready verdict clearing a wallet hard block.
 #
-# Each side now owns one dataset flag and both recompute from the union. This
-# repo has no JS runner, so the pairing is read out of the source.
+# Each side now owns one dataset flag and both recompute from the union. The
+# pairing checks below read the source so they run even without Node.js.
 #
 # HOW FAR THE COMMENT STRIPPING ACTUALLY GOES, because the first version of
 # this section overclaimed it. `_lex` is defeated by a REGEX LITERAL and

@@ -199,6 +199,25 @@
           ${escapeHtml(ct.residue_count)} residues.
         </div>`;
       }
+      if (v.hotspots && v.hotspots.surviving && v.hotspots.surviving.length) {
+        html += `<div class="preflight-meta">
+          Hotspots ${v.hotspots.surviving.join(", ")} — all preserved
+        </div>`;
+      }
+      if (
+        v.counter_target &&
+        v.counter_target.hotspots &&
+        v.counter_target.hotspots.surviving &&
+        v.counter_target.hotspots.surviving.length
+      ) {
+        const ctHs = v.counter_target.hotspots.surviving;
+        const escapedCtHs = ctHs.map(escapeHtml).join(", ");
+        html += `<div class="preflight-meta">
+          ${ctHs.length === 1
+            ? `Counter-target hotspot ${escapedCtHs} is preserved.`
+            : `Counter-target hotspots ${escapedCtHs} are all preserved.`}
+        </div>`;
+      }
       // The envelope itself, mirroring the server-rendered twin in
       // templates/components/preflight_panel.html so the two panels cannot
       // describe the same verdict differently. The cap belongs on screen next
@@ -226,25 +245,6 @@
             escapeHtml(v.size_envelope.warn_message)
           }</p>`;
         }
-      }
-      if (v.hotspots && v.hotspots.surviving && v.hotspots.surviving.length) {
-        html += `<div class="preflight-meta">
-          Hotspots ${v.hotspots.surviving.join(", ")} — all preserved
-        </div>`;
-      }
-      if (
-        v.counter_target &&
-        v.counter_target.hotspots &&
-        v.counter_target.hotspots.surviving &&
-        v.counter_target.hotspots.surviving.length
-      ) {
-        const ctHs = v.counter_target.hotspots.surviving;
-        const escapedCtHs = ctHs.map(escapeHtml).join(", ");
-        html += `<div class="preflight-meta">
-          ${ctHs.length === 1
-            ? `Counter-target hotspot ${escapedCtHs} is preserved.`
-            : `Counter-target hotspots ${escapedCtHs} are all preserved.`}
-        </div>`;
       }
       // Mirrors the same block in templates/components/preflight_panel.html.
       // Server-side it is null whenever nothing about the numbering changes.
