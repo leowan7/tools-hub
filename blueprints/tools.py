@@ -2316,60 +2316,42 @@ def tool_submit(tool: str):
             reuse_target = None
 
     # ---- PDB pre-flight inspection (Bug 9 follow-on) ----
-    # Run a fast Biopython inspection on freshly-uploaded files so we
-    # can reject obvious garbage (no protein, no ATOM records, malformed
-    # parse) and validate user-typed target_chain + hotspots BEFORE
-    # spinning up Modal. Reuse-token paths are not
-    # re-inspected (the source job's PDB has already passed this gate).
-    # Bytes are read here ONCE; we pass them through to upload_input
-    # below so we don't need to seek the file pointer back.
+    # Run a fast Biopython inspection on freshly-uploaded files and job-reuse
+    # (clone / cross-tool from_job) ``job:`` tokens so we can reject obvious
+    # garbage (no protein, no ATOM records, malformed parse), validate
+    # user-typed target_chain + hotspots, convert mmCIF when needed, and
+    # persist ``inputs["_preflight"]`` BEFORE creating a job row or spinning
+    # up Modal. Other reuse-token paths (target:/handoff:/resample:) are still
+    # resolved and gated post-create_job. Bytes are read/downloaded here ONCE
+    # and passed straight to upload_input below (never copy_input, which
+    # re-downloads from Storage and would allow a TOCTOU mismatch).
     pdb_bytes: bytes | None = None
     counter_pdb_bytes: bytes | None = None
     counter_source_label: str | None = None
     inspection = None
     converted_filename: str | None = None
+    reuse_job_src: tuple[str, str] | None = None
+    reuse_counter_src: tuple[str, str] | None = None
+    _owned_job_cache: dict[str, Any] = {}
+
+    def _get_owned_job(job_id: str):
+        if job_id not in _owned_job_cache:
+            _owned_job_cache[job_id] = get_job(job_id, user_id=ctx.user_id)
+        return _owned_job_cache[job_id]
+
     if needs_counter_pdb and counter_uploaded is not None and counter_uploaded.filename:
         counter_pdb_bytes = counter_uploaded.read()
         counter_source_label = counter_uploaded.filename
-        c_insp = inspect_pdb_bytes(
-            counter_pdb_bytes, filename=counter_uploaded.filename
-        )
-        if not c_insp.ok:
-            return render_template(
-                adapter.form_template,
-                adapter=adapter,
-                error=f"Counter-target structure: {c_insp.error}",
-                pre_fill=inputs,
-                pdb_source=None,
-            )
-        c_chain = (inputs.get("counter_target_chain") or "").strip()
-        if c_chain:
-            c_chain_err = validate_target_chain(c_insp, c_chain)
-            if c_chain_err:
-                return render_template(
-                    adapter.form_template,
-                    adapter=adapter,
-                    error=f"Counter-target: {c_chain_err}",
-                    pre_fill=inputs,
-                    pdb_source=None,
-                )
     elif needs_counter_pdb and reuse_counter_token.startswith("job:"):
         c_prior_id = reuse_counter_token.split(":", 1)[1].strip()
-        c_prior = (
-            get_job(c_prior_id, user_id=ctx.user_id)
-            if c_prior_id
-            else None
+        c_prior = _get_owned_job(c_prior_id) if c_prior_id else None
+        c_inputs = (
+            c_prior.inputs
+            if (c_prior is not None and isinstance(c_prior.inputs, dict))
+            else {}
         )
-        src_c_path = (
-            (c_prior.inputs or {}).get("_counter_pdb_storage_path")
-            if c_prior
-            else None
-        )
-        src_c_name = (
-            (c_prior.inputs or {}).get("_counter_pdb_filename")
-            if c_prior
-            else None
-        )
+        src_c_path = c_inputs.get("_counter_pdb_storage_path")
+        src_c_name = c_inputs.get("_counter_pdb_filename")
         if not (src_c_path and src_c_name):
             return render_template(
                 adapter.form_template,
@@ -2395,9 +2377,73 @@ def tool_submit(tool: str):
                 pdb_source=None,
             )
         counter_source_label = src_c_name
+        reuse_counter_src = (src_c_path, src_c_name)
+    if counter_pdb_bytes is not None and counter_source_label:
+        c_insp = inspect_pdb_bytes(
+            counter_pdb_bytes, filename=counter_source_label
+        )
+        if not c_insp.ok:
+            c_err = c_insp.error or "Could not parse the counter-target structure."
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=f"Counter-target structure: {c_err}",
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        c_chain = (inputs.get("counter_target_chain") or "").strip()
+        if c_chain:
+            c_chain_err = validate_target_chain(c_insp, c_chain)
+            if c_chain_err:
+                return render_template(
+                    adapter.form_template,
+                    adapter=adapter,
+                    error=f"Counter-target: {c_chain_err}",
+                    pre_fill=inputs,
+                    pdb_source=None,
+                )
+    raw_source_filename: str | None = None
     if needs_pdb and uploaded is not None and uploaded.filename:
         pdb_bytes = uploaded.read()
-        inspection = inspect_pdb_bytes(pdb_bytes, filename=uploaded.filename)
+        raw_source_filename = uploaded.filename
+    elif needs_pdb and reuse_token.startswith("job:"):
+        prior_job_id = reuse_token.split(":", 1)[1].strip()
+        prior = _get_owned_job(prior_job_id) if prior_job_id else None
+        p_inputs = (
+            prior.inputs
+            if (prior is not None and isinstance(prior.inputs, dict))
+            else {}
+        )
+        src_path = p_inputs.get("_pdb_storage_path")
+        src_name = p_inputs.get("_pdb_filename")
+        if not (src_path and src_name):
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=(
+                    "Could not find the reused structure. "
+                    "Upload a target structure file."
+                ),
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        try:
+            pdb_bytes = download_input(src_path)
+        except StorageError:
+            return render_template(
+                adapter.form_template,
+                adapter=adapter,
+                error=(
+                    "Could not load the reused structure from storage. "
+                    "Upload the file again."
+                ),
+                pre_fill=inputs,
+                pdb_source=None,
+            )
+        raw_source_filename = src_name
+        reuse_job_src = (src_path, src_name)
+    if pdb_bytes is not None and raw_source_filename:
+        inspection = inspect_pdb_bytes(pdb_bytes, filename=raw_source_filename)
         logger.info(
             "pdb_inspect %s/%s: %s",
             adapter.slug, preset.slug, summarize_for_log(inspection),
@@ -2406,7 +2452,14 @@ def tool_submit(tool: str):
             return render_template(
                 adapter.form_template,
                 adapter=adapter,
-                error=inspection.error,
+                error=(
+                    inspection.error
+                    or (
+                        "The reused structure could not be read as PDB."
+                        if reuse_job_src is not None
+                        else "The uploaded file could not be read as PDB."
+                    )
+                ),
                 pre_fill=inputs,
                 pdb_source=None,
             )
@@ -2436,14 +2489,14 @@ def tool_submit(tool: str):
                     )
 
         # ---- CIF -> PDB conversion (skipped for _NATIVE_CIF_TOOLS) ----
-        fname_lower = uploaded.filename.lower()
+        fname_lower = raw_source_filename.lower()
         if (
             adapter.slug not in _NATIVE_CIF_TOOLS
             and (fname_lower.endswith(".cif") or fname_lower.endswith(".mmcif"))
         ):
             try:
                 pdb_bytes = convert_cif_to_pdb_bytes(
-                    pdb_bytes, uploaded.filename,
+                    pdb_bytes, raw_source_filename,
                 )
             except CifConversionError as exc:
                 return render_template(
@@ -2451,15 +2504,15 @@ def tool_submit(tool: str):
                     error=str(exc), pre_fill=inputs, pdb_source=None,
                 )
             converted_filename = (
-                uploaded.filename.rsplit(".", 1)[0] + ".pdb"
+                raw_source_filename.rsplit(".", 1)[0] + ".pdb"
             )
             logger.info(
                 "cif_convert %s/%s: %s -> %s (%d bytes)",
                 adapter.slug, preset.slug,
-                uploaded.filename, converted_filename, len(pdb_bytes),
+                raw_source_filename, converted_filename, len(pdb_bytes),
             )
         else:
-            converted_filename = uploaded.filename
+            converted_filename = raw_source_filename
 
     # ---- AlphaFold reuse_token: fetch the AF model + use as PDB ----
     # When the user clicked "Use AlphaFold model instead" in the
@@ -2753,47 +2806,27 @@ def tool_submit(tool: str):
                     content_type=staged_ct,
                 )
             elif reuse_token.startswith("job:"):
-                # Wave 3A clone / cross-tool from_job reuse.
-                prior_job_id = reuse_token.split(":", 1)[1]
-                prior = get_job(prior_job_id, user_id=ctx.user_id)
-                if prior is None:
-                    raise StorageError("source job not found")
-                src_path = (prior.inputs or {}).get("_pdb_storage_path")
-                src_name = (prior.inputs or {}).get("_pdb_filename")
-                if not src_path or not src_name:
-                    raise StorageError("source job has no stored PDB")
-                src_is_cif = src_name.lower().endswith((".cif", ".mmcif"))
-                if src_is_cif and adapter.slug not in _NATIVE_CIF_TOOLS:
-                    # Source job (e.g. Mosaic) kept raw .cif; convert to PDB
-                    # on-the-fly for PDB-only destination tools.
-                    raw_cif = download_input(src_path)
-                    try:
-                        converted_pdb = convert_cif_to_pdb_bytes(raw_cif, src_name)
-                    except CifConversionError as exc:
-                        raise StorageError(str(exc)) from exc
-                    reuse_resolved_bytes = converted_pdb
-                    staged_filename = src_name.rsplit(".", 1)[0] + ".pdb"
-                    staged_path = upload_input(
-                        user_id=ctx.user_id,
-                        job_id=job.id,
-                        filename=staged_filename,
-                        data=converted_pdb,
-                        content_type="chemical/x-pdb",
-                    )
-                else:
-                    staged_filename = src_name
-                    staged_ct = (
-                        "chemical/x-mmcif"
-                        if staged_filename.lower().endswith((".cif", ".mmcif"))
-                        else "chemical/x-pdb"
-                    )
-                    staged_path = copy_input(
-                        source_path=src_path,
-                        dest_user_id=ctx.user_id,
-                        dest_job_id=job.id,
-                        filename=src_name,
-                        content_type=staged_ct,
-                    )
+                # Wave 3A clone / cross-tool from_job reuse. Bytes were
+                # already downloaded, inspected, and CIF-converted (when
+                # non-native) pre-create_job. Stage those exact bytes with
+                # upload_input rather than copy_input (which re-downloads from
+                # Storage and would introduce a TOCTOU mismatch).
+                if reuse_job_src is None or pdb_bytes is None:
+                    raise StorageError("reused structure was not loaded")
+                _src_path, src_name = reuse_job_src
+                staged_filename = converted_filename or src_name
+                staged_ct = (
+                    "chemical/x-mmcif"
+                    if staged_filename.lower().endswith((".cif", ".mmcif"))
+                    else "chemical/x-pdb"
+                )
+                staged_path = upload_input(
+                    user_id=ctx.user_id,
+                    job_id=job.id,
+                    filename=staged_filename,
+                    data=pdb_bytes,
+                    content_type=staged_ct,
+                )
             elif reuse_target is not None:
                 # Target reuse: copy the target's staged structure into this
                 # job's prefix so the RLS owner-prefix still holds, exactly as
@@ -2911,14 +2944,9 @@ def tool_submit(tool: str):
                         content_type=c_ct,
                     )
                 elif reuse_counter_token.startswith("job:"):
-                    c_prior_id = reuse_counter_token.split(":", 1)[1].strip()
-                    c_prior = get_job(c_prior_id, user_id=ctx.user_id)
-                    if c_prior is None:
-                        raise StorageError("source counter-target job not found")
-                    src_c_path = (c_prior.inputs or {}).get("_counter_pdb_storage_path")
-                    src_c_name = (c_prior.inputs or {}).get("_counter_pdb_filename")
-                    if not src_c_path or not src_c_name:
-                        raise StorageError("source job has no stored counter-target structure")
+                    if reuse_counter_src is None or counter_pdb_bytes is None:
+                        raise StorageError("reused counter-target structure was not loaded")
+                    _src_c_path, src_c_name = reuse_counter_src
                     counter_staged_filename = _disambiguate_counter_filename(
                         src_c_name, staged_filename
                     )
@@ -2927,11 +2955,11 @@ def tool_submit(tool: str):
                         if counter_staged_filename.lower().endswith((".cif", ".mmcif"))
                         else "chemical/x-pdb"
                     )
-                    counter_staged_path = copy_input(
-                        source_path=src_c_path,
-                        dest_user_id=ctx.user_id,
-                        dest_job_id=job.id,
+                    counter_staged_path = upload_input(
+                        user_id=ctx.user_id,
+                        job_id=job.id,
                         filename=counter_staged_filename,
+                        data=counter_pdb_bytes,
                         content_type=c_ct,
                     )
                 else:
@@ -2976,12 +3004,12 @@ def tool_submit(tool: str):
             )
 
     # ---- Reuse-token inspection + hard-gate (gap 2) ----
-    # Fresh uploads are inspected + gated at the boundary above, but the
-    # reuse tokens (job:/handoff:/resample:) stage bytes that
-    # skipped both. Re-check the RESOLVED bytes here before any Modal
+    # Fresh uploads, alphafold:, and job: tokens are inspected and gated
+    # before create_job above (persisting inputs["_preflight"]), while the
+    # remaining reuse tokens (target:/handoff:/resample:) stage bytes that
+    # skipped that block. Re-check the RESOLVED bytes here before any Modal
     # call so a mismatch (wrong chain, oversized, corrupt predicted PDB
-    # piped into MPNN) is flagged upfront. alphafold: already populated
-    # pdb_bytes and ran the hard-gate above, so it is excluded.
+    # piped into MPNN) is flagged upfront.
     if (
         needs_pdb
         and staged_path

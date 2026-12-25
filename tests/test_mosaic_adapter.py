@@ -53,25 +53,33 @@ def _make_multichar_cif(chain: str = "AA", n_res: int = 20) -> bytes:
         "loop_",
         "_atom_site.group_PDB",
         "_atom_site.id",
+        "_atom_site.type_symbol",
         "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
         "_atom_site.label_comp_id",
         "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
         "_atom_site.label_seq_id",
-        "_atom_site.auth_asym_id",
-        "_atom_site.auth_seq_id",
         "_atom_site.pdbx_PDB_ins_code",
-        "_atom_site.pdbx_PDB_model_num",
         "_atom_site.Cartn_x",
         "_atom_site.Cartn_y",
         "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.pdbx_PDB_model_num",
     ]
     rows = []
     idx = 1
     for i in range(1, n_res + 1):
         for aname, dx in (("N", 0.0), ("CA", 1.5), ("C", 3.0), ("O", 4.0)):
+            elem = aname[0]
             rows.append(
-                f"ATOM {idx} {aname} LEU {chain} {i} {chain} {100 + i} ? 1 "
-                f"{10.0 + i * 3.8 + dx:.3f} 10.000 10.000"
+                f"ATOM {idx} {elem} {aname} . LEU {chain} 1 {i} ? "
+                f"{10.0 + i * 3.8 + dx:.3f} 10.000 10.000 1.00 20.00 {100 + i} LEU {chain} {aname} 1"
             )
             idx += 1
     return ("\n".join(header + rows) + "\n").encode("utf-8")
@@ -1463,3 +1471,382 @@ class TestMosaicFlaskRoutes:
         assert resp_miss.status_code == 200
         assert not create_called
         assert "Could not find the reused counter-target structure." in resp_miss.get_data(as_text=True)
+
+    def test_full_clone_contrastive_persists_preflight_and_renders_job_detail(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        target_bytes = _make_pdb("A", n_res=22, start=40)
+        counter_bytes = _make_pdb("B", n_res=19, start=50)
+        # tool_form emits the same job:<id> token for both target and counter-target
+        # when cloning a contrastive Mosaic run.
+        prior_job = SimpleNamespace(
+            id="job-prior-mc",
+            user_id="u-mosaic",
+            inputs={
+                "_pdb_storage_path": "u-mosaic/job-prior-mc/1UBQ.pdb",
+                "_pdb_filename": "1UBQ.pdb",
+                "_counter_pdb_storage_path": "u-mosaic/job-prior-mc/counter_1NDD.pdb",
+                "_counter_pdb_filename": "counter_1NDD.pdb",
+            },
+        )
+        captured: dict = {}
+        uploaded: list[dict] = []
+
+        def fake_get_job(job_id, *, user_id):
+            assert user_id == "u-mosaic"
+            return prior_job if job_id == "job-prior-mc" else None
+
+        def fake_download(path):
+            if path == "u-mosaic/job-prior-mc/1UBQ.pdb":
+                return target_bytes
+            if path == "u-mosaic/job-prior-mc/counter_1NDD.pdb":
+                return counter_bytes
+            raise AssertionError(f"unexpected download path: {path}")
+
+        def fake_upload(**kw):
+            uploaded.append(kw)
+            return f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"
+
+        def fake_create_job(**kwargs):
+            captured["inputs"] = kwargs["inputs"]
+            return SimpleNamespace(
+                id="job-m-clone",
+                job_token="tok-m-clone",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", side_effect=fake_get_job) as mock_get, \
+                patch("blueprints.tools.download_input", side_effect=fake_download) as mock_dl, \
+                patch("shared.storage.download_input") as mock_storage_dl, \
+                patch("blueprints.tools.copy_input") as mock_copy, \
+                patch("blueprints.tools.upload_input", side_effect=fake_upload), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs") as mock_update, \
+                patch("blueprints.tools.set_modal_call"), \
+                patch("blueprints.tools._verify_reuse_pdb_bytes") as mock_verify, \
+                patch.object(mosaic_app.modal_client, "submit", return_value={"function_call_id": "fc-clone"}):
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "hotspot_residues": "A:L40, A:L44",
+                    "counter_target_chain": "B",
+                    "counter_hotspot_residues": "B:L50, B:L55",
+                    "negative_weight": "0.75",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "num_designs": "2",
+                    "seed": "7",
+                    "no_cys_present": "1",
+                    "no_cys": "1",
+                    "use_mpnn_present": "1",
+                    "use_mpnn": "1",
+                    "reuse_pdb_token": "job:job-prior-mc",
+                    "reuse_counter_pdb_token": "job:job-prior-mc",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        # Single get_job for the shared job id and single download_input per object
+        # (no hidden re-download through copy_input).
+        mock_get.assert_called_once_with("job-prior-mc", user_id="u-mosaic")
+        assert mock_dl.call_count == 2
+        mock_storage_dl.assert_not_called()
+        mock_copy.assert_not_called()
+        mock_verify.assert_not_called()
+        assert [(u["filename"], u["content_type"], u["data"]) for u in uploaded] == [
+            ("1UBQ.pdb", "chemical/x-pdb", target_bytes),
+            ("counter_1NDD.pdb", "chemical/x-pdb", counter_bytes),
+        ]
+        pf = captured["inputs"]["_preflight"]
+        assert pf["source_label"] == "1UBQ.pdb"
+        assert pf["counter_target"] == {
+            "source_label": "counter_1NDD.pdb",
+            "chain": "B",
+            "residue_count": 19,
+            "hotspots": {"surviving": ["B:L50", "B:L55"], "dropped": []},
+        }
+        assert pf["size_envelope"]["contrastive_max_complex_aa"] == 87
+        assert pf["size_envelope"]["contrastive_total_aa"] == 171
+        assert mock_update.call_args.args[1]["_preflight"] == pf
+
+        job = SimpleNamespace(
+            id="job-m-clone",
+            user_id="u-mosaic",
+            tool="mosaic",
+            preset="contrastive",
+            status="running",
+            name="Mosaic cloned contrastive",
+            created_at="2026-12-24T00:00:00Z",
+            started_at="2026-12-24T00:00:05Z",
+            completed_at=None,
+            actual_credits=0,
+            gpu_seconds_used=0,
+            modal_function_call_id="fc-clone",
+            campaign_label=None,
+            target_id=None,
+            inputs=captured["inputs"],
+            result=None,
+            error=None,
+            error_message=None,
+            progress_log=[],
+            partial_candidates=[],
+            share_token=None,
+            is_public=False,
+        )
+        with patch("blueprints.jobs.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.jobs.get_job", return_value=job), \
+                patch("blueprints.jobs.cofold_scores_for_source", return_value={}), \
+                patch("shared.wallet.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}):
+            page = client.get("/jobs/job-m-clone")
+        assert page.status_code == 200
+        body = " ".join(page.get_data(as_text=True).split())
+        assert "PDB ready" in body
+        assert "1UBQ.pdb" in body
+        assert "Counter-target: <code>counter_1NDD.pdb</code>, chain B, 19 residues." in body
+        assert "Counter-target hotspots B:L50, B:L55 are all preserved." in body
+        assert "Combined with binder: 87 aa (cap 600 aa)." in body
+        assert (
+            "Contrastive envelope: max single complex 87 aa (cap 450 aa), "
+            "dual total 171 aa (cap 800 aa)."
+        ) in body
+
+    def test_full_clone_mosaic_preserves_native_cif_without_conversion(self, mosaic_app):
+        client = mosaic_app.test_client()
+        self._login(client)
+        cif_bytes = _make_multichar_cif("AA", n_res=25)
+        prior_cif = SimpleNamespace(
+            id="job-prior-cif",
+            user_id="u-mosaic",
+            inputs={
+                "_pdb_storage_path": "u-mosaic/job-prior-cif/target.cif",
+                "_pdb_filename": "target.cif",
+            },
+        )
+        captured: dict = {}
+        uploaded: list[dict] = []
+
+        def fake_upload(**kw):
+            uploaded.append(kw)
+            return f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"
+
+        def fake_create_job(**kwargs):
+            captured["inputs"] = kwargs["inputs"]
+            return SimpleNamespace(
+                id="job-m-cif-clone",
+                job_token="tok-m-cif",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=prior_cif) as mock_get, \
+                patch("blueprints.tools.download_input", return_value=cif_bytes) as mock_dl, \
+                patch("shared.storage.download_input") as mock_storage_dl, \
+                patch("blueprints.tools.convert_cif_to_pdb_bytes") as mock_convert, \
+                patch("blueprints.tools.copy_input") as mock_copy, \
+                patch("blueprints.tools.upload_input", side_effect=fake_upload), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs"), \
+                patch("blueprints.tools.set_modal_call"), \
+                patch.object(mosaic_app.modal_client, "submit", return_value={"function_call_id": "fc-cif"}):
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "single_target",
+                    "target_chain": "AA",
+                    "hotspot_residues": "AA:L101, 105",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "num_designs": "2",
+                    "seed": "5",
+                    "reuse_pdb_token": "job:job-prior-cif",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        assert mock_get.call_count == 1
+        assert mock_dl.call_count == 1
+        mock_storage_dl.assert_not_called()
+        mock_convert.assert_not_called()
+        mock_copy.assert_not_called()
+        assert [(u["filename"], u["content_type"], u["data"]) for u in uploaded] == [
+            ("target.cif", "chemical/x-mmcif", cif_bytes),
+        ]
+        pf = captured["inputs"]["_preflight"]
+        assert pf["source_label"] == "target.cif"
+        assert pf["hotspots"]["surviving"] == ["AA:L101", "AA:L105"]
+
+    def test_full_clone_mosaic_rejections_release_hold_without_creating_job(self, mosaic_app):
+        from shared.storage import StorageError
+
+        client = mosaic_app.test_client()
+        self._login(client)
+        target_bytes = _make_pdb("A", n_res=22, start=40)
+        big_counter_bytes = _make_pdb("B", n_res=400, start=1)
+        prior_target = SimpleNamespace(
+            id="job-prior-t",
+            user_id="u-mosaic",
+            inputs={
+                "_pdb_storage_path": "u-mosaic/job-prior-t/1UBQ.pdb",
+                "_pdb_filename": "1UBQ.pdb",
+            },
+        )
+        prior_counter = SimpleNamespace(
+            id="job-prior-c",
+            user_id="u-mosaic",
+            inputs={
+                "_counter_pdb_storage_path": "u-mosaic/job-prior-c/counter_big.pdb",
+                "_counter_pdb_filename": "counter_big.pdb",
+            },
+        )
+        base_data = {
+            "preset": "contrastive",
+            "target_chain": "A",
+            "hotspot_residues": "A:L40",
+            "counter_target_chain": "B",
+            "binder_length_min": "65",
+            "binder_length_max": "65",
+            "reuse_pdb_token": "job:job-prior-t",
+            "reuse_counter_pdb_token": "job:job-prior-c",
+        }
+
+        def _get_job(job_id, *, user_id):
+            assert user_id == "u-mosaic"
+            return {"job-prior-t": prior_target, "job-prior-c": prior_counter}.get(job_id)
+
+        # 1. Missing or unowned primary target job: rejected before download/create_job.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-miss"), \
+                patch("shared.wallet_guard.wallet_release_hold") as guard_rel, \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=None) as mock_get, \
+                patch("blueprints.tools.download_input") as mock_dl, \
+                patch("blueprints.tools.create_job") as mock_create, \
+                patch.object(mosaic_app.modal_client, "submit") as mock_submit:
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={**base_data, "preset": "single_target", "reuse_pdb_token": "job:job-other-user"},
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code == 200
+        assert "Could not find the reused structure." in resp.get_data(as_text=True)
+        mock_get.assert_called_once_with("job-other-user", user_id="u-mosaic")
+        mock_dl.assert_not_called()
+        mock_create.assert_not_called()
+        mock_submit.assert_not_called()
+        guard_rel.assert_called_once_with("hold-miss", reason="view_early_return")
+
+        # 2. StorageError loading primary target job: rejected before create_job.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-err"), \
+                patch("shared.wallet_guard.wallet_release_hold") as guard_rel, \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=prior_target), \
+                patch("blueprints.tools.download_input", side_effect=StorageError("boom")), \
+                patch("blueprints.tools.create_job") as mock_create, \
+                patch.object(mosaic_app.modal_client, "submit") as mock_submit:
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data={**base_data, "preset": "single_target"},
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code == 200
+        assert "Could not load the reused structure from storage." in resp.get_data(as_text=True)
+        mock_create.assert_not_called()
+        mock_submit.assert_not_called()
+        guard_rel.assert_called_once_with("hold-err", reason="view_early_return")
+
+        # 3. Oversized cloned counter-target: needs_fix panel + release_hold, no create_job.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-big"), \
+                patch("shared.wallet_guard.wallet_release_hold"), \
+                patch("blueprints.tools.wallet_release_hold") as tools_rel, \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", side_effect=_get_job), \
+                patch("blueprints.tools.download_input", side_effect=lambda p: target_bytes if "1UBQ" in p else big_counter_bytes), \
+                patch("blueprints.tools.create_job") as mock_create, \
+                patch.object(mosaic_app.modal_client, "submit") as mock_submit:
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data=base_data,
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code == 200
+        body = " ".join(resp.get_data(as_text=True).split())
+        assert (
+            "Contrastive envelope: max single complex 465 aa (cap 450 aa), "
+            "dual total 552 aa (cap 800 aa)."
+        ) in body
+        mock_create.assert_not_called()
+        mock_submit.assert_not_called()
+        tools_rel.assert_called_once_with("hold-big", reason="preflight_failed")
+
+        # 4. Corrupt cloned counter-target: rejected pre-create_job by inspection
+        #    even before preflight_for_tool runs.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-bad-c"), \
+                patch("shared.wallet_guard.wallet_release_hold") as guard_rel, \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", side_effect=_get_job), \
+                patch("blueprints.tools.download_input", side_effect=lambda p: target_bytes if "1UBQ" in p else b"not a pdb\n"), \
+                patch("blueprints.tools.create_job") as mock_create, \
+                patch.object(mosaic_app.modal_client, "submit") as mock_submit:
+            resp = client.post(
+                "/tools/mosaic/submit",
+                data=base_data,
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code == 200
+        assert "Counter-target structure:" in resp.get_data(as_text=True)
+        mock_create.assert_not_called()
+        mock_submit.assert_not_called()
+        guard_rel.assert_called_once_with("hold-bad-c", reason="view_early_return")
