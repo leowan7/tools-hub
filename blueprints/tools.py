@@ -827,6 +827,15 @@ def _upload_purged(stored_path: str) -> bool:
     return input_exists(stored_path) is False
 
 
+def _job_inputs_dict(job) -> dict:
+    """Return ``job.inputs`` if it is a dict, otherwise an empty dict.
+
+    Guards reuse lookups against legacy or malformed DB rows storing a
+    non-dict JSON value (such as a list or string) in ``tool_jobs.inputs``.
+    """
+    return job.inputs if (job is not None and isinstance(job.inputs, dict)) else {}
+
+
 def _form_takes_structure(adapter) -> bool:
     """Whether the tool's form renders the reuse-structure banner.
 
@@ -1855,8 +1864,9 @@ def tool_preflight(tool: str):
             if ctx_pf is not None and prior_id
             else None
         )
-        src_path = (prior.inputs or {}).get("_pdb_storage_path") if prior else None
-        src_name = (prior.inputs or {}).get("_pdb_filename") if prior else None
+        prior_inputs = _job_inputs_dict(prior)
+        src_path = prior_inputs.get("_pdb_storage_path")
+        src_name = prior_inputs.get("_pdb_filename")
         if not (src_path and src_name):
             return ({
                 "kind": "needs_fix", "ok": False,
@@ -1979,16 +1989,9 @@ def tool_preflight(tool: str):
                 if ctx_pf_c is not None and c_prior_id
                 else None
             )
-            c_src_path = (
-                (c_prior.inputs or {}).get("_counter_pdb_storage_path")
-                if c_prior
-                else None
-            )
-            c_src_name = (
-                (c_prior.inputs or {}).get("_counter_pdb_filename")
-                if c_prior
-                else None
-            )
+            c_prior_inputs = _job_inputs_dict(c_prior)
+            c_src_path = c_prior_inputs.get("_counter_pdb_storage_path")
+            c_src_name = c_prior_inputs.get("_counter_pdb_filename")
             if c_src_path:
                 try:
                     counter_pdb_bytes_pf = download_input(c_src_path)
@@ -2360,16 +2363,9 @@ def tool_submit(tool: str):
             if c_prior_id
             else None
         )
-        src_c_path = (
-            (c_prior.inputs or {}).get("_counter_pdb_storage_path")
-            if c_prior
-            else None
-        )
-        src_c_name = (
-            (c_prior.inputs or {}).get("_counter_pdb_filename")
-            if c_prior
-            else None
-        )
+        c_prior_inputs = _job_inputs_dict(c_prior)
+        src_c_path = c_prior_inputs.get("_counter_pdb_storage_path")
+        src_c_name = c_prior_inputs.get("_counter_pdb_filename")
         if not (src_c_path and src_c_name):
             return render_template(
                 adapter.form_template,
@@ -2758,8 +2754,9 @@ def tool_submit(tool: str):
                 prior = get_job(prior_job_id, user_id=ctx.user_id)
                 if prior is None:
                     raise StorageError("source job not found")
-                src_path = (prior.inputs or {}).get("_pdb_storage_path")
-                src_name = (prior.inputs or {}).get("_pdb_filename")
+                prior_inputs = _job_inputs_dict(prior)
+                src_path = prior_inputs.get("_pdb_storage_path")
+                src_name = prior_inputs.get("_pdb_filename")
                 if not src_path or not src_name:
                     raise StorageError("source job has no stored PDB")
                 src_is_cif = src_name.lower().endswith((".cif", ".mmcif"))
@@ -2915,8 +2912,9 @@ def tool_submit(tool: str):
                     c_prior = get_job(c_prior_id, user_id=ctx.user_id)
                     if c_prior is None:
                         raise StorageError("source counter-target job not found")
-                    src_c_path = (c_prior.inputs or {}).get("_counter_pdb_storage_path")
-                    src_c_name = (c_prior.inputs or {}).get("_counter_pdb_filename")
+                    c_prior_inputs = _job_inputs_dict(c_prior)
+                    src_c_path = c_prior_inputs.get("_counter_pdb_storage_path")
+                    src_c_name = c_prior_inputs.get("_counter_pdb_filename")
                     if not src_c_path or not src_c_name:
                         raise StorageError("source job has no stored counter-target structure")
                     counter_staged_filename = _disambiguate_counter_filename(

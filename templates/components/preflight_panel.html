@@ -20,10 +20,11 @@
    templates/wallet/_partials.html hold the two halves.
 
    Macro args:
-     verdict       — dict with keys: kind, ok, target_chain, cleanup_items,
-                     residues_kept_on_target_chain, hotspots, reason,
-                     suggested_fix, alphafold, nearest_clean_residues,
-                     source_label, remap.
+     verdict       — dict with keys: kind, ok, tool_slug, target_chain,
+                     cleanup_items, residues_kept_on_target_chain, hotspots,
+                     reason, suggested_fix, alphafold, nearest_clean_residues,
+                     source_label, remap, size_envelope, gap_analysis,
+                     counter_target, used_alphafold, alphafold_accession_used.
                      None or empty → render the empty placeholder. #}
 
 {% macro preflight_panel(verdict=None, tool_slug=None, summary=False) %}
