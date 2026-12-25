@@ -1989,12 +1989,39 @@ def tool_preflight(tool: str):
                 if c_prior
                 else None
             )
-            if c_src_path:
-                try:
-                    counter_pdb_bytes_pf = download_input(c_src_path)
-                    counter_source_label_pf = c_src_name or None
-                except StorageError:
-                    counter_pdb_bytes_pf = None
+            if not (c_src_path and c_src_name):
+                return ({
+                    "kind": "needs_fix", "ok": False,
+                    "tool_slug": adapter.slug,
+                    "reason": "The reused counter-target structure could not be found.",
+                    "suggested_fix": "Upload a counter-target structure file above.",
+                    "cleanup_items": [],
+                    "hotspots": {"surviving": [], "dropped": []},
+                    "alphafold": None,
+                }, 200)
+            try:
+                counter_pdb_bytes_pf = download_input(c_src_path)
+            except StorageError:
+                return ({
+                    "kind": "needs_fix", "ok": False,
+                    "tool_slug": adapter.slug,
+                    "reason": "Could not load the reused counter-target structure from storage.",
+                    "suggested_fix": "Upload the counter-target structure file again.",
+                    "cleanup_items": [],
+                    "hotspots": {"surviving": [], "dropped": []},
+                    "alphafold": None,
+                }, 200)
+            counter_source_label_pf = c_src_name
+        elif c_reuse:
+            return ({
+                "kind": "needs_fix", "ok": False,
+                "tool_slug": adapter.slug,
+                "reason": "The reused counter-target reference is invalid.",
+                "suggested_fix": "Upload a counter-target structure file above.",
+                "cleanup_items": [],
+                "hotspots": {"surviving": [], "dropped": []},
+                "alphafold": None,
+            }, 200)
 
     verdict = preflight_for_tool(
         adapter.slug, pdb_bytes,
