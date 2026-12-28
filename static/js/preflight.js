@@ -184,9 +184,9 @@
           Target: <code>${escapeHtml(v.source_label)}</code>,
           ${sized
             ? `region <code>${escapeHtml(env.selection_label)}</code>
-               — ${env.residue_count} residues`
+               — ${escapeHtml(env.residue_count)} residues`
             : `chain ${escapeHtml(v.target_chain || "")}
-               — ${v.residues_kept_on_target_chain} residues`}
+               — ${escapeHtml(v.residues_kept_on_target_chain)} residues`}
         </div>`;
       }
       if (v.counter_target) {
@@ -218,7 +218,7 @@
         html += `<div class="preflight-meta${
           env2.over_soft_warn ? " preflight-meta--warn" : ""
         }">
-          Size envelope: ${env2.residue_count} aa target
+          Size envelope: ${escapeHtml(env2.residue_count)} aa target
           ${capPhrase(env2)}
         </div>`;
         if (v.size_envelope.warn_message) {
@@ -229,7 +229,7 @@
       }
       if (v.hotspots && v.hotspots.surviving && v.hotspots.surviving.length) {
         html += `<div class="preflight-meta">
-          Hotspots ${v.hotspots.surviving.join(", ")} — all preserved
+          Hotspots ${v.hotspots.surviving.map(escapeHtml).join(", ")} — all preserved
         </div>`;
       }
       if (
@@ -330,7 +330,7 @@
           envFail.over_soft_warn)
       ) {
         html += `<div class="preflight-meta preflight-meta--warn">
-          Size envelope: ${envFail.residue_count} aa target
+          Size envelope: ${escapeHtml(envFail.residue_count)} aa target
           ${capPhrase(envFail)}
         </div>`;
       }
@@ -405,10 +405,10 @@
   // templates/components/preflight_panel.html.
   function capPhrase(env) {
     let phrase = env.runtime_cap_target_aa
-      ? `(cap ${env.runtime_cap_target_aa} aa at ${escapeHtml(
+      ? `(cap ${escapeHtml(env.runtime_cap_target_aa)} aa at ${escapeHtml(
           env.runtime_basis || ""
         )}).`
-      : `(cap ${env.hard_cap_target_aa} aa).`;
+      : `(cap ${escapeHtml(env.hard_cap_target_aa)} aa).`;
     if (env.combined_aa && env.hard_cap_combined_aa != null) {
       phrase += ` Combined with binder: ${escapeHtml(
         env.combined_aa
