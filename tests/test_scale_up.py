@@ -470,3 +470,77 @@ def test_failed_job_retry_outranks_ask_the_team(client):
     [contact] = _contact_tags(html)
     assert "btn-primary" not in contact and "Ask the team" in contact
     assert html.index("data-retry-link") < html.index(contact)
+
+
+def test_germinal_offer_names_trajectories_and_clamps_to_40(client):
+    q = _quote(_job(
+        tool="germinal",
+        preset="vhh",
+        inputs={"num_designs": 4, "max_trajectories": 4, "max_passing_designs": 4},
+    ))
+    assert q is not None
+    assert q.route == "single" and q.count == 40 and q.clamped
+    assert q.offer_text == "Run 40 trajectories on the same target"
+    assert q.cta_text == "Run 40 trajectories"
+    html = _page(client, q)
+    assert "Run 40 trajectories on the same target." in html
+    assert "Run 40 trajectories</button>" in html
+    assert "40 candidates" not in html
+
+
+def test_germinal_scale_up_clears_default_stop_early_but_keeps_explicit_cap(
+    client, monkeypatch,
+):
+    from shared.feature_flags import flag_name
+
+    monkeypatch.setenv(flag_name("germinal"), "on")
+    trial_default = _job(
+        tool="germinal",
+        preset="vhh",
+        inputs={
+            "preset": "vhh",
+            "target_chain": "A",
+            "hotspot_residues": [37, 39, 41],
+            "num_designs": 4,
+            "max_trajectories": 4,
+            "max_passing_designs": 4,
+        },
+    )
+    with patch("blueprints.tools.load_user_context", return_value=_ctx()), \
+            patch("blueprints.tools.get_job", return_value=trial_default), \
+            patch("blueprints.tools.get_or_create_wallet",
+                  return_value={"balance_usd": 50, "wallet_frozen": False}):
+        resp = client.get(f"/tools/germinal?clone_from={_JID}&scale_to=40")
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    num_tag = re.search(r'<input\b[^>]*\bname="num_designs"[^>]*>', html).group(0)
+    stop_tag = re.search(
+        r'<input\b[^>]*\bname="max_passing_designs"[^>]*>', html
+    ).group(0)
+    assert 'value="40"' in num_tag
+    assert 'value=""' in stop_tag
+
+    # Explicit stricter early stop (e.g. 3 of 10) is preserved on scale-up.
+    explicit_stop = _job(
+        tool="germinal",
+        preset="vhh",
+        inputs={
+            "preset": "vhh",
+            "target_chain": "A",
+            "hotspot_residues": [37, 39, 41],
+            "num_designs": 10,
+            "max_trajectories": 10,
+            "max_passing_designs": 3,
+        },
+    )
+    with patch("blueprints.tools.load_user_context", return_value=_ctx()), \
+            patch("blueprints.tools.get_job", return_value=explicit_stop), \
+            patch("blueprints.tools.get_or_create_wallet",
+                  return_value={"balance_usd": 50, "wallet_frozen": False}):
+        resp2 = client.get(f"/tools/germinal?clone_from={_JID}&scale_to=40")
+    assert resp2.status_code == 200
+    html2 = resp2.get_data(as_text=True)
+    stop_tag2 = re.search(
+        r'<input\b[^>]*\bname="max_passing_designs"[^>]*>', html2
+    ).group(0)
+    assert 'value="3"' in stop_tag2
