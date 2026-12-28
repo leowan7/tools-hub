@@ -14,7 +14,7 @@ SUGGESTED_COUNT = 100
 # which its MAX_TOTAL_PASSES comment sizes to fit one session. Its campaign
 # ceiling (compute_campaigns._CHUNK_SIZE_OVERRIDE) is a lower, pricing-derived
 # chunk size; gating on it would reprice single runs of 41-100 samples.
-SINGLE_JOB_TOOLS = frozenset({"iggm", "mosaic"})
+SINGLE_JOB_TOOLS = frozenset({"iggm", "germinal", "mosaic"})
 
 # tool -> (the input key that carries the candidate count, the most one run takes)
 SCALE_UP: dict[str, tuple[str, int]] = {
@@ -29,6 +29,8 @@ SCALE_UP: dict[str, tuple[str, int]] = {
     "boltzgen": ("budget", 50),
     # tools/esmfold2_design/__init__.py N_SEEDS_MAX.
     "esmfold2-design": ("n_seeds", 64),
+    # tools/germinal/__init__.py _MAX_TRAJECTORIES = 40.
+    "germinal": ("num_designs", 40),
     # tools/mosaic/__init__.py: 16 in single_target, 8 in contrastive (override below).
     "mosaic": ("num_designs", 16),
 }
@@ -313,6 +315,15 @@ def quote(user_id: str, job) -> Optional[ScaleUp]:  # noqa: ANN001
 
     wallet = get_or_create_wallet(user_id) or {}
     balance = Decimal(str(wallet.get("balance_usd") or 0))
+    # Germinal buys trajectories (attempts), not guaranteed accepted candidates
+    # (tools/germinal/meta.py, templates/tools/germinal_form.html), so name the
+    # unit honestly rather than falling back to "candidates".
+    offer_text = (
+        f"Run {count} trajectories on the same target"
+        if job.tool == "germinal"
+        else ""
+    )
+    cta_text = f"Run {count} trajectories" if job.tool == "germinal" else ""
     return ScaleUp(
         tool=job.tool,
         count=count,
@@ -321,4 +332,6 @@ def quote(user_id: str, job) -> Optional[ScaleUp]:  # noqa: ANN001
         price_usd=price,
         price_display=cc.display_cost_usd(price),
         topup_usd=topup_usd(needed, balance),
+        offer_text=offer_text,
+        cta_text=cta_text,
     )

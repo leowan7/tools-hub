@@ -80,6 +80,7 @@ VALID_HANDOFF_TOOLS = frozenset(
         # nothing about rfd4, so this was an oversight rather than a decision
         # (docs/scoping/BINDER-CAMPAIGN-SCOPE-2026-12-07.md section 2.4).
         "rfd4",
+        "germinal",
         "mosaic",
     }
 )

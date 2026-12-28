@@ -562,6 +562,7 @@ def _sanitize_candidate(cand: dict) -> dict | None:
         "plddt": _num(cand.get("plddt")),
         "complex_plddt": _num(cand.get("complex_plddt")),
         "complex_iplddt": _num(cand.get("complex_iplddt")),
+        "pae": _num(cand.get("pae")),
         "i_pae": _num(cand.get("i_pae")),
         # The batch fold tools' own confidence number, the mean of the
         # per-residue pLDDT list each one streams as ``mean_plddt``

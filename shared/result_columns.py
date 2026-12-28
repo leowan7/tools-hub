@@ -58,23 +58,32 @@ _TOOL_RESULT_COLUMNS: dict[str, list[str]] = {
         "rf3_score", "binder_scrmsd",
     ],
     "iggm": ["epitope_contacts"],
-    # germinal delivers the cofold's own confidence, under the canonical names
-    # tools/germinal/run_pipeline.py::_METRIC_RENAMES maps germinal's
-    # ``external_*`` keys onto. Those four are the ONLY metrics that survive
-    # webhooks/modal.py::_sanitize_candidate's allowlist, so they are the only
-    # ones a streamed row can fill -- the same reason the rfd4 note below gives
-    # for having no key at all.
+    # germinal delivers the Chai-1 cofold's own confidence, under the canonical
+    # names tools/germinal/run_pipeline.py::_METRIC_RENAMES maps germinal's
+    # ``external_*`` keys onto (external_iptm -> iptm, external_plddt -> plddt,
+    # external_pae -> pae, external_ptm -> ptm). All four survive
+    # webhooks/modal.py::_sanitize_candidate's allowlist, so recovered rows
+    # (shared/job_recovery.py::_candidate_from_partial) and final results
+    # populate all three declared columns (ipTM, pLDDT, pAE). The mid-run live
+    # streaming table in templates/job_detail.html hardcodes i_pAE and shows a
+    # dash there for germinal until final results load.
     #
     # DELIBERATELY ABSENT, by the cluster_id rule above (a column header is a
-    # claim the number exists):
+    # claim the number exists) and scale integrity:
     #   pdockq2, ipsae -- germinal computes neither on the chai cofold backend
     #     this image pins. run_structure_prediction leaves ipsae None and
     #     chai's branch never sets it, so both are None on EVERY row.
+    #   i_pae -- upstream germinal computes ``external_i_pae`` as
+    #     ``pDockQ2_out["ifpae_norm"].mean()``, a [0, 1] higher-is-better
+    #     normalized score, NOT an Angstrom PAE. Showing it under the hub's
+    #     lower-is-better Angstrom i_pAE header would invert interpretation;
+    #     whole-complex Angstrom ``pAE`` (``external_pae``, gated at < 7.5 in
+    #     filter/final/vhh_hosted.yaml) is shown instead.
     #   interface_shape_comp, cdr3_hotspot_contacts, sc_rmsd -- real, measured,
     #     and in the final candidates list, but not allowlisted by the webhook,
     #     so a streaming row would show an em dash and then fill in at the end.
     #     Add them WITH the allowlist entry, not before it.
-    "germinal": ["ipTM", "pLDDT", "i_pae"],
+    "germinal": ["ipTM", "pLDDT", "pAE"],
     "mosaic": ["ipTM", "pLDDT", "i_pae"],
     # NO ``rfd4`` KEY, for the ``cluster_id`` reason above: a column header is a
     # claim the number exists. tools/rfd4/run_pipeline.py::_upload_design writes
@@ -139,6 +148,15 @@ _ROOT_METRIC_ALIASES: dict[str, dict[str, str]] = {
     # iggm persists ``n_epitope_contacts``; its declared primary metric is
     # ``epitope_contacts`` (see _TOOL_PRIMARY_METRIC above).
     "iggm": {"n_epitope_contacts": "epitope_contacts"},
+    # germinal emits flat lowercase keys at the record root
+    # (tools/germinal/run_pipeline.py::_METRIC_RENAMES), while its declared
+    # columns, primary metric, and SCORE_LEGENDS use canonical display casing.
+    "germinal": {
+        "iptm": "ipTM",
+        "plddt": "pLDDT",
+        "pae": "pAE",
+        "ptm": "pTM",
+    },
 }
 
 
@@ -146,7 +164,7 @@ def normalize_candidate(cand: object, tool: str) -> object:
     """Return ``cand`` with any root-level metric lifted into ``scores``.
 
     A shallow copy is made only when something actually moves, so the common
-    case (every tool but iggm today) is a pass-through. Existing ``scores``
+    case (every tool outside ``_ROOT_METRIC_ALIASES``) is a pass-through. Existing ``scores``
     entries win, so a pipeline that starts emitting the metric properly is not
     overridden by its own legacy root key.
     """
