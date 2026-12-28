@@ -1309,7 +1309,7 @@ class TestMosaicFlaskRoutes:
                 patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
                 patch("blueprints.tools.get_or_create_wallet",
                       return_value={"balance_usd": 25, "wallet_frozen": False}), \
-                patch("blueprints.tools.get_job", return_value=prior), \
+                patch("blueprints.tools.get_job", return_value=prior) as mock_get_job, \
                 patch("blueprints.tools.download_input", return_value=counter_bytes) as mock_dl, \
                 patch("blueprints.tools.create_job", side_effect=fake_create_job), \
                 patch("blueprints.tools.upload_input", side_effect=lambda **kw: f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"), \
@@ -1342,6 +1342,12 @@ class TestMosaicFlaskRoutes:
             )
         assert resp.status_code in (302, 303), resp.get_data(as_text=True)
         assert mock_dl.call_count == 1
+        mock_get_job.assert_called_with("job-prior-cnt", user_id="u-mosaic")
+        assert mock_get_job.call_count == 2
+        assert all(
+            call.args == ("job-prior-cnt",) and call.kwargs == {"user_id": "u-mosaic"}
+            for call in mock_get_job.call_args_list
+        )
         pf = captured["inputs"]["_preflight"]
         assert pf["counter_target"] == {
             "source_label": "counter_1NDD.pdb",
@@ -1463,3 +1469,170 @@ class TestMosaicFlaskRoutes:
         assert resp_miss.status_code == 200
         assert not create_called
         assert "Could not find the reused counter-target structure." in resp_miss.get_data(as_text=True)
+
+    def test_non_dict_prior_inputs_fails_gracefully(self, mosaic_app):
+        from blueprints.tools import _job_inputs_dict
+
+        assert _job_inputs_dict(None) == {}
+        assert _job_inputs_dict(SimpleNamespace(inputs=["list"])) == {}
+        assert _job_inputs_dict(SimpleNamespace(inputs="bad")) == {}
+        assert _job_inputs_dict(SimpleNamespace(inputs=123)) == {}
+        assert _job_inputs_dict(SimpleNamespace(inputs={"k": "v"})) == {"k": "v"}
+
+        client = mosaic_app.test_client()
+        self._login(client)
+        target_bytes = _make_pdb("A", n_res=22, start=40)
+        counter_bytes = _make_pdb("B", n_res=19, start=50)
+        malformed_list = SimpleNamespace(id="job-bad-list", user_id="u-mosaic", inputs=["bad"])
+        malformed_str = SimpleNamespace(id="job-bad-str", user_id="u-mosaic", inputs="bad")
+        valid_counter = SimpleNamespace(
+            id="job-good-cnt",
+            user_id="u-mosaic",
+            inputs={
+                "_counter_pdb_storage_path": "u-mosaic/job-good-cnt/counter_1NDD.pdb",
+                "_counter_pdb_filename": "counter_1NDD.pdb",
+            },
+        )
+
+        # 1. tool_preflight target reuse with non-dict inputs returns 200 needs_fix.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=malformed_list):
+            resp_pf_tgt = client.post(
+                "/tools/mosaic/preflight",
+                data={
+                    "preset": "single_target",
+                    "target_chain": "A",
+                    "reuse_pdb_token": "job:job-bad-list",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_pf_tgt.status_code == 200
+        pf_tgt = resp_pf_tgt.get_json()
+        assert pf_tgt["ok"] is False
+        assert pf_tgt["kind"] == "needs_fix"
+        assert "reused structure could not be found" in pf_tgt["reason"].lower()
+
+        # 2. tool_preflight counter-target reuse with non-dict inputs skips download cleanly.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("blueprints.tools.get_job", return_value=malformed_str), \
+                patch("blueprints.tools.download_input") as mock_dl:
+            resp_pf_cnt = client.post(
+                "/tools/mosaic/preflight",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "B",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-bad-str",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_pf_cnt.status_code == 200
+        pf_cnt = resp_pf_cnt.get_json()
+        assert pf_cnt["ok"] is True
+        assert pf_cnt.get("counter_target") is None
+        assert mock_dl.call_count == 0
+
+        # 3. tool_submit early counter-target reuse check rejects gracefully before create_job.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("shared.wallet_guard.wallet_release_hold"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=malformed_list), \
+                patch("blueprints.tools.create_job") as mock_create:
+            resp_sub_cnt = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "B",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-bad-list",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_sub_cnt.status_code == 200
+        assert mock_create.call_count == 0
+        assert "Could not find the reused counter-target structure." in resp_sub_cnt.get_data(as_text=True)
+
+        def fake_create_job(**kwargs):
+            return SimpleNamespace(
+                id="job-m-bad-stage",
+                job_token="tok-bad-stage",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        # 4. tool_submit staging target reuse handles non-dict inputs via StorageError path.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=malformed_list), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.mark_failed") as mock_fail_tgt, \
+                patch("blueprints.tools.wallet_release_hold") as mock_rel_tgt:
+            resp_stage_tgt = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "single_target",
+                    "target_chain": "A",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "reuse_pdb_token": "job:job-bad-list",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_stage_tgt.status_code == 200
+        assert "Upload failed: source job has no stored PDB" in resp_stage_tgt.get_data(as_text=True)
+        assert mock_fail_tgt.call_count == 1
+        assert mock_rel_tgt.call_count == 1
+
+        # 5. tool_submit staging counter-target reuse handles non-dict inputs via StorageError path.
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-1"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", side_effect=[valid_counter, malformed_str]), \
+                patch("blueprints.tools.download_input", return_value=counter_bytes), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.upload_input", side_effect=lambda **kw: f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"), \
+                patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.mark_failed") as mock_fail_cnt, \
+                patch("blueprints.tools.wallet_release_hold") as mock_rel_cnt:
+            resp_stage_cnt = client.post(
+                "/tools/mosaic/submit",
+                data={
+                    "preset": "contrastive",
+                    "target_chain": "A",
+                    "counter_target_chain": "B",
+                    "binder_length_min": "65",
+                    "binder_length_max": "65",
+                    "target_pdb": (io.BytesIO(target_bytes), "1UBQ.pdb"),
+                    "reuse_counter_pdb_token": "job:job-good-cnt",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp_stage_cnt.status_code == 200
+        assert "Upload failed: source job has no stored counter-target structure" in resp_stage_cnt.get_data(as_text=True)
+        assert mock_fail_cnt.call_count == 1
+        assert mock_rel_cnt.call_count == 1
