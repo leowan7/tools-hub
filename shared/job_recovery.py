@@ -106,6 +106,8 @@ def _candidate_from_partial(part: dict, *, present: Optional[set[str]] = None) -
         # finished run's. Unlike ``i_pae`` below there is only one spelling to
         # pick. af2/colabfold/esmfold stream it as ``mean_plddt``.
         scores["mean_pLDDT"] = part["mean_plddt"]
+    if part.get("pae") is not None:
+        scores["pAE"] = part["pae"]
     if part.get("i_pae") is not None:
         # Kept under the streamed name. It is one quantity -- interface PAE --
         # that three containers spell three ways, and the partial schema has a
