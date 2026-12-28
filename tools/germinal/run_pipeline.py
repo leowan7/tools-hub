@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -89,6 +90,19 @@ SYNTHETIC_METRIC_COLUMNS = frozenset({
     "interface_hbond_percentage",
     "interface_delta_unsat_hbonds",
     "interface_delta_unsat_hbonds_percentage",
+})
+
+# Non-measured upstream placeholder columns that originate outside the
+# FreeBindCraft shim (kept separate from SYNTHETIC_METRIC_COLUMNS so
+# tests/test_germinal_pyrosetta_shim.py::TestWrapperAndShimAgreeOnSyntheticKeys
+# stays pinned to the shim's exact interface key set):
+#   - lm_ll: -100 sentinel stamped by germinal/filters/filter_utils.py:293-305
+#     when ablm_model is "none".
+#   - external_chain_ptm: hardcoded placeholder [1] in
+#     germinal/filters/chai.py:191 ("#placeholder values for chai").
+NON_MEASURED_UPSTREAM_COLUMNS = frozenset({
+    "lm_ll",
+    "external_chain_ptm",
 })
 
 
@@ -628,29 +642,84 @@ def _read_metrics(csv_path: Path) -> dict[str, dict[str, str]]:
 
 def _as_number(value: str) -> float | None:
     try:
-        return float(value)
+        num = float(value)
     except (TypeError, ValueError):
         return None
+    return num if math.isfinite(num) else None
 
 
-# germinal's own metric names -> the names the hub already treats as
+def _parse_csv_value(raw: Any) -> tuple[bool, Any]:
+    """Return ``(keep, value)`` for a CSV cell.
+
+    Blank cells and non-finite numbers (``NaN``/``Inf``) are dropped so they
+    neither store empty strings under metric keys nor fail Postgres ``jsonb``
+    serialization (and keep ``backfill_delivered_metrics`` idempotent).
+    """
+    if raw is None:
+        return False, None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return False, None
+        try:
+            num = float(text)
+        except ValueError:
+            return True, raw
+        if not math.isfinite(num):
+            return False, None
+        return True, num
+    if isinstance(raw, bool):
+        return True, raw
+    if isinstance(raw, (int, float)):
+        return (True, float(raw)) if math.isfinite(raw) else (False, None)
+    return True, raw
+
+
+# germinal's own CSV column names -> the canonical names the hub treats as
 # first-class. webhooks/modal.py::_sanitize_candidate is a STRICT ALLOWLIST: it
 # rebuilds each streamed candidate from named keys and silently drops everything
-# else, so a metric sent under germinal's internal name reaches the results page
-# as nothing at all. These four are the same quantities the hub already carries
-# for every other binder tool -- the cofold's confidence -- so they are renamed
-# rather than added to the allowlist.
+# else, so a metric sent under germinal's internal name reaches the live view
+# as nothing at all.
+#
+# NOTE ON AF2 TRAJECTORY COLUMNS: Upstream ``germinal/utils/io.py:42-52``
+# unpacks ``TRAJECTORY_METRICS_TO_SAVE`` (``plddt``, ``ptm``, ``i_ptm``,
+# ``i_pae``, ``pae``, ...) directly into ``accepted/designs.csv`` alongside
+# Chai-1's ``external_*`` columns. In ColabDesign
+# (``colabdesign/colabdesign/af/loss.py:77,81,280``), trajectory ``pae`` and
+# ``i_pae`` are divided by 31.0 onto [0, 1] (not Angstroms). Prefixing those
+# five trajectory keys guarantees they never collide with Chai-1's
+# ``external_*`` targets regardless of CSV column order or blank cells, and
+# never leak [0, 1] trajectory ``i_pae`` into the hub's Angstrom ``i_pae``
+# allowlist slot.
+#
+# NOTE ON CHAI-1 PAE: ``external_pae`` is mapped to ``pae`` (whole-complex mean
+# PAE in Angstroms from germinal/filters/chai.py:183, lower-is-better, matching
+# the ``external_pae < 7.5`` gate in germinal_configs/filter/final/vhh_hosted.yaml).
+# ``external_i_pae`` is DELIBERATELY NOT mapped to ``i_pae``: upstream
+# germinal/filters/filter_utils.py:211 sets it from pDockQ.py:191,218
+# ``ifpae_norm = mean(1 / (1 + (pae / 10)^2))``, which is a [0, 1]
+# higher-is-better normalized score rather than an Angstrom PAE.
+#
+# ``trajectory_sequence`` -> ``sequence`` exposes the AbMPNN-designed binder
+# sequence where shared/design_quality.py, shared/exports.py, shared/refold.py,
+# and templates/components/candidate_table.html look for it (the webhook
+# allowlist still strips ``sequence`` mid-run; it ships in smoke_results.json).
 #
 # The germinal-specific metrics (interface_shape_comp, cdr3_hotspot_contacts,
 # sc_rmsd and the rest) are NOT renamed and do not survive the streaming path.
 # They travel in the final smoke_results.json candidates list, which
-# gpu/modal_client.py returns whole. That asymmetry is upstream of this tool and
-# is why the results columns below stick to the four canonical keys.
+# gpu/modal_client.py returns whole.
 _METRIC_RENAMES = {
+    "plddt": "trajectory_plddt",
+    "ptm": "trajectory_ptm",
+    "i_ptm": "trajectory_iptm",
+    "pae": "trajectory_pae",
+    "i_pae": "trajectory_i_pae",
     "external_iptm": "iptm",
     "external_plddt": "plddt",
-    "external_i_pae": "i_pae",
+    "external_pae": "pae",
     "external_ptm": "ptm",
+    "trajectory_sequence": "sequence",
 }
 
 
@@ -661,17 +730,15 @@ def build_candidate(pdb_file: Path, metrics_row: dict[str, str],
     ``rank`` is REQUIRED, not cosmetic: _sanitize_candidate does
     ``int(cand.get("rank"))`` and returns None on a TypeError, so a candidate
     with no rank is dropped entirely and the design never appears while the run
-    streams. It is the order of acceptance, 1-based -- germinal accepts designs
-    as its filters pass them and does not rank them against each other, and the
-    rank-column-is-a-position memory records that this column is a position
-    rather than a score for several tools already.
+    streams. During mid-run streaming, ``rank`` is 1-based arrival order; once
+    ``run_germinal.py`` finishes, :func:`rank_delivered_candidates` re-sorts
+    ``delivered`` by descending Chai-1 ``iptm`` and renumbers ``rank`` 1..N
+    before writing ``smoke_results.json``.
 
-    SYNTHETIC_METRIC_COLUMNS are dropped here rather than hidden at render time.
-    They are constants FreeBindCraft returns to keep BindCraft's filters
-    passing, and a constant that reaches tool_jobs.result will eventually be
-    read as a measurement by an export, a CSV column or a future results panel
-    that nobody re-audits. Dropping them at the boundary is the only place that
-    holds.
+    SYNTHETIC_METRIC_COLUMNS and NON_MEASURED_UPSTREAM_COLUMNS are dropped here
+    rather than hidden at render time. They are hardcoded constants or
+    sentinels, not measurements, and dropping them at the boundary is the only
+    place that prevents them from leaking into CSV exports or future panels.
     """
     candidate: dict[str, Any] = {
         "rank": int(rank),
@@ -681,12 +748,96 @@ def build_candidate(pdb_file: Path, metrics_row: dict[str, str],
     }
     for key, raw in (metrics_row or {}).items():
         clean = (key or "").strip()
-        if not clean or clean in SYNTHETIC_METRIC_COLUMNS:
+        if (
+            not clean
+            or clean in SYNTHETIC_METRIC_COLUMNS
+            or clean in NON_MEASURED_UPSTREAM_COLUMNS
+        ):
             continue
-        number = _as_number(raw)
-        candidate[_METRIC_RENAMES.get(clean, clean)] = (
-            number if number is not None else raw)
+        keep, parsed = _parse_csv_value(raw)
+        if not keep:
+            continue
+        candidate[_METRIC_RENAMES.get(clean, clean)] = parsed
     return candidate
+
+
+def backfill_delivered_metrics(experiment: str, delivered: list[dict]) -> int:
+    """Backfill metrics/sequence into already-streamed candidates from CSV.
+
+    Upstream ``germinal/utils/io.py:549-555`` writes the accepted PDB before
+    appending its row to ``accepted/designs.csv``. If the 60 s watcher sweeps
+    in that window, the structure streams immediately (which is right for
+    durability) with an empty metrics dict, and ``seen`` prevents re-sweeping
+    it. Running this pass after ``run_germinal.py`` exits ensures the final
+    ``smoke_results.json`` carries full metrics and ``sequence`` for every
+    delivered design.
+    """
+    if not delivered:
+        return 0
+    metrics = _read_metrics(accepted_dir(experiment) / "designs.csv")
+    if not metrics:
+        return 0
+    updated = 0
+    for cand in delivered:
+        name = str(cand.get("name") or "").strip()
+        row = metrics.get(name)
+        if not row:
+            continue
+        storage_name = str(cand.get("filename") or cand.get("pdb_key") or f"{name}.pdb")
+        rebuilt = build_candidate(
+            Path(storage_name), row, storage_name, rank=int(cand.get("rank", 1))
+        )
+        changed = False
+        for key, val in rebuilt.items():
+            if key in ("rank", "name", "pdb_key", "filename"):
+                continue
+            if cand.get(key) != val:
+                cand[key] = val
+                changed = True
+        if changed:
+            updated += 1
+    return updated
+
+
+def _finite_metric(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def rank_delivered_candidates(delivered: list[dict]) -> None:
+    """Sort ``delivered`` in place by descending Chai-1 ipTM and re-rank 1..N.
+
+    The hub's headline chooser (shared/jobs.py::headline_candidate), results
+    table Top badge, share card, and second-opinion refold
+    (shared/refold.py::extract_top_n_sequences) all treat ``candidates[0]`` as
+    the container's top-ranked design. ``sweep_designs`` appends designs in
+    filesystem discovery order while Germinal runs, so sorting here after
+    ``backfill_delivered_metrics`` aligns the final stored order with
+    ``shared/result_columns.py::primary_metric_for`` for ``germinal``
+    (``ipTM``, descending).
+    """
+    if not delivered:
+        return
+
+    def _sort_key(cand: dict) -> tuple:
+        iptm = _finite_metric(cand.get("iptm"))
+        plddt = _finite_metric(cand.get("plddt"))
+        pae = _finite_metric(cand.get("pae"))
+        return (
+            0 if iptm is not None else 1,
+            -(iptm if iptm is not None else 0.0),
+            0 if plddt is not None else 1,
+            -(plddt if plddt is not None else 0.0),
+            0 if pae is not None else 1,
+            pae if pae is not None else 0.0,
+            str(cand.get("name") or ""),
+        )
+
+    delivered.sort(key=_sort_key)
+    for idx, cand in enumerate(delivered, start=1):
+        cand["rank"] = idx
 
 
 # Serialises the two callers of the sweep. main() stops the watcher with a 10 s
@@ -879,6 +1030,8 @@ def main() -> None:
         watcher.join(timeout=10)
         sweep_designs(experiment, seen, delivered, upload_endpoint, job_token,
                       webhook_url, job_id, designs_total)
+        backfill_delivered_metrics(experiment, delivered)
+        rank_delivered_candidates(delivered)
         _ship_raw(WORK_DIR)
         _fail("runtime", "launch", f"could not run germinal: {exc}",
               runtime_seconds=int(time.time() - started), delivered=delivered)
@@ -891,6 +1044,8 @@ def main() -> None:
     # the last periodic sweep and the exit, and the watcher is stopped by then.
     sweep_designs(experiment, seen, delivered, upload_endpoint, job_token,
                   webhook_url, job_id, designs_total)
+    backfill_delivered_metrics(experiment, delivered)
+    rank_delivered_candidates(delivered)
     _ship_raw(WORK_DIR)
 
     runtime_seconds = int(time.time() - started)
