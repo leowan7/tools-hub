@@ -1647,3 +1647,281 @@ def test_the_panel_judges_one_container_not_the_campaign_total(client):
     env = body["size_envelope"]
     assert not env["over_runtime_ceiling"]
     assert env["runtime_basis"] == f"{ceiling} designs", env["runtime_basis"]
+
+
+# ---------------------------------------------------------------------------
+# HTML escaping in renderVerdict and capPhrase
+# ---------------------------------------------------------------------------
+
+def test_render_verdict_and_cap_phrase_escape_interpolated_fields():
+    """Every hotspot, residue count, and cap figure interpolated into innerHTML
+    must pass through ``escapeHtml`` in both arms of ``renderVerdict`` and in
+    ``capPhrase`` (post PR #583 primary-hotspot parity fix)."""
+    ready_arm = _ready_branch()
+    assert 'v.hotspots.surviving.map(escapeHtml).join(", ")' in ready_arm
+    assert "v.hotspots.surviving.join(" not in _JS
+    assert not re.search(
+        r"\$\{\s*v\.hotspots\.surviving(?!\.map\(\s*escapeHtml\s*\))",
+        ready_arm,
+    )
+    for expr in (
+        "env.residue_count",
+        "v.residues_kept_on_target_chain",
+        "env2.residue_count",
+    ):
+        assert f"escapeHtml({expr})" in ready_arm, expr
+        assert not re.search(rf"\$\{{\s*{re.escape(expr)}\b", ready_arm), expr
+
+    fail_start = _JS.index('} else if (v.kind === "needs_fix")')
+    fail_end = _JS.index("if (!html) {", fail_start)
+    fail_arm = _JS[fail_start:fail_end]
+    assert "escapeHtml(envFail.residue_count)" in fail_arm
+    assert not re.search(r"\$\{\s*envFail\.residue_count\b", fail_arm)
+    assert "capPhrase(envFail)" in fail_arm
+
+    # Slice capPhrase from _JS_SOURCE before lexing so the regex literals in
+    # escapeHtml (which sits above capPhrase) cannot desync _lex.
+    cap_start = _JS_SOURCE.index("function capPhrase(")
+    cap_end = _JS_SOURCE.index("function maxBinderLen(", cap_start)
+    cap_code, cap_slashes = _lex(_JS_SOURCE[cap_start:cap_end])
+    assert cap_slashes == [], f"unexpected slashes in capPhrase: {cap_slashes}"
+    for expr in (
+        "env.runtime_cap_target_aa",
+        "env.hard_cap_target_aa",
+        "env.combined_aa",
+        "env.hard_cap_combined_aa",
+        "env.contrastive_max_complex_aa",
+        "env.contrastive_hard_cap_complex_aa",
+        "env.contrastive_total_aa",
+        "env.contrastive_hard_cap_total_aa",
+    ):
+        assert re.search(rf"\bescapeHtml\(\s*{re.escape(expr)}\s*\)", cap_code), expr
+        assert not re.search(rf"\$\{{\s*{re.escape(expr)}\b", cap_code), expr
+    assert re.search(
+        r'\bescapeHtml\(\s*env\.runtime_basis\s*\|\|\s*""\s*\)', cap_code
+    )
+
+
+def test_render_verdict_escapes_xss_payloads_under_node():
+    """Execute the shipped static/js/preflight.js under Node.js with XSS
+    payloads in hotspots, counts, and caps, plus normal numeric/string parity."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    script = r"""
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const jsPath = process.argv[1];
+const source = fs.readFileSync(jsPath, "utf8");
+
+async function runVerdict(verdict) {
+  const listeners = {};
+  const fileInput = {
+    files: [{ name: "t.pdb" }],
+    value: "",
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    dispatchEvent() {},
+  };
+  const reuseInput = { type: "hidden", name: "reuse_pdb_token", value: "" };
+  const submitBtn = {
+    dataset: {},
+    disabled: false,
+    setAttribute() {},
+  };
+  const form = {
+    querySelector(sel) {
+      if (sel === 'input[type="file"][name="target_pdb"]') return fileInput;
+      if (sel === 'input[name="reuse_pdb_token"]') return reuseInput;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    appendChild() {},
+  };
+  const panel = {
+    dataset: { tool: "mosaic" },
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    closest(sel) { return sel === "form" ? form : null; },
+    setAttribute() {},
+    querySelectorAll() { return []; },
+  };
+  class FakeFormData { append() {} set() {} }
+  const sandbox = {
+    console,
+    FormData: FakeFormData,
+    Event: class { constructor(t) { this.type = t; } },
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+    document: {
+      getElementById(id) {
+        if (id === "preflight-panel") return panel;
+        if (id === "tool-submit-btn") return submitBtn;
+        return null;
+      },
+      createElement() { return { type: "", name: "", value: "" }; },
+    },
+    fetch() {
+      return Promise.resolve({ json: () => Promise.resolve(verdict) });
+    },
+  };
+  vm.runInNewContext(source, sandbox, { filename: jsPath });
+  listeners.change[0]();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  return panel.innerHTML.replace(/\s+/g, " ").trim();
+}
+
+(async () => {
+  // Primary + counter-target hotspots with XSS payloads
+  const h = await runVerdict({
+    kind: "ready",
+    ok: true,
+    source_label: "t.pdb",
+    target_chain: "A",
+    residues_kept_on_target_chain: 120,
+    hotspots: { surviving: ["A:<img src=x>", 'B:"\'&<script>alert(1)</script>'] },
+    counter_target: {
+      source_label: "c.pdb",
+      chain: "B",
+      residue_count: 80,
+      hotspots: { surviving: ["B:<svg onload=alert(1)>"] },
+    },
+    size_envelope: { residue_count: 120, hard_cap_target_aa: 500, over_soft_warn: false },
+    cleanup_items: [],
+  });
+  for (const bad of ["<img", "<script", "<svg"]) assert.ok(!h.includes(bad), h);
+  assert.ok(
+    h.includes(
+      "Hotspots A:&lt;img src=x&gt;, B:&quot;&#39;&amp;&lt;script&gt;alert(1)&lt;/script&gt; — all preserved"
+    ),
+    h
+  );
+  assert.ok(
+    h.includes("Counter-target hotspot B:&lt;svg onload=alert(1)&gt; is preserved."),
+    h
+  );
+
+  // Whole-chain ready arm: residues_kept_on_target_chain, env2.residue_count, hard_cap_target_aa
+  const h2 = await runVerdict({
+    kind: "ready",
+    ok: true,
+    source_label: "t.pdb",
+    target_chain: "A",
+    residues_kept_on_target_chain: "<img src=a>",
+    size_envelope: {
+      residue_count: "<img src=b>",
+      hard_cap_target_aa: "<img src=c>",
+      over_soft_warn: false,
+    },
+    cleanup_items: [],
+  });
+  assert.ok(!h2.includes("<img"), h2);
+  assert.ok(h2.includes("— &lt;img src=a&gt; residues"), h2);
+  assert.ok(h2.includes("Size envelope: &lt;img src=b&gt; aa target (cap &lt;img src=c&gt; aa)."), h2);
+
+  // Selection ready arm: env.residue_count, runtime_cap_target_aa
+  const h3 = await runVerdict({
+    kind: "ready",
+    ok: true,
+    source_label: "big.pdb",
+    target_chain: "A B",
+    residues_kept_on_target_chain: 600,
+    size_envelope: {
+      size_basis: "selection",
+      selection_label: "A100-164,B236-300",
+      residue_count: "<svg onload=x>",
+      runtime_cap_target_aa: "<img src=r>",
+      runtime_basis: "4 designs",
+      hard_cap_target_aa: 500,
+      over_soft_warn: false,
+    },
+    cleanup_items: [],
+  });
+  assert.ok(!h3.includes("<svg") && !h3.includes("<img"), h3);
+  assert.ok(h3.includes("region <code>A100-164,B236-300</code> — &lt;svg onload=x&gt; residues"), h3);
+  assert.ok(h3.includes("Size envelope: &lt;svg onload=x&gt; aa target (cap &lt;img src=r&gt; aa at 4 designs)."), h3);
+
+  // needs_fix arm: envFail.residue_count, runtime_cap_target_aa, hard_cap_target_aa
+  const h4 = await runVerdict({
+    kind: "needs_fix",
+    ok: false,
+    reason: "Too large",
+    size_envelope: {
+      over_runtime_ceiling: true,
+      residue_count: "<img src=f>",
+      runtime_cap_target_aa: "<img src=rc>",
+      runtime_basis: "<b>b</b>",
+    },
+  });
+  assert.ok(!h4.includes("<img") && !h4.includes("<b>"), h4);
+  assert.ok(h4.includes("Size envelope: &lt;img src=f&gt; aa target (cap &lt;img src=rc&gt; aa at &lt;b&gt;b&lt;/b&gt;)."), h4);
+
+  const h5 = await runVerdict({
+    kind: "needs_fix",
+    ok: false,
+    reason: "Over cap",
+    size_envelope: {
+      over_hard_cap: true,
+      residue_count: "<img src=f2>",
+      hard_cap_target_aa: "<img src=hc>",
+    },
+  });
+  assert.ok(!h5.includes("<img"), h5);
+  assert.ok(h5.includes("Size envelope: &lt;img src=f2&gt; aa target (cap &lt;img src=hc&gt; aa)."), h5);
+
+  // Normal numeric/string parity including combined and contrastive copy
+  const h6 = await runVerdict({
+    kind: "ready",
+    ok: true,
+    source_label: "big.pdb",
+    target_chain: "A B",
+    residues_kept_on_target_chain: 600,
+    hotspots: { surviving: ["A113", "C73"] },
+    size_envelope: {
+      size_basis: "selection",
+      selection_label: "A100-164,B236-300",
+      residue_count: 130,
+      hard_cap_target_aa: 500,
+      combined_aa: 195,
+      hard_cap_combined_aa: 600,
+      contrastive_max_complex_aa: 195,
+      contrastive_hard_cap_complex_aa: 450,
+      contrastive_total_aa: 340,
+      contrastive_hard_cap_total_aa: 800,
+      over_soft_warn: false,
+    },
+    cleanup_items: [],
+  });
+  assert.ok(h6.includes("region <code>A100-164,B236-300</code> — 130 residues"), h6);
+  assert.ok(
+    h6.includes(
+      "Size envelope: 130 aa target (cap 500 aa). Combined with binder: 195 aa (cap 600 aa). " +
+      "Contrastive envelope: max single complex 195 aa (cap 450 aa), dual total 340 aa (cap 800 aa)."
+    ),
+    h6
+  );
+  assert.ok(h6.includes("Hotspots A113, C73 — all preserved"), h6);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", script, str(_JS_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
