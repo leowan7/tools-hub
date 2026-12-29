@@ -1595,7 +1595,7 @@ class TestMosaicFlaskRoutes:
                 patch("blueprints.tools.download_input", return_value=counter_bytes) as mock_dl, \
                 patch("blueprints.tools.create_job", side_effect=fake_create_job), \
                 patch("blueprints.tools.upload_input", side_effect=lambda **kw: f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"), \
-                patch("blueprints.tools.copy_input", side_effect=lambda **kw: f"{kw['dest_user_id']}/{kw['dest_job_id']}/{kw['filename']}"), \
+                patch("blueprints.tools.copy_input") as mock_copy, \
                 patch("blueprints.tools.presigned_input_url", side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
                 patch("blueprints.tools.update_inputs"), \
                 patch("blueprints.tools.set_modal_call"), \
@@ -1624,12 +1624,8 @@ class TestMosaicFlaskRoutes:
             )
         assert resp.status_code in (302, 303), resp.get_data(as_text=True)
         assert mock_dl.call_count == 1
-        mock_get_job.assert_called_with("job-prior-cnt", user_id="u-mosaic")
-        assert mock_get_job.call_count == 2
-        assert all(
-            call.args == ("job-prior-cnt",) and call.kwargs == {"user_id": "u-mosaic"}
-            for call in mock_get_job.call_args_list
-        )
+        mock_get_job.assert_called_once_with("job-prior-cnt", user_id="u-mosaic")
+        mock_copy.assert_not_called()
         pf = captured["inputs"]["_preflight"]
         assert pf["counter_target"] == {
             "source_label": "counter_1NDD.pdb",
