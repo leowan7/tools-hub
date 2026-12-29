@@ -822,8 +822,8 @@ def _upload_purged(stored_path: str) -> bool:
     (cron/purge_old_storage.py:414 deletes objects and writes no job row).
     An unknown answer keeps the reuse offer; if the file is missing,
     download_input raises StorageError (shared/storage.py:146) and
-    tool_submit marks the job failed and releases the hold (the
-    ``except StorageError`` branch after staging).
+    tool_submit returns the form with an error before create_job
+    (and @requires_wallet releases the wallet hold automatically).
     """
     return input_exists(stored_path) is False
 
@@ -2510,7 +2510,7 @@ def tool_submit(tool: str):
                     adapter.form_template, adapter=adapter,
                     error=chain_err, pre_fill=inputs, pdb_source=None,
                 )
-            hotspots = inputs.get("hotspot_residues") or []
+            hotspots = shipped_hotspots(inputs)
             # boltz2 hotspots are 1-indexed sequence positions and mosaic
             # hotspots support insertion codes (52A) and residue-identity
             # tokens (A:L54, LEU54); both are checked by their own preflights.
@@ -2823,7 +2823,7 @@ def tool_submit(tool: str):
     counter_presigned_url = ""
     counter_staged_path = ""
     counter_staged_filename = ""
-    # Bytes resolved in-memory by a reuse token (resample: or CIF->PDB bridge),
+    # Bytes resolved in-memory by a reuse token (resample:),
     # captured so the reuse verification below need not re-download them.
     reuse_resolved_bytes: bytes | None = None
     reuse_counter_resolved_bytes: bytes | None = counter_pdb_bytes

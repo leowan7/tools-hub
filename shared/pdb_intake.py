@@ -748,9 +748,9 @@ def _verify_reuse_pdb_bytes(
 ) -> Optional[str]:
     """Re-run the upload gate on resolved reuse/handoff/resample bytes.
 
-    Fresh uploads are inspected + gated at the upload boundary, but the
-    reuse-token paths (job:/handoff:/resample:) stage bytes that
-    skipped both. This mirrors that gate (inspect + chain/hotspot
+    Fresh uploads and ``job:`` reuse tokens are inspected + gated before
+    ``create_job``, while the remaining reuse-token paths
+    (target:/handoff:/resample:) stage bytes that skip both. This mirrors that gate (inspect + chain/hotspot
     validation + per-tool hard-gate preflight) so a mismatch is caught
     upfront instead of crashing on the GPU. Reuse bytes are already PDB,
     so no CIF conversion is needed. Returns None when fit to ship, else an

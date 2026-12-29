@@ -1,12 +1,17 @@
-"""Tests for the reuse-token verification helper (gap 2).
+"""Tests for reuse-token verification (gap 2) and full-clone ``job:`` preflight.
 
-Reuse tokens (job:/handoff:/example:/resample:) stage PDB bytes that skip
-the upload-boundary inspection + hard-gate. ``app._verify_reuse_pdb_bytes``
-re-runs that gate on the resolved bytes so a mismatch is flagged upfront
-instead of crashing 30-60 min into a Modal run. resample: in particular
-pipes a fold model's predicted PDB straight into MPNN.
+Non-``job:`` reuse tokens (``target:``/``handoff:``/``resample:``) stage PDB
+bytes that skip upload-boundary inspection + hard-gate;
+``app._verify_reuse_pdb_bytes`` re-runs that gate on the resolved bytes so a
+mismatch is flagged upfront instead of crashing 30-60 min into a Modal run.
+``resample:`` in particular pipes a fold model's predicted PDB straight into
+MPNN. Full-clone ``job:`` submits resolve, inspect, and run preflight
+pre-``create_job`` so ``inputs["_preflight"]`` is persisted consistently with
+fresh uploads.
 
-Pure-function tests: import app (no create_app, no Supabase, no Modal).
+The ``_verify_reuse_pdb_bytes`` unit tests import ``app`` directly (no
+``create_app``); ``TestFullCloneSubmitPersistsPreflight`` exercises
+``create_app()`` offline with mocked storage, Supabase, and Modal.
 """
 from __future__ import annotations
 
@@ -267,6 +272,7 @@ class TestFullCloneSubmitPersistsPreflight:
     def clone_app(self, monkeypatch):
         monkeypatch.setenv("FLAG_TOOL_RFDIFFUSION", "on")
         monkeypatch.setenv("FLAG_TOOL_MPNN", "on")
+        monkeypatch.setenv("FLAG_TOOL_PROTEINA", "on")
         monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
         from app import create_app
 
@@ -717,3 +723,82 @@ class TestFullCloneSubmitPersistsPreflight:
         mock_create.assert_not_called()
         mock_submit.assert_not_called()
         guard_rel.assert_called_once_with("hold-mpnn-bad", reason="view_early_return")
+
+    def test_full_clone_multichain_proteina_second_chain_hotspot_persists_preflight(self, clone_app):
+        from decimal import Decimal
+        from unittest.mock import patch
+
+        client = clone_app.test_client()
+        self._login(client)
+        two_chain_pdb = _two_chain_pdb(list(range(1, 101)), list(range(200, 301)))
+        prior = SimpleNamespace(
+            id="job-prot-1",
+            user_id="u-clone",
+            inputs={
+                "_pdb_storage_path": "u-clone/job-prot-1/dimer.pdb",
+                "_pdb_filename": "dimer.pdb",
+            },
+        )
+        captured: dict = {}
+        uploaded: list[dict] = []
+
+        def fake_upload(**kw):
+            uploaded.append(kw)
+            return f"{kw['user_id']}/{kw['job_id']}/{kw['filename']}"
+
+        def fake_create_job(**kwargs):
+            captured["inputs"] = kwargs["inputs"]
+            return SimpleNamespace(
+                id="job-prot-clone",
+                job_token="tok-prot-clone",
+                tool=kwargs["tool"],
+                preset=kwargs["preset"],
+                inputs=kwargs["inputs"],
+            )
+
+        with patch("blueprints.tools.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.load_user_context", return_value=self._ctx()), \
+                patch("shared.wallet_guard.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("shared.wallet_guard.wallet_preflight",
+                      return_value=SimpleNamespace(allow=True, reason=None, balance_usd=Decimal("25.00"))), \
+                patch("shared.wallet_guard.open_live_run", return_value="hold-prot"), \
+                patch("blueprints.tools.get_or_create_wallet",
+                      return_value={"balance_usd": 25, "wallet_frozen": False}), \
+                patch("blueprints.tools.get_job", return_value=prior) as mock_get, \
+                patch("blueprints.tools.download_input", return_value=two_chain_pdb) as mock_dl, \
+                patch("shared.storage.download_input") as mock_storage_dl, \
+                patch("blueprints.tools.copy_input") as mock_copy, \
+                patch("blueprints.tools.upload_input", side_effect=fake_upload), \
+                patch("blueprints.tools.create_job", side_effect=fake_create_job), \
+                patch("blueprints.tools.presigned_input_url",
+                      side_effect=lambda p, **_kw: f"https://storage.invalid/{p}"), \
+                patch("blueprints.tools.update_inputs") as mock_update, \
+                patch("blueprints.tools.set_modal_call"), \
+                patch("blueprints.tools._verify_reuse_pdb_bytes") as mock_verify, \
+                patch.object(clone_app.modal_client, "submit",
+                             return_value={"function_call_id": "fc-prot"}):
+            resp = client.post(
+                "/tools/proteina/submit",
+                data={
+                    "preset": "protein_binder",
+                    "target_source": "custom",
+                    "target_input": "A1-100,B200-300",
+                    "chain_hotspots": "B250",
+                    "reuse_pdb_token": "job:job-prot-1",
+                },
+                content_type="multipart/form-data",
+            )
+        assert resp.status_code in (302, 303), resp.get_data(as_text=True)
+        mock_get.assert_called_once_with("job-prot-1", user_id="u-clone")
+        mock_dl.assert_called_once_with("u-clone/job-prot-1/dimer.pdb")
+        mock_storage_dl.assert_not_called()
+        mock_copy.assert_not_called()
+        mock_verify.assert_not_called()
+        assert [(u["filename"], u["content_type"], u["data"]) for u in uploaded] == [
+            ("dimer.pdb", "chemical/x-pdb", two_chain_pdb),
+        ]
+        pf = captured["inputs"]["_preflight"]
+        assert pf["source_label"] == "dimer.pdb"
+        assert pf["hotspots"]["surviving"] == ["B250"]
+        assert mock_update.call_args.args[1]["_preflight"] == pf
