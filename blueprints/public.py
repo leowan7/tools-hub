@@ -187,14 +187,15 @@ def sitemap_xml():
         so newly enabled tools appear automatically.
     Every listed path must answer an anonymous GET with 200, not a
     redirect: tests/test_seo_sitemap.py::test_every_loc_is_a_200.
-    """
-    from datetime import datetime, timezone  # noqa: PLC0415
 
+    ``<lastmod>`` is intentionally omitted: Railway containers do not
+    preserve verifiable per-URL content edit dates, and stamping today's
+    date on every URL violates Google Sitemaps guidance.
+    """
     base = (
         os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
         or request.url_root.rstrip("/")
     )
-    today = datetime.now(timezone.utc).date().isoformat()
 
     _static_paths = [
         "/",
@@ -255,7 +256,6 @@ def sitemap_xml():
     for loc, freq, priority in urls:
         lines.append("  <url>")
         lines.append(f"    <loc>{_xml_escape(loc)}</loc>")
-        lines.append(f"    <lastmod>{today}</lastmod>")
         lines.append(f"    <changefreq>{freq}</changefreq>")
         lines.append(f"    <priority>{priority}</priority>")
         lines.append("  </url>")

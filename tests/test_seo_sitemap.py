@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 from html import unescape
 from urllib.parse import urlparse
 
@@ -47,6 +48,23 @@ def test_every_loc_is_a_200(client):
     assert any(p.startswith("/tools/") for p in paths)
     bad = {p: client.get(p).status_code for p in paths}
     assert {p: s for p, s in bad.items() if s != 200} == {}
+
+
+def test_sitemap_is_valid_xml_without_synthetic_lastmod(client):
+    resp = client.get("/sitemap.xml")
+    assert resp.status_code == 200
+    assert resp.mimetype == "application/xml"
+    body = resp.get_data(as_text=True)
+    root = ET.fromstring(body)
+    ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    assert root.tag == "{http://www.sitemaps.org/schemas/sitemap/0.9}urlset"
+    urls = root.findall("sm:url", ns)
+    assert len(urls) > 0
+    for url_el in urls:
+        loc_el = url_el.find("sm:loc", ns)
+        assert loc_el is not None and loc_el.text
+        assert url_el.find("sm:lastmod", ns) is None
+    assert "<lastmod>" not in body
 
 
 @pytest.mark.parametrize("path", FREE_PAGES)
